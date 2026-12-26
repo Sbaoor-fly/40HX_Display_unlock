@@ -60,10 +60,18 @@ jobs:
       - name: Self-test (built exe)
         shell: pwsh
         run: |
-          & "CMP40HX-Tool/release/CMP40HX_DisplayUnlock_Tool.exe" --selftest "$env:RUNNER_TEMP\selftest.txt"
-          $code = $LASTEXITCODE
-          Get-Content -LiteralPath "$env:RUNNER_TEMP\selftest.txt"
-          if ($code -ne 0) { throw "built exe selftest failed (exit $code)" }
+          $ErrorActionPreference = "Stop"
+          $exe = (Resolve-Path "CMP40HX-Tool/release/CMP40HX_DisplayUnlock_Tool.exe").Path
+          $report = Join-Path $env:RUNNER_TEMP "selftest.txt"
+          Remove-Item -LiteralPath $report -ErrorAction SilentlyContinue
+          # 主工具是 windowed(GUI) 子系统 exe，PowerShell 的 & 不会等它退出，必须用 Start-Process -Wait
+          $proc = Start-Process -FilePath $exe -ArgumentList @("--selftest", "`"$report`"") -Wait -PassThru
+          if (Test-Path -LiteralPath $report) {
+            Get-Content -LiteralPath $report -Encoding utf8
+          } else {
+            Write-Host "selftest report not found: $report"
+          }
+          if ($proc.ExitCode -ne 0) { throw "built exe selftest failed (exit $($proc.ExitCode))" }
 
       - name: Collect release assets and checksums
         shell: pwsh
