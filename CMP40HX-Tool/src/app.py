@@ -7,6 +7,7 @@ import queue
 import re
 import threading
 import time
+import webbrowser
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tkfont, messagebox, ttk
@@ -104,6 +105,16 @@ STARTUP_RISK_SECTIONS = (
 )
 STARTUP_RISK_TEXT = "\n\n".join(f"{h}\n{b}" for h, b in STARTUP_RISK_SECTIONS)
 
+# 作者与项目链接（“4 · 关于作者”页）
+AUTHOR_NAME = "sbaoor"
+AUTHOR_GITHUB = "https://github.com/Sbaoor-fly"
+PROJECT_REPO_URL = "https://github.com/Sbaoor-fly/40HX_Display_unlock"
+PROJECT_RELEASES_URL = PROJECT_REPO_URL + "/releases"
+PROJECT_ISSUES_URL = PROJECT_REPO_URL + "/issues"
+PROJECT_ACTIONS_URL = PROJECT_REPO_URL + "/actions"
+UPSTREAM_CAT3399_URL = "https://github.com/cat3399/cmp40hx-display-unlock"
+UPSTREAM_CYRIDD_URL = "https://github.com/Cyridd/cmpunlocker"
+
 
 class App(tk.Tk):
     def __init__(self, startup_popup: bool = True) -> None:
@@ -146,6 +157,7 @@ class App(tk.Tk):
         self._tab_inited: set[int] = set()
         self._current_tab = 0
         self._efi_buttons: dict[str, tk.Button] = {}
+        self.author_link_labels: dict[str, tk.Label] = {}
         self._tooltips: dict[tk.Misc, str] = {}
         self._tip_win = None
         self._tip_after = None
@@ -717,12 +729,15 @@ class App(tk.Tk):
         self.tab_prepare = tk.Frame(self.nb, bg=BG)
         self.tab_install = tk.Frame(self.nb, bg=BG)
         self.tab_verify = tk.Frame(self.nb, bg=BG)
+        self.tab_author = tk.Frame(self.nb, bg=BG)
         self.nb.add(self.tab_prepare, text="  1 · 准备 VBIOS 与 EFI  ")
         self.nb.add(self.tab_install, text="  2 · 写入并试跑  ")
         self.nb.add(self.tab_verify, text="  3 · 验证与文档  ")
+        self.nb.add(self.tab_author, text="  4 · 关于作者  ")
         self._build_tab_prepare()
         self._build_tab_install()
         self._build_tab_verify()
+        self._build_tab_author()
         self._build_log(self.paned)
         self.after(150, self._apply_log_sash)
         try:
@@ -848,6 +863,11 @@ class App(tk.Tk):
         self._btn(header, "↑ 回到顶部", self._scroll_current_to_top, "ghost", small=True, action=False).pack(
             side="right", padx=(0, 10)
         )
+        self.btn_header_author = self._btn(
+            header, "关于作者", lambda: self.nb.select(self.tab_author), "ghost", small=True, action=False
+        )
+        self.btn_header_author.pack(side="right", padx=(0, 6))
+        self._attach_tooltip(self.btn_header_author, "查看作者 GitHub、项目仓库与引用项目")
 
     def _build_warning(self) -> None:
         bar = tk.Frame(self, bg=SOFT_AMBER, height=32)
@@ -2177,6 +2197,226 @@ class App(tk.Tk):
             fg=MUTED,
             anchor="w",
         ).pack(fill="x", pady=(8, 0))
+
+    # ------------------------------------------------------------------ #
+    # “4 · 关于作者”页
+    # ------------------------------------------------------------------ #
+    def _open_url(self, url: str) -> None:
+        if not url:
+            return
+        if url.startswith("http"):
+            try:
+                self.log(f"打开链接：{url}")
+            except Exception:
+                pass
+        try:
+            opened = bool(webbrowser.open(url, new=2))
+        except Exception:
+            opened = False
+        if opened:
+            return
+        try:
+            core.open_path(Path(url))
+            return
+        except Exception as exc:
+            messagebox.showwarning(
+                "无法打开链接",
+                f"请手动在浏览器中打开：\n{url}\n\n{exc}",
+                parent=self,
+            )
+
+    def _link_label(
+        self, parent, text: str, url: str, bg: str = CARD, key: str | None = None
+    ) -> tk.Label:
+        """可点击的蓝色链接文本（悬停加下划线，点击在默认浏览器打开）。"""
+        lbl = tk.Label(
+            parent, text=text, font=(self.font, 9), bg=bg, fg=ACCENT,
+            anchor="w", justify="left", cursor="hand2", wraplength=0,
+        )
+        normal_font = (self.font, 9)
+        hover_font = (self.font, 9, "underline")
+        lbl.bind("<Button-1>", lambda _e, u=url: self._open_url(u))
+        lbl.bind("<Enter>", lambda _e, w=lbl, f=hover_font: w.configure(fg=ACCENT_DARK, font=f))
+        lbl.bind("<Leave>", lambda _e, w=lbl, f=normal_font: w.configure(fg=ACCENT, font=f))
+        self._wrap_label(lbl, min_wrap=220)
+        self._attach_tooltip(lbl, f"点击在浏览器打开：{url}")
+        if key:
+            self.author_link_labels[key] = lbl
+        return lbl
+
+    def _author_link_row(
+        self, parent, title: str, url: str, desc: str = "", key: str | None = None
+    ) -> None:
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x", pady=(8, 0))
+        left = tk.Frame(row, bg=CARD)
+        left.pack(side="left", fill="x", expand=True)
+        tk.Label(left, text=title, font=(self.font, 9, "bold"), bg=CARD, fg=TEXT, anchor="w").pack(fill="x")
+        if desc:
+            d = tk.Label(
+                left, text=desc, font=(self.font, 8), bg=CARD, fg=MUTED,
+                anchor="w", justify="left", wraplength=0,
+            )
+            d.pack(fill="x", pady=(1, 0))
+            self._wrap_label(d, min_wrap=240)
+        link = self._link_label(left, url, url, key=key)
+        link.pack(fill="x", pady=(1, 0))
+        btn = self._btn(row, "打开 ↗", lambda u=url: self._open_url(u), "ghost", small=True, action=False)
+        btn.pack(side="right", anchor="n", padx=(10, 0))
+        self._attach_tooltip(btn, f"在默认浏览器打开：{url}")
+        tk.Frame(parent, bg="#eef2f7", height=1).pack(fill="x", pady=(8, 0))
+
+    def _author_bullet(self, parent, text: str) -> None:
+        lbl = tk.Label(
+            parent, text="•  " + text, font=(self.font, 9), bg=CARD, fg=TEXT,
+            anchor="w", justify="left", wraplength=0,
+        )
+        lbl.pack(fill="x", pady=(4, 0))
+        self._wrap_label(lbl, min_wrap=240)
+
+    def _open_upstream_license(self) -> None:
+        p = core.resource_path("assets/vendor/LICENSE-upstream-cat3399.txt")
+        if p.is_file():
+            core.open_path(p)
+        else:
+            messagebox.showwarning("找不到文档", f"未找到上游许可文本：{p}", parent=self)
+
+    def _build_tab_author(self) -> None:
+        inner = self._scrollable(self.tab_author)
+        tab = tk.Frame(inner, bg=BG)
+        tab.pack(fill="both", expand=True, padx=4, pady=8)
+
+        # 作者卡片
+        b = self._card(tab)
+        hero = tk.Frame(b, bg=CARD)
+        hero.pack(fill="x")
+        av = tk.Canvas(hero, width=66, height=66, bg=CARD, highlightthickness=0)
+        av.pack(side="left", padx=(0, 14))
+        av.create_oval(4, 4, 62, 62, fill=NAVY, outline=ACCENT, width=2)
+        av.create_text(33, 33, text="S", fill="#ffffff", font=(self.font, 22, "bold"))
+        info = tk.Frame(hero, bg=CARD)
+        info.pack(side="left", fill="x", expand=True)
+        tk.Label(info, text=AUTHOR_NAME, font=(self.font, 16, "bold"), bg=CARD, fg=TEXT, anchor="w").pack(fill="x")
+        tk.Label(
+            info, text="项目作者 / 维护者 · ASUS CMP 40HX 显示输出解锁工具",
+            font=(self.font, 9), bg=CARD, fg=MUTED, anchor="w",
+        ).pack(fill="x", pady=(1, 0))
+        self.lbl_author_github = self._link_label(info, AUTHOR_GITHUB, AUTHOR_GITHUB, key="author")
+        self.lbl_author_github.pack(fill="x", pady=(2, 0))
+
+        bio = tk.Label(
+            b,
+            text="工具作者与维护者。把上游 MIT 开源解锁脚本封装成 Windows 一键工具，"
+                 "并整理了实验编年史、DP / J1 取证记录与一键还原方案。个人非官方项目，与 NVIDIA / ASUS 无关。",
+            font=(self.font, 9), bg=CARD, fg=TEXT, anchor="w", justify="left", wraplength=0,
+        )
+        bio.pack(fill="x", pady=(9, 0))
+        self._wrap_label(bio, min_wrap=240)
+
+        row = tk.Frame(b, bg=CARD)
+        row.pack(fill="x", pady=(10, 2))
+        b1 = self._btn(row, "GitHub 主页", lambda: self._open_url(AUTHOR_GITHUB), "primary", action=False)
+        b1.pack(side="left")
+        self._attach_tooltip(b1, AUTHOR_GITHUB)
+        b2 = self._btn(row, "项目仓库", lambda: self._open_url(PROJECT_REPO_URL), "secondary", action=False)
+        b2.pack(side="left", padx=(8, 0))
+        b3 = self._btn(row, "Releases 下载", lambda: self._open_url(PROJECT_RELEASES_URL), "ghost", action=False)
+        b3.pack(side="left", padx=(8, 0))
+        b4 = self._btn(row, "问题反馈", lambda: self._open_url(PROJECT_ISSUES_URL), "ghost", action=False)
+        b4.pack(side="left", padx=(8, 0))
+
+        # 项目链接卡片
+        b = self._card(tab)
+        self._card_title(b, "项目链接", "GitHub 仓库、版本发布、问题反馈与本地文档")
+        self._author_link_row(
+            b, "GitHub 仓库", PROJECT_REPO_URL,
+            "完整源码、构建脚本、实验文档与 Issue；欢迎 Star / Fork。", key="project",
+        )
+        self._author_link_row(
+            b, "发布版本 Releases", PROJECT_RELEASES_URL,
+            "GitHub Actions 自动构建的 CMP40HX_DisplayUnlock_Tool.exe、CMP40HX_Reset_All.exe、"
+            "使用说明与 SHA256SUMS.txt。", key="releases",
+        )
+        self._author_link_row(
+            b, "问题反馈 Issues", PROJECT_ISSUES_URL,
+            "遇到问题时请附上系统版本、显卡状态与日志目录里的运行日志。", key="issues",
+        )
+        self._author_link_row(
+            b, "构建流水线 Actions", PROJECT_ACTIONS_URL,
+            "推送 tag 自动构建两个 exe 并发布 Release 的运行记录。",
+        )
+        docrow = tk.Frame(b, bg=CARD)
+        docrow.pack(fill="x", pady=(8, 0))
+        tk.Label(docrow, text="本地文档", font=(self.font, 9, "bold"), bg=CARD, fg=TEXT, anchor="w").pack(
+            side="left"
+        )
+        self._btn(docrow, "使用说明", self._open_usage, "ghost", small=True, action=False).pack(
+            side="left", padx=(10, 0)
+        )
+        self._btn(
+            docrow, "实验编年史", lambda: self._open_doc("07-experiment-chronicle.md"),
+            "ghost", small=True, action=False,
+        ).pack(side="left", padx=(6, 0))
+        self._btn(
+            docrow, "解锁原理", lambda: self._open_doc("02-uefi-silicon-unlock.md"),
+            "ghost", small=True, action=False,
+        ).pack(side="left", padx=(6, 0))
+
+        # 引用项目与致谢卡片
+        b = self._card(tab)
+        self._card_title(
+            b,
+            "引用项目与开源致谢",
+            "底层解锁脚本与补丁来自以下 MIT 开源项目，版权归原作者所有",
+            details="本工具没有重写底层解锁原理：VBIOS 补丁、注册表覆盖、UEFI 启动项助手、"
+                    "显示状态验证与解锁 EFI 补丁均来自上游项目；本仓库负责图形界面封装、一键流程编排、"
+                    "故障排查与文档整理。",
+        )
+        self._author_link_row(
+            b, "cat3399/cmp40hx-display-unlock", UPSTREAM_CAT3399_URL,
+            "MIT · 上游解锁方案：VBIOS 补丁、注册表脚本、UEFI 启动助手与显示验证脚本（同步至提交 4312b98）。",
+            key="cat3399",
+        )
+        self._author_link_row(
+            b, "Cyridd/cmpunlocker", UPSTREAM_CYRIDD_URL,
+            "MIT · 解锁 EFI 补丁基础：v3.0.0 7-gate、v3.1.0 静默、v3.1.5 swapfix（全功能静默 + DEVID 切换）。",
+            key="cyridd",
+        )
+        lic = tk.Frame(b, bg=CARD)
+        lic.pack(fill="x", pady=(8, 0))
+        tk.Label(lic, text="上游许可文本", font=(self.font, 9, "bold"), bg=CARD, fg=TEXT, anchor="w").pack(
+            side="left"
+        )
+        self._btn(
+            lic, "打开 MIT 许可", self._open_upstream_license, "ghost", small=True, action=False
+        ).pack(side="left", padx=(10, 0))
+
+        for note in (
+            "官方 40HXInstaller.exe 与解锁 EFI 镜像（v3.1.5 / v3.1.0 / v3.0.0）仅用于本工具的一键部署流程，版权归原作者所有；"
+            "仓库不分发 VBIOS 原始转储、个人配置与注册表备份。",
+            "社区设计参考：40HX-Silent-Boot-v3.1.0 与 40hx解锁整合(2070,DP,官驱)测试版v2（仅致谢思路，未随仓库分发）。",
+        ):
+            self._hint(b, note, padx=0, pady=(8, 0))
+
+        # 声明与免责卡片
+        b = self._card(tab)
+        self._card_title(b, "声明与免责", "个人非官方项目 · 使用前请阅读")
+        for line in (
+            "本项目为个人非官方项目，与 NVIDIA、ASUS 及其关联公司无关。",
+            "解锁状态具有易失性（断电 / 重新 POST 后失效）；修改注册表、ESP、UEFI 启动项、电源与 PCIe 设置存在风险，"
+            "请先备份 ESP 并自行承担使用后果。",
+            "引用项目的代码与许可归原作者所有；内置官方安装器与 EFI 镜像仅用于简化部署，版权归原作者所有。",
+            "本工具仅供学习研究与个人折腾使用，请遵守当地法律法规。",
+        ):
+            self._author_bullet(b, line)
+        row = tk.Frame(b, bg=CARD)
+        row.pack(fill="x", pady=(10, 2))
+        self._btn(
+            row, "★ 去 GitHub 点 Star", lambda: self._open_url(PROJECT_REPO_URL), "primary", action=False
+        ).pack(side="left")
+        tk.Label(
+            row, text="感谢使用！", font=(self.font, 9), bg=CARD, fg=MUTED, anchor="w"
+        ).pack(side="left", padx=(10, 0))
 
     # ------------------------------------------------------------------ #
     # 任务框架

@@ -573,6 +573,23 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                 bundled_installer_ok = bool(
                     "内置" in inst_lbl and "v3.1.5" in inst_lbl and (win._installer_info or {}).get("bundled") is True
                 )
+                author_links = getattr(win, "author_link_labels", {}) or {}
+
+                def _author_link_text(key: str) -> str:
+                    try:
+                        lbl = author_links.get(key)
+                        return lbl.cget("text") if lbl is not None else ""
+                    except Exception:
+                        return ""
+
+                author_ok = bool(
+                    hasattr(win, "tab_author")
+                    and win.nb.index("end") == 4
+                    and "Sbaoor-fly" in _author_link_text("author")
+                    and "40HX_Display_unlock" in _author_link_text("project")
+                    and "cmp40hx-display-unlock" in _author_link_text("cat3399")
+                    and "cmpunlocker" in _author_link_text("cyridd")
+                )
                 all_ok = bool(
                     persist_ok
                     and gen3_ok
@@ -584,6 +601,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and oneclick_ok
                     and bundled_buttons_ok
                     and bundled_installer_ok
+                    and author_ok
                 )
                 lines = [
                     "GUI_OK" if all_ok else "GUI_FAIL one-click/Gen3/DEVID/retry/theme/popup/bundled check failed",
@@ -613,6 +631,9 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     f"v300_button={win.btn_bundled_v300.cget('text') if hasattr(win, 'btn_bundled_v300') else 'missing'}",
                     f"installer_label={inst_lbl}",
                     f"bundled_installer_ok={bundled_installer_ok}",
+                    f"author_tab={author_ok} author_link={_author_link_text('author')}",
+                    f"project_link={_author_link_text('project')}",
+                    f"upstream_links=cat3399:{_author_link_text('cat3399')} cyridd:{_author_link_text('cyridd')}",
                     f"efi_hint={win.lbl_efi.cget('text')[:140]}",
                 ]
                 _write_report(lines, out_path)

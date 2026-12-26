@@ -33,7 +33,7 @@ import winreg
 from pathlib import Path
 
 APP_NAME = "CMP40HX 显示解锁一键工具"
-APP_VERSION = "1.3.16"
+APP_VERSION = "1.3.17"
 REPO_URL = "https://github.com/cat3399/cmp40hx-display-unlock"
 UPSTREAM_URL = "https://github.com/Cyridd/cmpunlocker"
 COMMUNITY_PACKAGE = "40HX-Silent-Boot-v3.1.0"

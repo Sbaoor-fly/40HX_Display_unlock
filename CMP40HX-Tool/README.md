@@ -2,7 +2,7 @@
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
 图形化封装工具，把 [cat3399/cmp40hx-display-unlock](https://github.com/cat3399/cmp40hx-display-unlock)
-的官方 PoC 脚本串成一键流程并打包为单文件 exe。当前工具版本 `v1.3.15`，同步上游提交 `4312b98`（V19 双口解锁），
+的官方 PoC 脚本串成一键流程并打包为单文件 exe。当前工具版本 `v1.3.17`，同步上游提交 `4312b98`（V19 双口解锁），
 并吸收社区包 `40HX-Silent-Boot-v3.1.0`（基于 Cyridd/cmpunlocker v3.1.0）与第三方整合包
 `40hx解锁整合(2070,DP,官驱)测试版v2`（基于官方 40HX-Windows-v3.1.5 r2）的可改进项：
 v3.1.0 源码自动打 0001/0002/0003 补丁并构建**默认静默**的显示解锁 EFI、Windows 侧 PCIe Gen3 / 电源优化
@@ -55,6 +55,14 @@ v1.3.16 界面布局与交互重构（仅 `src/app.py`，保持控件名/主题�
   - Tab 3 显示验证新增结构化摘要格（设备 / 分辨率 / 刷新率 / 扫描行），下方保留完整输出；
   - 移除写死的 `wraplength`，改用 `<Configure>` 按容器宽度动态换行；统一按钮 hover/disabled/active 颜色令牌；
     按 Tab 记忆各自滚动位置，新增“↑ 回到顶部”按钮。
+v1.3.17 新增“4 · 关于作者”页（`src/app.py` + `src/main.py` 自检）：
+  - 作者卡片：sbaoor 的 GitHub 主页（`https://github.com/Sbaoor-fly`）、项目仓库、Releases 下载与 Issues 反馈按钮；
+  - 项目链接：仓库 `Sbaoor-fly/40HX_Display_unlock`、Releases、Issues、Actions 流水线均为可点击链接（悬停加下划线），
+    并附本地文档入口（使用说明 / 实验编年史 / 解锁原理）；
+  - 引用项目与开源致谢：`cat3399/cmp40hx-display-unlock`（MIT）、`Cyridd/cmpunlocker`（MIT）链接与说明，
+    上游许可文本按钮、官方 `40HXInstaller.exe` / EFI 镜像版权说明与社区整合包参考；
+  - 声明与免责 + “去 GitHub 点 Star”按钮；顶部标题栏新增“关于作者”快捷按钮；
+    `--gui-selftest` 增加作者页断言（`author_tab`、链接文本）。
 v1.3.14 取消“同时应用 Gen3 与电源优化”的一键默认勾选：`DEFAULT_GEN3_IN_ONECLICK = False`，
 新配置一键执行默认不再改高性能电源 / 快速启动 / PCIe ASPM / `GEN3.CFG`（也不顺带写 DEVID）；
 需要时在卡片上手动勾选，或到 ⑥ 单独点“应用 Gen3 与电源优化”；旧配置显式 `gen3_in_oneclick:true` 仍保留。
