@@ -1,5 +1,5 @@
 ================================================================================
-  CMP 40HX 显示输出解锁一键工具   v1.4.2   使用说明
+  CMP 40HX 显示输出解锁一键工具   v1.4.3   使用说明
 ================================================================================
 适用显卡：ASUS CMP 40HX（TU106-100-A1，PCI 10DE:1F0B，SUBSYS 88041043，
           CG161P REV. 2.00 —— J5 DVI-D + J1 原生 DisplayPort）
@@ -11,6 +11,10 @@
 上游项目：https://github.com/Cyridd/cmpunlocker （MIT）
 流程参考：社区整合包 40HX-oneclick-v3.2.0-v3（A/B 路线、续跑、电源保护、三级校验、恒频补丁）
 
+v1.4.3 更新：界面精简为 3 页——移除“1 · 准备 EFI / VBIOS”整页（不再需要选择 EFI、
+  导出 VBIOS 或源码构建 EFI）；一键流程 / 部署固定使用内置官方 v3.2.0 FULL EFI 与
+  内置原版 V19。标签页改为：1 · 写入并试跑 / 2 · 验证与文档 / 3 · 关于作者。
+  VBIOS 校验与补丁生成仅保留命令行：--check-vbios / --patch-vbios。
 v1.4.2 更新：一键还原（CMP40HX_Reset_All.exe）彻底清理——
   * 即使没有本工具写前备份，也会调用官方 v3.2.0 栈 -display-disable / -nodevid-swap
     复位显示配置与 DEVID（含旧版/第三方显示实验值、CMP40HXDisplayBackupV1 残留清理）；
@@ -198,47 +202,30 @@ v1.3.0 新增（整合包能力合并 + 界面焕新）：
 --------------------------------------------------------------------------------
 是什么：
   * 一个图形化"一键流程"外壳：启动先弹风险提示（含接口锈死/氧化/积灰不干净/接触不良
-    等多种点不亮原因）→ 校验 VBIOS → 生成补丁镜像 → 写注册表覆盖（含原键备份，
-    自动匹配 1F0B / 1F07 / 1F06）→ 部署 EFI 到 ESP → 写入 BootOrder 永久解锁（默认，
-    每次开机自动解锁；取消勾选"永久解锁"则退化为一次性 BootNext）→（默认勾选）应用
-    Windows 侧 PCIe Gen3 优化与 DEVID 模式（电源计划单独可选、默认不改）→ 重启 → 只读验证。
+    等多种点不亮原因）→ 部署官方 v3.2.0 FULL EFI 到 ESP 并注册置顶 “40HX Unlock” →
+    官方 40HXInstaller.exe -display-enable(-swap) 写入 V19 vbios + 16 显示键 +
+    CMP40HXDisplayBackupV1 备份 + DISPLAY.CFG →（默认勾选）高刷显存恒频补丁 →
+    Windows 侧 PCIe Gen3 优化 / 电源保护 / DEVID 模式（方案 B 保留魔改驱动 1F0B；
+    方案 A 切官方驱动 1F07 / 1F06）→ 重启 → 只读验证；任一步失败自动回滚。
   * 自动检测环境（12 格：管理员权限、系统版本、固件类型、Secure Boot、快速启动、
     是否枚举到 10DE:1F0B / 1F07 / 1F06 显卡、显示类注册表键、其他显示适配器、
     RMPcieLinkSpeed、电源计划、PCIe ASPM、Gen3 登录任务模式）。
-  * 内置三个自己构建的可选 EFI（带 SHA256 校验，③ 页一键填入）：
-      v3.1.5 全功能静默版（推荐，全部都能用：7-Gate 显示 + J5 交权 + TPC +2 SM +
-        DEVID 切换 + 静默）、v3.1.0 静默版、v3.0.0 旧版（7-Gate，带状态输出）。
+  * 内置唯一上游官方 v3.2.0 FULL EFI（513,024 字节，SHA256 f2fb02a6…）与内置原版 V19
+    （327,168 字节，SHA256 dfe7ed94…）；一键流程自动使用，无需手动选择 EFI 或准备 VBIOS。
   * 可选 2070 / 2060 SUPER 模式（DEVID 切换）：写 ESP \EFI\40HX\DEVID.CFG=1 → 重启选解锁项后
     36 SM→1F07（RTX 2070）/ 34 SM→1F06（RTX 2060 SUPER），随后安装官方未修改驱动
     （621.40 / 621.47）；关闭则 DEVID.CFG=0 保持 1F0B。首次修改前自动备份。
-  * 一键回滚（移除本工具写入的注册表键与 BootNext、还原 Gen3/电源/DEVID 设置）。
-  * 可选"从源码打补丁并构建 EFI"辅助：支持上游 v3.0.0 与 v3.1.0；v3.1.0 自动应用
-    0001 资产暂存 / 0002 silent-console 静默控制台 / 0003 新版 7-Gate+J5 交权补丁，
-    并以 --features unlock,silent-console 构建默认无屏幕输出的显示解锁 EFI。
-  * 可选"Gen3 优化"（⑥ 卡片）：写 RMPcieLinkSpeed=0x5、HiberbootEnabled=0、
-    ASPM 交流/直流=0、ESP \EFI\40HX\GEN3.CFG=1、REBAR.CFG=0/1 与 DEVID.CFG=0/1，逐项回读校验；
-    “切换高性能电源计划”是单独可选项（默认不勾选，不勾选则保持当前电源计划）；首次修改前备份，可还原；默认自动使用内置官方
-    40HXInstaller.exe v3.1.5（也识别自定义 v3.1.0 / v3.1.5）部署固定路径的 Gen3 登录任务；
-    另提供 Gen3 登录任务“自动重试”（每 ~5 秒，最多 20 分钟）与还原。
+  * 一键回滚（官方 -display-disable / -nodevid-swap、还原 EFI / 电源 / 任务）与独立一键还原工具。
+  * 可选“Gen3 优化”（⑥ 卡片）：写 RMPcieLinkSpeed=0x5、关闭快速启动、关闭 PCIe ASPM、
+    写 ESP 的 DISPLAY.CFG / REBAR.CFG / DEVID.CFG 并逐项回读校验；“切换高性能电源计划”
+    是单独可选项（默认不勾选，不勾选则保持当前电源计划）；首次修改前备份，可还原；默认自动
+    使用内置官方 40HXInstaller.exe v3.2.0 部署 Gen3 登录任务，另提供自动重试与 LinkSpeed 守护。
 
 不是什么：
-  * 除工具内置的官方 40HXInstaller.exe v3.1.5（SHA256 78e9b034…，用于部署固定运行组件与
-    注册 Gen3 登录任务）外，不包含其他 NVIDIA / ASUS 专有二进制文件（不提供 VBIOS ROM、
-    微码、驱动、40HXCheck.exe / 40HXUninstaller.exe）。
-  * 内置的三个可选解锁 EFI（③ 页“内置”按钮）与 release 目录中的三个 .efi 为同一份，
-    均由本工具构建并带 SHA256 校验：
-      v3.1.5 全功能静默版（推荐，全部都能用）：上游 Cyridd/cmpunlocker v3.1.5 源码 +
-        7-Gate 显示补丁 + J5 交权 + TPC +2 SM + DEVID 切换 + 静默控制台，
-        477,184 字节，SHA256
-        7b33f33992cd7671bd578275375cfc810e845e35eb6e9f3087114e7f8ea2e8c9；
-      v3.1.0 静默版（本机 Rust 1.100.1 自编译）：7-Gate + J5 交权，无 DEVID，
-        469,504 字节，SHA256
-        9001e272ed6527b245bb00f7ab9f6eab06a060c3265d4b2333080e11b2ee784f；
-      v3.0.0 旧版（7-Gate）：v3.0.0 + 7-Gate 补丁构建，开机打印状态码，
-        480,256 字节，SHA256
-        769e5665d5f5d4fd923fd36a363c922491a42e64978f29c6ac5f71acc2f8b77b。
-    release 目录中的 cmp40-unlock-full-v3.1.5-allinone-silent-display.efi、
-    cmp40-unlock-full-v3.1.0-silent-display.efi、cmp40-unlock-full.efi 分别为上述三个文件。
+  * 不包含 NVIDIA / ASUS 专有驱动文件，也不分发 VBIOS 原始转储（内置仅原版 V19 与官方组件）；
+    方案 A 的 NVIDIA 官方驱动安装包需用户自行准备，本工具不会自动下载。
+  * 不再包含自编译 EFI（v3.1.5 / v3.1.0 / v3.0.0 已移除）；v1.4.3 起界面也不再提供选择 EFI、
+    导出 VBIOS 或源码构建 EFI 的入口（“1 · 准备”页已删除）。
   * 只对华硕 CMP 40HX（PCB：CG161P REV. 2.00，物理 J5 = DVI-D、J1 = DisplayPort 焊齐）
     的作者实测配置做了脚本级适配；其他品牌/批次/PCB 可能接口未焊、VBIOS 布局不同而失败。
   * 不刷写物理 SPI VBIOS、不烧写 OTP 熔丝、不修改 nvlddmkm.sys、不加载未签名驱动。
@@ -249,19 +236,19 @@ v1.3.0 新增（整合包能力合并 + 界面焕新）：
 --------------------------------------------------------------------------------
 【2】工作原理（四层封锁，缺一不可）
 --------------------------------------------------------------------------------
-Layer 1  UEFI 硅片级易失性解锁（需自备 cmpunlocker + 7-Gate 补丁编译的 EFI）
+Layer 1  UEFI 硅片级易失性解锁（由官方 v3.2.0 FULL EFI 在启动时执行）
          打开 7 道 PLM 门控 → 清零显示熔丝"影子"（只改易失性影子，FUSE_WDATA 始终
          为 0）→ 脉冲复位 NV_PMC_ENABLE.PDISP → 重放 TU106 的 DispPLL / 66 步
          UPHY 校准 / SW_SYS_CAP / PMGR 初始化。断电即失效，每次开机都要重跑。
-Layer 2  纯软件 VBIOS 覆盖（本工具第 ② 步生成，第 ④ 步写入注册表 vbios REG_BINARY）
-         用官方 patch_vbios.py 生成 V19 / V17 / V16 三档（默认 V19）：
+Layer 2  纯软件 VBIOS 覆盖（官方 -display-enable 写入注册表 vbios REG_BINARY，不刷写 SPI）
+         上游官方内置 V19（也支持命令行 patch_vbios.py 生成 V19 / V17 / V16 三档）：
          - 恢复 DCB / Connector / GPIO、修复 PMU 安全时钟曲线；
          - 补齐 TU106 TMDS 的 SOR_PLL0/2/4 与 IED[0]，J5 声明为单链路 HDMI-A
            （解锁 HDMI 2.0b 600 MHz：3840x2160@60Hz / 2560x1440@120Hz）；
          - （仅 V19）补齐 TU106 DisplayPort 的 BIT 'd' 模拟 PLL、PADCTL TX_PU 与
            120 字节 DP LEVELS 摆幅/预加重表，并把 DCB[0]/Conn[0] 声明为 J1 纯原生 DP
            （4×8.10 Gbps HBR3，32.4 Gbps）。零 SPI 刷写，可回滚。
-Layer 3  Windows 官方 RM 注册表键（本工具第 ④ 步用官方脚本写入）
+Layer 3  Windows 官方 RM 注册表键（官方 -display-enable 写入 16 个显示键 + CMP40HXDisplayBackupV1 备份）
          RMDisableOptimalPowerForPadlinkPll=1  修复 0x0000e808 门控导致的"扫描行
                                                 正常但全黑"
          RMI2cValidatedPortMask=0x3FF +
@@ -372,15 +359,15 @@ Layer 4  物理出图（两个口二选一，均为原生信号）：
      "驱动注册表"应显示"键 xxxx"）。
 
 [软件]
-  □ GPU-Z（用于导出原版 VBIOS）。
+  □ GPU-Z（可选：仅在使用命令行 --check-vbios / --patch-vbios 处理自己的 VBIOS 时需要）。
   □ 双击 exe 会自动弹 UAC 请求管理员权限（点"是"）；若拒绝提权，写注册表/ESP 等操作无法进行。
   □ 管理员 PowerShell 可用（系统自带即可）。
 
 [UEFI 解锁器 .EFI（v1.4.0 只使用上游官方 v3.2.0 FULL 原版）]
   □ 工具已内置官方 FULL EFI：assets\vendor\v320\efi\40HXUNLK-v3.2.0-full.efi
       513,024 字节，SHA256 f2fb02a6e8f8683e5709b4c92725b58cfda77d0dbf41825b89f59fe0c2e31c2f。
-      在“1 · 准备”页 ③ 卡片点“v3.2.0 全功能（官方 FULL，推荐）”即可填入，并校验
-      “官方 v3.2.0 FULL · 显示由 DISPLAY.CFG 驱动 · DEVID 支持 · SHA256 …”。
+  □ 无需手动选择：v1.4.3 起已移除“1 · 准备 EFI / VBIOS”页，一键流程 / 部署始终自动使用
+      内置官方 v3.2.0 FULL EFI（SHA256 校验）与内置原版 V19，界面不再提供选择 EFI 入口。
   □ 一键安装 / 修复、部署 EFI、回滚全部改动等流程始终使用运行时副本
       C:\ProgramData\40HXUnlock\install\data\files\40HXUNLK.EFI 与 bin\40HXInstaller.exe；
       不再使用旧的 v3.1.5 / v3.1.0 / v3.0.0 自编译 EFI，也不再调用 apply_registry_overrides.ps1。
@@ -407,19 +394,22 @@ Layer 4  物理出图（两个口二选一，均为原生信号）：
   数据目录：C:\ProgramData\40HXUnlock\（install\ 运行文件、driver\ 驱动包、oneclick\ 状态与校验）；
   用户备份 / 日志 / 配置在 %LOCALAPPDATA%\CMP40HX-Unlock\（logs\、backups\、config.json）。
 
-步骤 2  准备原版 VBIOS（可选）
+步骤 2  准备原版 VBIOS（可选，仅命令行）
   工具内置官方 V19 原版镜像（v320\v19\cmp40hx_v19.bin，327,168 B，SHA256 dfe7ed94…），
-  一键流程直接使用它，无需手动导出；仅当你要从自己的 VBIOS 生成补丁或做校验时：
+  一键流程直接使用它，无需手动导出；界面已不提供 VBIOS 准备步骤。
+  仅当你要用命令行检查自己的 VBIOS 或生成补丁镜像时：
   GPU-Z → Advanced → NVIDIA BIOS → Save to file。支持 327,168 B 裸镜像与约 1 MB IFR 整卡转储
   （自动定位内嵌 327,168 B ROM）；档位 V19 双口（默认）/ V17 仅 J5 HDMI / V16 纯 DVI-D。
-  命令行：--patch-vbios 原版.rom out_V19.bin patch.txt [--profile v19|v17|v16]。
+  命令行：--check-vbios 原版.rom check.txt
+          --patch-vbios 原版.rom out_V19.bin patch.txt [--profile v19|v17|v16]。
 
-步骤 3  “1 · 准备”页
-  ① 查看顶部环境检测（管理员 / UEFI / Secure Boot / 设备 1F0B·1F07·1F06 / 驱动绑定 / 电源等）。
-  ② ③ 卡片点“v3.2.0 全功能（官方 FULL，推荐）”填入官方 FULL EFI；下方应显示
-     “✔ 官方 v3.2.0 FULL · 显示由 DISPLAY.CFG 驱动 · DEVID 支持 · SHA256 …”。
+步骤 3  界面首页与顶部环境检测
+  程序启动后直接进入“1 · 写入并试跑”页；顶部“环境检测”显示管理员 / UEFI / Secure Boot /
+  设备 1F0B·1F07·1F06 / 驱动绑定 / 电源等（只读）。
+  v1.4.3 起已移除“1 · 准备 EFI / VBIOS”页：无需选择 EFI，一键流程 / 部署固定使用内置官方
+  v3.2.0 FULL EFI（SHA256 校验）与内置原版 V19。
 
-步骤 4  “2 · 写入并试跑”页（推荐直接一键）
+步骤 4  “1 · 写入并试跑”页（推荐直接一键）
   一键卡片：
     - 勾选“高刷闪屏修复（显存恒频）”（默认开）、“重启后自动续跑”（默认开）；
     - 驱动路线单选：方案 B · 保留现有魔改驱动（1F0B，默认）/ 方案 A · 切官方驱动（2070 / 2060S）；
@@ -456,7 +446,7 @@ Layer 4  物理出图（两个口二选一，均为原生信号）：
   ⚠ 解锁是易失性的：不要使用睡眠 S3；断电或休眠后需重新走解锁启动项。
   ⚠ 方案 A 会在重启后安装官方驱动并把设备切到 1F07 / 1F06；若黑屏请准备核显 / 远程桌面 / WinRE。
 
-步骤 6  “3 · 验证与文档”页：显示状态验证 · 三级校验
+步骤 6  “2 · 验证与文档”页：显示状态验证 · 三级校验
   点“运行显示状态验证”：只读运行 verify_all()（内置文件哈希 / 固定运行目录 / ESP 与 EFI 部署 /
   DISPLAY·REBAR·DEVID 策略 / 启动项 / Gen3 任务 / EFI 日志 / 设备与驱动 / 算力 / PCIe / 显示 /
   注册表 / 电源 / 待重启项）并附 verify_display_state.py 原始输出。标签显示
@@ -481,14 +471,7 @@ Layer 4  物理出图（两个口二选一，均为原生信号）：
 --------------------------------------------------------------------------------
 【5】界面按钮速查
 --------------------------------------------------------------------------------
-[1 · 准备]
-  选择 VBIOS 文件… / 另存为… / 补丁档位 / 生成补丁 VBIOS
-                         V19 默认（J5 HDMI 2.0b + J1 DP 1.4a）；V17 仅 J5；V16 纯 DVI-D 对照
-  v3.2.0 全功能（官方 FULL，推荐）
-                         唯一内置 EFI 按钮：填入上游官方 FULL EFI（SHA256 校验）
-  高级：从 cmpunlocker 源码构建 EFI
-                         折叠区，v1.4.0 不用于部署
-[2 · 写入并试跑]
+[1 · 写入并试跑]
   ▶ 一键执行（含永久解锁）
                          一键安装 / 修复：官方 v3.2.0 FULL EFI + 官方显示栈 + Gen3 + 恒频补丁 +
                          电源保护 + 续跑任务 + 预检；失败自动回滚
@@ -506,11 +489,11 @@ Layer 4  物理出图（两个口二选一，均为原生信号）：
   ⑥ 常用调优 + 任务与维护
                          安装器 v3.2.0、应用 / 还原 Gen3 与电源、仅切高性能电源、ReBAR、
                          DEVID 开关、恢复原生 1F0B、Gen3 自动重试安装 / 还原、只读检测
-[3 · 验证与文档]
+[2 · 验证与文档]
   运行显示状态验证 · 三级校验  只读 verify_all() + verify_display_state.py，按 pass / warn / fail 计数
   导出 JSON                    另存校验结果（默认 C:\ProgramData\40HXUnlock\oneclick\last-verify.json）
   使用说明 / 08 修复指南 / 09 说明 / 上游 01–07   打开对应文档
-[4 · 关于作者]
+[3 · 关于作者]
   作者 GitHub / 项目仓库 / Releases / Issues / 上游致谢与许可 / 免责声明
 [命令行]
   --dry-run [B|A] [out]   只读预演； --resume [out]  续跑； --gen3-report out  环境只读报告；
@@ -567,7 +550,7 @@ Q6 重启后仍然黑屏或只有 1024x768？
       4) 在"3 · 验证"运行验证，看日志里 EDID / QDC / 扫描行细节；仍不行请把日志和
          %LOCALAPPDATA%\CMP40HX-Unlock\logs 里的文件发给研究者分析。
       5) 若验证显示 conn=0x0 / active=0x0，且 Out 0x100: EDID rc=-121、I2CRead 全 0
-         （默认覆盖在这类卡上会出现）：说明 J5 的 DDC/EDID 没读出来。回到"2 · 写入并试跑"
+         （默认覆盖在这类卡上会出现）：说明 J5 的 DDC/EDID 没读出来。回到"1 · 写入并试跑"
          确认勾选"强制连接 J5（DevicesConnected=0x100）"（v1.3.11 默认已勾选）→ 重新写入注册表 → 必须真重启
          （快速启动会绕过，先 powercfg /h off 或彻底关机再开）。这样可先出画面，但通常
          只是 1024×768 匿名屏（非即插即用）；要原生 4K60/2K120 需恢复 DDC：清理并重插 J5
@@ -579,7 +562,7 @@ Q6 重启后仍然黑屏或只有 1024x768？
          换一根确定完好的 DP 线直连显示器（不要用 DP→HDMI 转接头）。
       9) 验证里若 GPU[0] 仍 conn=0x0（无 0x400）说明 DP 未握手；若 conn=0x400 有画面但
          4K@120/144 不稳定（掉线/回退 60Hz/白屏）属上游已知 WIP，先降到 4K60 或 4K95 使用。
-      10) 详细取证与排查见随附 docs/06-displayport-j1-forensics.md（“3 · 验证与文档”页按钮）。
+      10) 详细取证与排查见随附 docs/06-displayport-j1-forensics.md（“2 · 验证与文档”页按钮）。
 
 Q7 一次试跑后卡在启动 Logo / 黑屏进不了系统？
    A：长按电源键强制关机，再开机——BootNext 只生效一次，第二次会回到 Windows。
@@ -722,7 +705,7 @@ Q16 为什么有好几个 EFI？选哪个？静默版、全功能版和旧版有
         SHA256 769e5665d5f5d4fd923fd36a363c922491a42e64978f29c6ac5f71acc2f8b77b。
       三者都可被工具校验（PE32+ / x86-64 / Subsystem=10、GEN3/REBAR 策略读取标记，
       全功能版额外校验 DEVID 策略标记、tpc_unlk 与 7-Gate 摘要）。首选“内置 v3.1.5
-      全功能版”；也可在“1 · 准备”页用源码自动构建。
+      （v1.4.3 起界面已移除该入口；源码构建仅保留在 core / 自检中作研究参考，产物不用于部署）。
 
 Q17 怎么开启 2070 / 2060 SUPER 模式（DEVID 切换）？有什么前提？
    A：1) ③ 页先点“内置 v3.1.5 全功能版”（只有 v3.1.5 全功能版支持 DEVID，v3.1.0 / v3.0.0 不含此能力）；
@@ -841,7 +824,7 @@ ESP 策略与日志：
       镜像 SHA256、PCI ID、版本号、5 段校验和是否全 0、是否等于参考原版。
       结果写入 check.txt（不写则仅在控制台输出；exe 为窗口程序，建议总带输出文件）。
   CMP40HX_DisplayUnlock_Tool.exe --patch-vbios "D://path//TU106(40hx).rom" "D://path//out_V19.bin" patch.txt
-      与界面"生成补丁 VBIOS"完全等价，默认 V19（J5 HDMI 2.0b + J1 原生 DP 1.4a）；
+      命令行手动生成补丁镜像（界面已移除 VBIOS 准备步骤），默认 V19（J5 HDMI 2.0b + J1 原生 DP 1.4a）；
       在末尾加 --profile v17 或 --profile v16 可选其他档位（--pure-dvid 等价 v16，兼容旧脚本）。
       CMP40HX_DisplayUnlock_Tool.exe --selftest st.txt
       核心逻辑自检（非破坏性）。
@@ -862,7 +845,7 @@ ESP 策略与日志：
 --------------------------------------------------------------------------------
 【9】版本、来源与免责声明
 --------------------------------------------------------------------------------
-工具版本：v1.4.2（2026-12-27；同步上游官方 v3.2.0 工具链：官方 FULL EFI、
+工具版本：v1.4.3（2026-12-27；同步上游官方 v3.2.0 工具链：官方 FULL EFI、
   官方显示栈 -display-enable / -display-disable、高刷显存恒频补丁、电源保护、三级校验、
   一键续跑 / 自动回滚、A/B 驱动路线、只读预演）
 上游官方组件来源：CMP40HX-Windows-v3.2.0（40HXInstaller.exe / 40HXCheck.exe / 40HXUninstaller.exe /
@@ -902,9 +885,9 @@ ESP 策略与日志：
 --------------------------------------------------------------------------------
 1. 管理员运行 CMP40HX_DisplayUnlock_Tool.exe（双击会自动弹 UAC；单实例保护，勿开两个）。
    启动后先阅读风险提示弹窗（接口锈死 / 氧化 / 积灰 / 接触不良等点不亮原因），点“我已知晓，继续”。
-2. “1 · 准备”页：③ 卡片点“v3.2.0 全功能（官方 FULL，推荐）”填入官方 v3.2.0 FULL EFI
-   （无需手动导出 VBIOS；工具内置官方 V19 原版镜像）。
-3. “2 · 写入并试跑”页一键卡片：
+2. 直接进入“1 · 写入并试跑”页（v1.4.3 起无“准备 EFI / VBIOS”页：一键流程固定使用内置官方
+   v3.2.0 FULL EFI 与原版 V19，无需手动选择 EFI 或导出 VBIOS）。
+3. “1 · 写入并试跑”页一键卡片：
    - 驱动路线选 方案 B（默认，保留现有魔改驱动 1F0B）或 方案 A（切官方驱动 1F07 / 1F06，
      需先把 NVIDIA 官方 621.40 / 621.47 安装包放入 C:\ProgramData\40HXUnlock\driver\ 或
      程序目录 drivers\，本工具不会自动下载）；
@@ -912,7 +895,7 @@ ESP 策略与日志：
    - 可先点“预演（只读，不写入）”确认步骤，再点“▶ 一键执行（含永久解锁）”→ 确认。
 4. 按提示重启（shutdown /r /t 15）；重启后固件运行 “40HX Unlock” 解锁 EFI，登录后约 25 秒
    “40HX OneClick Resume” 自动续跑（方案 A 会装驱动 / 切显示，必要时再次重启）并完成校验。
-5. “3 · 验证与文档”页点“运行显示状态验证”，看到“✔ 校验通过”或“▲ 有提醒项”与
+5. “2 · 验证与文档”页点“运行显示状态验证”，看到“✔ 校验通过”或“▲ 有提醒项”与
    3840x2160@60 / pclk≈594 MHz 即出图成功；可“导出 JSON”保存结果。若失败，一键流程会自动回滚，
    按界面提示与 docs/08 修复指南排查（黑屏时准备核显 / 远程桌面 / WinRE）。
 6. 不要使用睡眠 S3（易失性解锁会丢失）；需要恢复时点“回滚全部改动”，或使用独立的

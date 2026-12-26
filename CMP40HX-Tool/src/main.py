@@ -485,7 +485,6 @@ def run_selftest(out_path: str | None = None) -> int:
         assert app_mod.DEFAULT_FORCE_J5 is False
         assert app_mod.DEFAULT_GEN3_IN_ONECLICK is True
         assert app_mod.DEFAULT_POWER_PLAN is False
-        assert app_mod.DEFAULT_EFI_BUILTIN == "v320"
         assert app_mod.DEFAULT_STRIPE_FIX is True
         assert app_mod.DEFAULT_RESUME is True
         assert app_mod.DEFAULT_DRIVER_ROUTE == "B"
@@ -499,11 +498,12 @@ def run_selftest(out_path: str | None = None) -> int:
             assert "self.stripe_fix = tk.BooleanVar(value=DEFAULT_STRIPE_FIX)" in src
             assert "self.resume_after_reboot = tk.BooleanVar(value=DEFAULT_RESUME)" in src
             assert "self.driver_route = tk.StringVar(value=DEFAULT_DRIVER_ROUTE)" in src
-            assert "self.efi_path = tk.StringVar(value=str(_default_efi)" in src
+            assert "tab_prepare" not in src and "_build_tab_prepare" not in src
+            assert "efi_path = tk.StringVar" not in src
             assert 'if "force_j5" in c:\n            self.force_j5.set(bool(c.get("force_j5")))' in src
         return (
-            "default v320 EFI + stripe_fix=True + resume=True + driver_route=B + "
-            "gen3_in_oneclick=True + apply_power_plan=False; old allinone/v315 config migrates to v320"
+            "default v320 EFI (bundled, no prepare tab) + stripe_fix=True + resume=True + driver_route=B + "
+            "gen3_in_oneclick=True + apply_power_plan=False"
         )
 
     def t_stripe_fix():
@@ -617,11 +617,6 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
         win._validate_installer_ui(quiet=True)
         import core
 
-        if core.bundled_efi_path("v320") is not None:
-            win._efi_builtin = "v320"
-            win.efi_path.set(str(core.bundled_efi_path("v320")))
-            win._validate_efi_ui(quiet=True)
-
         if 0 < tab < win.nb.index("end"):
             win.after(350, lambda: win.nb.select(tab))
 
@@ -660,7 +655,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     win._close_startup_risk()
                 except Exception as exc:
                     popup_err = f"{type(exc).__name__}: {exc}"
-                win.nb.select(1)
+                win.nb.select(0)
                 win.update_idletasks()
                 win.update()
                 btn = win.btn_one_click
@@ -672,11 +667,10 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     btn.winfo_ismapped() and btn.winfo_width() > 0 and bx0 >= wx0 and bx1 <= wx1
                 )
                 bundled_buttons_ok = bool(
-                    hasattr(win, "btn_bundled_allinone")
-                    and not hasattr(win, "btn_bundled_v300")
-                    and "v3.2.0" in win.btn_bundled_allinone.cget("text")
-                    and "全功能" in win.btn_bundled_allinone.cget("text")
-                    and win._efi_builtin == "v320"
+                    core.bundled_efi_path("v320") is not None
+                    and not hasattr(win, "tab_prepare")
+                    and not hasattr(win, "btn_bundled_allinone")
+                    and win.nb.index("end") == 3
                 )
                 inst_lbl = win.lbl_installer_kind.cget("text") if hasattr(win, "lbl_installer_kind") else ""
                 bundled_installer_ok = bool(
@@ -717,7 +711,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
 
                 author_ok = bool(
                     hasattr(win, "tab_author")
-                    and win.nb.index("end") == 4
+                    and win.nb.index("end") == 3
                     and "Sbaoor-fly" in _author_link_text("author")
                     and "40HX_Display_unlock" in _author_link_text("project")
                     and "cmp40hx-display-unlock" in _author_link_text("cat3399")
@@ -749,7 +743,6 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     f"icon_loaded={getattr(win, '_icon_loaded', False)}",
                     f"persist_unlock={win.persist_unlock.get()}",
                     f"force_j5={win.force_j5.get()}",
-                    f"efi_builtin={win._efi_builtin or ''}",
                     f"oneclick_button={btn.cget('text')}",
                     f"gen3_in_oneclick={win.gen3_in_oneclick.get()}",
                     f"apply_power_plan={win.apply_power_plan.get()}",
@@ -762,8 +755,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     f"risk_text_ok={risk_text_ok}",
                     f"popup_ok={popup_ok}" + (f" ({popup_err})" if popup_err else ""),
                     f"oneclick_visible={oneclick_ok} btn_x={bx0}-{bx1} win_x={wx0}-{wx1}",
-                    f"allinone_button={win.btn_bundled_allinone.cget('text') if hasattr(win, 'btn_bundled_allinone') else 'missing'}",
-                    f"efi_builtin={win._efi_builtin or ''} has_old_v300_btn={hasattr(win, 'btn_bundled_v300')}",
+                    f"prepare_tab_present={hasattr(win, 'tab_prepare')}",
                     f"installer_label={inst_lbl}",
                     f"bundled_installer_ok={bundled_installer_ok}",
                     f"stripe_fix={win.stripe_fix.get()} resume_after_reboot={win.resume_after_reboot.get()} "
@@ -775,7 +767,6 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     f"author_tab={author_ok} author_link={_author_link_text('author')}",
                     f"project_link={_author_link_text('project')}",
                     f"upstream_links=cat3399:{_author_link_text('cat3399')} cyridd:{_author_link_text('cyridd')}",
-                    f"efi_hint={win.lbl_efi.cget('text')[:140]}",
                 ]
                 _write_report(lines, out_path)
                 result["ok"] = all_ok
@@ -826,7 +817,7 @@ def run_check_vbios(rom_path: str, out_path: str | None = None) -> int:
 def run_patch_vbios(
     rom_path: str, out_rom: str, out_report: str | None = None, profile: str = "v19"
 ) -> int:
-    """命令行模式：调用官方 patch_vbios.py 生成 V19/V17/V16 镜像（与界面“生成补丁 VBIOS”等价）。"""
+    """命令行模式：调用官方 patch_vbios.py 生成 V19/V17/V16 镜像（界面已移除 VBIOS 准备步骤，仅命令行保留）。"""
     import core
 
     lines: list[str] = []

@@ -2,9 +2,20 @@
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
 图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程并打包为单文件 exe。
-当前工具版本 **`v1.4.2`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
+当前工具版本 **`v1.4.3`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
 `40HXUninstaller.exe`、官方 FULL EFI `40HXUNLK-v3.2.0-full.efi`、`cmp40hx_v19.bin`），
 并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
+
+**v1.4.3 变更（界面精简：移除“1 · 准备 EFI / VBIOS”页）**
+- `src/app.py`：
+  - 删除第 1 页“1 · 准备 EFI / VBIOS”整页（原 ① 原始 VBIOS、② 生成补丁 VBIOS、③ UEFI 解锁程序及源码构建入口）；
+  - 界面改为 3 个标签页：**1 · 写入并试跑 / 2 · 验证与文档 / 3 · 关于作者**；
+  - 一键流程、部署与回滚固定使用内置官方 v3.2.0 FULL EFI 与内置原版 V19，无需界面选择 EFI 或准备 VBIOS；
+  - 清理 `efi_path` / `efi_builtin` / `src_dir` 等界面状态与 `config.json` 写入（旧配置中的这些键自动忽略）；
+  - `_refresh_devid_hint()` 固定提示“EFI：内置官方 v3.2.0 FULL（支持 DEVID）”。
+- 命令行能力保留：`--check-vbios` / `--patch-vbios` 仍可手动校验 VBIOS 或生成 V19/V17/V16 补丁镜像（界面不再提供入口）。
+- `src/main.py`：`--gui-selftest` 同步改为 3 页断言（无 `tab_prepare`、无 `btn_bundled_allinone`、`nb.index("end") == 3`）。
+- 工具版本升至 **v1.4.3**。
 
 **v1.4.2 变更（Reset-All 彻底清理第三方 / 旧版残留）**
 - `CMP40HX-Reset-All.py`：
@@ -156,7 +167,7 @@ CMP40HX-Tool/
 │   ├─ core.py                 非界面逻辑：v3.2.0 官方工具链调用、官方显示栈、恒频补丁、电源保护、
 │   │                          三级校验、一键流程 + 续跑 + 自动回滚、驱动包发现、环境检测
 │   │                          （1F0B/1F07/1F06）、VBIOS 补丁（V19/V17/V16）
-│   └─ app.py                  Tkinter 界面（浅色扁平主题 + 启动风险弹窗 + 4 个标签页）
+│   └─ app.py                  Tkinter 界面（浅色扁平主题 + 启动风险弹窗 + 3 个标签页）
 └─ assets/
     ├─ 使用说明.txt             随 exe 打包的说明文档
     ├─ icon.ico / icon.png      软件图标
@@ -176,24 +187,15 @@ CMP40HX-Tool/
 
 ## 界面功能
 
-> 顶部标题栏含“关于作者”快捷按钮；4 个标签页：**1 · 准备 / 2 · 写入并试跑 / 3 · 验证与文档 / 4 · 关于作者**；
-> 状态栏显示 `v1.4.0 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.0 FULL EFI`。
+> 顶部标题栏含“关于作者”快捷按钮；3 个标签页：**1 · 写入并试跑 / 2 · 验证与文档 / 3 · 关于作者**；
+> 状态栏显示 `v1.4.3 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.0 FULL EFI`。
 
 1. **启动风险弹窗（每次启动）**：提示操作风险（注册表 / ESP / UEFI 启动项 / 电源与 PCIe 设置；
    需备份 ESP、准备核显/远程桌面/恢复 U 盘、关闭 Secure Boot）与接口点不亮原因（氧化锈死、积灰、
    接触不良、线材/转接头、EDID、睡眠 S3 等），点“我已知晓，继续”进入。
 2. **浅色扁平界面 + 环境检测（只读）**：管理员 / 固件 / Secure Boot / 设备 `1F0B` `1F07` `1F06`
    在位与驱动绑定 / 显示类键 / 电源与 ASPM / Gen3 登录任务等；`--gui-selftest` 校验控件与默认值。
-3. **1 · 准备**：
-   - VBIOS：校验 GPU-Z 导出的 327,168 B 原始 V19 镜像（也支持带 IFR 头的整卡转储自动提取），
-     支持 `--patch-vbios --profile v19|v17|v16`（调用 `assets/vendor/v320/display/patch_vbios.py`）；
-   - **③ UEFI 解锁程序（上游 v3.2.0 官方 FULL）**：只有一个按钮
-     **“v3.2.0 全功能（官方 FULL，推荐）”**（`self.btn_bundled_allinone`），自动填入官方
-     FULL EFI 并把 `_efi_builtin` 置为 `v320`；校验标签显示
-     “✔ 官方 v3.2.0 FULL · 显示由 DISPLAY.CFG 驱动 · DEVID 支持 · SHA256 …”。
-     非官方 FULL 仅黄字提示“部署/一键只接受内置官方 FULL”；
-   - 折叠区“高级：从 cmpunlocker 源码构建 EFI（不推荐，v1.4.0 不用于部署）”保留源码构建入口。
-4. **2 · 写入并试跑**：
+3. **1 · 写入并试跑**：
    - **▶ 一键安装 / 修复（社区整合 v3.2.0 流程 · 推荐）**卡片：
      - 勾选 **“高刷闪屏修复（显存恒频）”**（`stripe_fix`，默认开）、**“重启后自动续跑”**
        （`resume_after_reboot`，默认开）；
@@ -225,7 +227,7 @@ CMP40HX-Tool/
    - **回滚全部改动**（`rollback_all`）：`-display-disable`（含 Undo 恒频补丁）→ `-nodevid-swap` →
      `40HXUninstaller.exe -y -silent`（或删除已部署 EFI 并恢复 `bootx64.efi.40hx.bak`）→
      还原电源快照 → 清理自建任务与 `REBAR.CFG` / `DEVID.CFG` / `DISPLAY.CFG` 残留（返回 `ok/notes/errors`）。
-5. **3 · 验证与文档**：
+4. **2 · 验证与文档**：
    - **显示状态验证 · 三级校验**：先 `verify_all(route=None)`（只读）再 `verify_display_state.py`；
      条目覆盖 `pkg_core`（内置文件哈希）/ `runtime_copy` / `esp` / `efi_deployed` / `efi_backup` /
      `cfg_devid` / `cfg_rebar` / `cfg_display` / `boot_entry` / `task_gen3` / `efi_log` / `device_live` /
@@ -233,7 +235,7 @@ CMP40HX-Tool/
      `pending_reboot`；标签按 `status` 显示“✔ 校验通过 / ▲ 有提醒项 / ✘ 校验未通过”与计数；
      默认保存 `last-verify.json`，点“导出 JSON”（`btn_export_verify`）另存任意路径（`verify_save_json`）；
    - 文档卡片：`使用说明.txt`、上游 `01–07`、`08-上游v3.2.0-修复指南.md`、`09-上游v3.2.0-说明.md`。
-6. **4 · 关于作者**：作者 sbaoor 的 GitHub / 项目仓库 / Releases / Issues / Actions 链接，引用项目
+5. **3 · 关于作者**：作者 sbaoor 的 GitHub / 项目仓库 / Releases / Issues / Actions 链接，引用项目
    致谢（cat3399、Cyridd、官方 v3.2.0 组件与社区整合包），展望与免责声明。
 
 ## 构建

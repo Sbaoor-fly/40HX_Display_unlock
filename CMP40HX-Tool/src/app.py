@@ -65,7 +65,6 @@ BTN_STYLES = {
 # 首次启动 / 没有历史 config.json 时的默认选择；已保存的显式选择仍优先（force_j5=true 会保留）。
 # v1.3.13：默认不勾选强制连接 J5，避免干扰 J1 原生 DP 输出；仅无信号降级时才手动勾选。
 # v1.4.0：EFI 全部改用上游官方 v3.2.0 FULL（不再自带/使用自编译旧 EFI）。
-DEFAULT_EFI_BUILTIN = "v320"
 DEFAULT_FORCE_J5 = False
 # v1.3.15：Gen3 与“电源计划”拆开：Gen3 优化默认勾选；切换高性能电源计划单独一项且默认不勾选。
 DEFAULT_GEN3_IN_ONECLICK = True
@@ -110,7 +109,7 @@ STARTUP_RISK_SECTIONS = (
 )
 STARTUP_RISK_TEXT = "\n\n".join(f"{h}\n{b}" for h, b in STARTUP_RISK_SECTIONS)
 
-# 作者与项目链接（“4 · 关于作者”页）
+# 作者与项目链接（“3 · 关于作者”页）
 AUTHOR_NAME = "sbaoor"
 AUTHOR_GITHUB = "https://github.com/Sbaoor-fly"
 PROJECT_REPO_URL = "https://github.com/Sbaoor-fly/40HX_Display_unlock"
@@ -126,9 +125,6 @@ class App(tk.Tk):
         super().__init__()
         self._startup_popup = bool(startup_popup)
         self._risk_win = None
-        self._efi_info: dict | None = None
-        _default_efi = core.bundled_efi_path(DEFAULT_EFI_BUILTIN)
-        self._efi_builtin: str | None = DEFAULT_EFI_BUILTIN if _default_efi is not None else None
         self._installer_info: dict | None = None
         self._devid_state: str | None = None
         self.font = self._pick_font()
@@ -151,8 +147,6 @@ class App(tk.Tk):
         self._q: queue.Queue = queue.Queue()
         self.busy = False
         self._action_buttons: list[tk.Button] = []
-        self._out_custom = False
-        self._last_patch: dict | None = None
         self.env_cache: dict = {}
         self._chip_states: dict[str, tuple[str, str]] = {}
         self._env_expanded = False
@@ -161,7 +155,6 @@ class App(tk.Tk):
         self._tab_yview: dict[int, float] = {}
         self._tab_inited: set[int] = set()
         self._current_tab = 0
-        self._efi_buttons: dict[str, tk.Button] = {}
         self.author_link_labels: dict[str, tk.Label] = {}
         self._tooltips: dict[tk.Misc, str] = {}
         self._tip_win = None
@@ -169,9 +162,6 @@ class App(tk.Tk):
         self._inputs_setting = False
 
         # 变量
-        self.vbios_in = tk.StringVar()
-        self.vbios_out = tk.StringVar()
-        self.vbios_profile = tk.StringVar(value="v19")
         self.force_j5 = tk.BooleanVar(value=DEFAULT_FORCE_J5)
         self.persist_unlock = tk.BooleanVar(value=True)
         self.gen3_in_oneclick = tk.BooleanVar(value=DEFAULT_GEN3_IN_ONECLICK)
@@ -183,8 +173,6 @@ class App(tk.Tk):
         self.driver_route = tk.StringVar(value=DEFAULT_DRIVER_ROUTE)
         self.driver_exe = tk.StringVar()
         self.installer_exe = tk.StringVar()
-        self.efi_path = tk.StringVar(value=str(_default_efi) if _default_efi is not None else "")
-        self.src_dir = tk.StringVar()
         self.status_var = tk.StringVar(value="就绪")
         self._verify_result: dict | None = None
         self._driver_info: dict | None = None
@@ -242,17 +230,6 @@ class App(tk.Tk):
 
     def _apply_cfg(self) -> None:
         c = self.cfg or {}
-        legacy_cfg = "profile" not in c
-        if c.get("vbios_in"):
-            self.vbios_in.set(c["vbios_in"])
-        if c.get("profile") in core.VBIOS_PROFILES:
-            self.vbios_profile.set(c["profile"])
-        elif c.get("pure_dvid"):
-            self.vbios_profile.set("v16")
-        if c.get("vbios_out"):
-            self.vbios_out.set(c["vbios_out"])
-            # 旧版配置（无 profile 键）的输出名是 _V17.bin，升级后默认 V19，自动改回默认命名
-            self._out_custom = not legacy_cfg
         if "force_j5" in c:
             self.force_j5.set(bool(c.get("force_j5")))
         if c.get("persist_unlock") is False:
@@ -279,49 +256,12 @@ class App(tk.Tk):
             self.driver_exe.set(c["driver_exe"])
         if c.get("installer_exe") and Path(c["installer_exe"]).is_file():
             self.installer_exe.set(c["installer_exe"])
-        # EFI 默认选 v3.2.0 官方 FULL；旧配置里的 allinone / v315 一律迁移到 v320。
-        saved_builtin = str(c.get("efi_builtin") or "")
-        saved_efi_path = str(c.get("efi_path") or "")
-        if saved_builtin:
-            if saved_builtin in ("v315", "allinone", "full"):
-                saved_builtin = "v320"
-            bp = core.bundled_efi_path(saved_builtin)
-            if bp is not None:
-                self._efi_builtin = saved_builtin
-                self.efi_path.set(str(bp))
-            else:
-                # 保存的内置版本失效时回到默认 v320，而不是留下空选择。
-                fallback = core.bundled_efi_path(DEFAULT_EFI_BUILTIN)
-                self._efi_builtin = DEFAULT_EFI_BUILTIN if fallback is not None else None
-                self.efi_path.set(str(fallback) if fallback is not None else "")
-        elif saved_efi_path:
-            self._efi_builtin = None
-            self.efi_path.set(saved_efi_path)
-        # else: 空配置/旧配置未记录 EFI → 保持 __init__ 中的 v320 默认值。
-        if c.get("src_dir"):
-            self.src_dir.set(c["src_dir"])
-        if self.vbios_in.get().strip() and not self._out_custom:
-            self._update_out_path()
-        self._refresh_profile_hint()
-        self._validate_vbios_ui(quiet=True)
-        self._validate_vbios_out_ui(quiet=True)
-        self._validate_efi_ui(quiet=True)
         self._validate_installer_ui(quiet=True)
         self._refresh_devid_hint()
         self._refresh_driver_hint()
 
     def _save_cfg(self) -> None:
-        efi_raw = self.efi_path.get().strip()
-        builtin = self._efi_builtin
-        if builtin:
-            bp = core.bundled_efi_path(builtin)
-            if bp is None or efi_raw != str(bp):
-                builtin = None
-                self._efi_builtin = None
         data = {
-            "vbios_in": self.vbios_in.get().strip(),
-            "vbios_out": self.vbios_out.get().strip(),
-            "profile": self.vbios_profile.get(),
             "force_j5": bool(self.force_j5.get()),
             "persist_unlock": bool(self.persist_unlock.get()),
             "gen3_in_oneclick": bool(self.gen3_in_oneclick.get()),
@@ -334,9 +274,6 @@ class App(tk.Tk):
             "driver_route": self.driver_route.get(),
             "driver_exe": self.driver_exe.get().strip(),
             "installer_exe": self.installer_exe.get().strip(),
-            "efi_path": "" if builtin else efi_raw,
-            "efi_builtin": builtin or "",
-            "src_dir": self.src_dir.get().strip(),
         }
         try:
             (self.work_dir / "config.json").write_text(
@@ -751,15 +688,12 @@ class App(tk.Tk):
         self.nb = ttk.Notebook(body)
         self.nb.pack(fill="both", expand=True)
         self._style_notebook()
-        self.tab_prepare = tk.Frame(self.nb, bg=BG)
         self.tab_install = tk.Frame(self.nb, bg=BG)
         self.tab_verify = tk.Frame(self.nb, bg=BG)
         self.tab_author = tk.Frame(self.nb, bg=BG)
-        self.nb.add(self.tab_prepare, text="  1 · 准备 VBIOS 与 EFI  ")
-        self.nb.add(self.tab_install, text="  2 · 写入并试跑  ")
-        self.nb.add(self.tab_verify, text="  3 · 验证与文档  ")
-        self.nb.add(self.tab_author, text="  4 · 关于作者  ")
-        self._build_tab_prepare()
+        self.nb.add(self.tab_install, text="  1 · 写入并试跑  ")
+        self.nb.add(self.tab_verify, text="  2 · 验证与文档  ")
+        self.nb.add(self.tab_author, text="  3 · 关于作者  ")
         self._build_tab_install()
         self._build_tab_verify()
         self._build_tab_author()
@@ -1117,7 +1051,7 @@ class App(tk.Tk):
             )
             tip = (
                 f"⚠ {bad_dev} 设备没有可用驱动（{info.get('devid_no_driver_problem') or '设备未接管'}）："
-                "请到“2 · 写入并试跑”页 ⑥ 常用调优区点“恢复原生 1F0B”后重启，或装官方驱动 621.40 / 621.47"
+                "请到“1 · 写入并试跑”页 ⑥ 常用调优区点“恢复原生 1F0B”后重启，或装官方驱动 621.40 / 621.47"
             )
         self._set_tooltip(self.lbl_env_summary, tip)
         try:
@@ -1315,461 +1249,25 @@ class App(tk.Tk):
             self.log(
                 f"⚠ 检测到进阶设备 ID {(info.get('devid_no_driver') or '').upper()} 已启用但当前没有可用驱动"
                 f"（{info.get('devid_no_driver_problem') or '设备未接管'}）：nvlddmkm 未运行，nvidia-smi / Gen3 任务都会失败。"
-                "处理方法：“2 · 写入并试跑”页 ⑥ 常用调优区点“恢复原生 1F0B”后重启；"
+                "处理方法：“1 · 写入并试跑”页 ⑥ 常用调优区点“恢复原生 1F0B”后重启；"
                 "或安装官方未修改驱动 621.40 / 621.47 再使用 2070 / 2060 SUPER 模式。",
                 "warn",
             )
-
-    # ------------------------------------------------------------------ #
-    # Tab 1 · 准备
-    # ------------------------------------------------------------------ #
-    def _build_tab_prepare(self) -> None:
-        inner = self._scrollable(self.tab_prepare)
-        tab = tk.Frame(inner, bg=BG)
-        tab.pack(fill="both", expand=True, padx=4, pady=10)
-
-        # ① 原始 VBIOS
-        b = self._card(tab)
-        self._card_title(
-            b,
-            "① 原始 VBIOS",
-            "GPU-Z 导出的本卡原版 ROM（327,168 字节 .rom / .bin）",
-            details="GPU-Z → Advanced（高级）→ NVIDIA BIOS → Save to file，得到 327,168 字节的 .rom / .bin 文件；"
-            "也支持约 1 MB 带 NVGI(IFR) 头的整卡转储，会自动定位并提取内嵌 PCI ROM。"
-            "本工具只读取它生成补丁镜像，不会刷写显卡 SPI。",
-        )
-        row = tk.Frame(b, bg=CARD)
-        row.pack(fill="x")
-        self.e_vbios = self._entry(row, self.vbios_in)
-        self.e_vbios.pack(side="left", fill="x", expand=True, ipady=4)
-        self.e_vbios.bind("<FocusOut>", lambda _e: self._validate_vbios_ui(quiet=True))
-        self.e_vbios.bind("<Return>", lambda _e: self._validate_vbios_ui(quiet=False))
-        self._btn(row, "选择文件…", self._pick_vbios).pack(side="left", padx=(8, 0))
-        self.lbl_vbios = self._status_label(b, text="尚未选择文件", fg=MUTED)
-
-        # ② 补丁 VBIOS
-        b = self._card(tab)
-        self._card_title(
-            b,
-            "② 生成补丁 VBIOS",
-            "纯软件覆盖生成补丁镜像（不刷写 SPI）",
-            details="调用仓库官方 patch_vbios.py（V19 / V17 / V16）：恢复 DCB / Connector / GPIO、PMU 安全时钟、"
-            "TU106 完整 TMDS SOR_PLL；默认 V19 同时补齐 DP PHY / PLL / LEVELS，解锁 J5 HDMI 2.0b 与 J1 原生 DP 1.4a。",
-        )
-        row_out = tk.Frame(b, bg=CARD)
-        row_out.pack(fill="x")
-        tk.Label(row_out, text="输出文件", font=(self.font, 9), bg=CARD, fg=MUTED).pack(side="left", padx=(0, 8))
-        self.e_vbios_out = self._entry(row_out, self.vbios_out)
-        self.e_vbios_out.pack(side="left", fill="x", expand=True, ipady=4)
-        self.e_vbios_out.bind("<FocusOut>", self._on_out_focus_out)
-        self.e_vbios_out.bind("<Return>", self._on_out_focus_out)
-        self.e_vbios_out.bind("<KeyRelease>", self._on_out_key)
-        self._btn(row_out, "浏览…", self._pick_out, "ghost", small=True, action=False).pack(side="left", padx=(6, 0))
-        self.lbl_out = self._status_label(b, text="", fg=MUTED, pady=(4, 0))
-
-        row = tk.Frame(b, bg=CARD)
-        row.pack(fill="x", pady=(6, 0))
-        tk.Label(row, text="补丁档位", font=(self.font, 9), bg=CARD, fg=MUTED).pack(side="left", padx=(0, 8))
-        for val, txt in (
-            ("v19", "V19 双口（默认）"),
-            ("v17", "V17 J5 HDMI"),
-            ("v16", "V16 纯 DVI-D"),
-        ):
-            tk.Radiobutton(
-                row,
-                text=txt,
-                value=val,
-                variable=self.vbios_profile,
-                command=self._on_profile_toggle,
-                bg=CARD,
-                activebackground=CARD,
-                selectcolor="#ffffff",
-                font=(self.font, 9),
-                fg="#334155",
-                anchor="w",
-                cursor="hand2",
-                takefocus=0,
-            ).pack(side="left", padx=(0, 10))
-        self._btn(row, "生成补丁", self._do_patch, "primary").pack(side="right")
-        self.lbl_profile = self._status_label(b, text="", fg=MUTED, pady=(4, 0))
-        self._collapsible(
-            b,
-            "J1 DP 使用提示与限制",
-            bg=CARD,
-            expanded=False,
-            text="J1 原生 DP 使用提示：需选 V19（V17/V16 不含 DP 修复）；矿卡 J1 母座 Pin 15（AUX+）/Pin 17（AUX-）易氧化，"
-            "需先清理至导通；用 DP 线直连显示器（不要用 DP→HDMI 转接）；使用 J1 DP 时不要勾选“强制连接 J5”。"
-            "若接口锈死、氧化、积灰不干净或接触不良，请先断电清理 / 换线排查（详见启动风险提示）。"
-            "Windows 下 4K60 / 4K95Hz 已实测，4K120 / 4K144Hz 仍是上游 WIP（可能周期性黑屏/掉线）。",
-        )
-        self.lbl_patch = self._status_label(b, text="尚未生成", fg=MUTED, pady=(6, 0))
-
-        # ③ EFI
-        b = self._card(tab)
-        self._card_title(
-            b,
-            "③ UEFI 解锁程序（上游 v3.2.0 官方 FULL）",
-            "官方 FULL 镜像（SHA256 校验）· 显示解锁由 DISPLAY.CFG 驱动",
-            details="v1.4.0 起统一改用上游官方 v3.2.0 FULL EFI（不再自带/使用旧的自编译 v3.1.5 / v3.1.0 / v3.0.0 镜像）：\n"
-            "• 算力 / RT / Gen3 解锁 + ASUS 显示解锁（由 \\EFI\\40HX\\DISPLAY.CFG 驱动） + DEVID 切换\n"
-            "  （DEVID.CFG=1：36 SM→1F07 RTX 2070 / 34 SM→1F06 RTX 2060 SUPER，需官方驱动 621.40 / 621.47）；\n"
-            "• 由官方 40HXInstaller.exe -y -silent 部署到 \\EFI\\40HX\\40HXUNLK.EFI 与 \\EFI\\Boot\\bootx64.efi，\n"
-            "  并注册 “40HX Unlock” 启动项；一键流程会自动置顶并保留原 bootx64 备份（.40hx.bak）。\n"
-            "如需自备 EFI，只有与内置哈希一致的官方 v3.2.0 FULL 才会被部署；旧版 EFI 会被拒绝。",
-        )
-        tk.Label(b, text="内置镜像", font=(self.font, 9), bg=CARD, fg=MUTED).pack(anchor="w")
-        row_b = tk.Frame(b, bg=CARD)
-        row_b.pack(fill="x", pady=(4, 8))
-        self.btn_bundled_allinone = self._btn(
-            row_b, "v3.2.0 全功能（官方 FULL，推荐）", lambda: self._use_bundled_efi("v320"), "ghost", small=True
-        )
-        self.btn_bundled_allinone.pack(side="left")
-        self._efi_buttons = {
-            "v320": self.btn_bundled_allinone,
-        }
-        self._attach_tooltip(
-            self.btn_bundled_allinone,
-            "上游官方 v3.2.0 FULL EFI：算力/RT/Gen3 + 官方 DISPLAY.CFG 显示解锁 + DEVID（2070/2060S）",
-        )
-        row = tk.Frame(b, bg=CARD)
-        row.pack(fill="x")
-        self.e_efi = self._entry(row, self.efi_path)
-        self.e_efi.pack(side="left", fill="x", expand=True, ipady=4)
-        self.e_efi.bind("<FocusOut>", lambda _e: self._validate_efi_ui(quiet=True))
-        self._btn(row, "选择 .EFI…", self._pick_efi).pack(side="left", padx=(8, 0))
-        self.lbl_efi = self._status_label(
-            b, text="尚未选择 EFI 文件（可点上方内置 v3.2.0 官方 FULL，或选择同哈希的官方 FULL .efi）", fg=MUTED
-        )
-
-        tk.Frame(b, bg=BORDER, height=1).pack(fill="x", pady=(8, 4))
-        src_sec = self._collapsible(
-            b, "高级：从 cmpunlocker 源码构建 EFI（不推荐，v1.4.0 不用于部署）", bg=CARD, expanded=False,
-        )
-        src_body = src_sec["body"]
-        hint = tk.Label(
-            src_body,
-            text="v1.4.0 的一键/部署流程只接受与内置哈希一致的官方 v3.2.0 FULL EFI（assets/vendor/v320/efi/40HXUNLK-v3.2.0-full.efi）。"
-            "旧的 cmpunlocker 源码构建（v3.0.0 / v3.1.0 / v3.1.5）产出的自编译 EFI 不含 v3.2.0 的 DISPLAY.CFG / "
-            "FUSE_DISPLAY_V2 标记，已不再用于部署，仅保留作研究参考。",
-            font=(self.font, 8), bg=CARD, fg=MUTED, anchor="w", justify="left", wraplength=0,
-        )
-        hint.pack(fill="x", pady=(2, 4))
-        self._wrap_label(hint, min_wrap=240)
-        row = tk.Frame(src_body, bg=CARD)
-        row.pack(fill="x")
-        self.e_src = self._entry(row, self.src_dir)
-        self.e_src.pack(side="left", fill="x", expand=True, ipady=4)
-        self._btn(row, "选择源码…", self._pick_src).pack(side="left", padx=(8, 0))
-        self._btn(row, "构建 EFI", self._do_build, "secondary").pack(side="left", padx=(6, 0))
-        self.lbl_build = tk.Label(
-            src_body, text="", font=(self.font, 9), bg=CARD, fg=MUTED, anchor="w", justify="left", wraplength=0
-        )
-        self.lbl_build.pack(fill="x", pady=(6, 0))
-        self._wrap_label(self.lbl_build, min_wrap=240)
-
-    _PROFILE_HINTS = {
-        "v19": "V19（默认，推荐）：双口同时解锁 —— J5（DVI-D→HDMI）原生 HDMI 2.0b（4K60 / 2K120）"
-        "+ J1 原生 DisplayPort 1.4a（HBR3 32.4 Gbps，4K60 / 4K95Hz 已实测可用，4K120/144 仍 WIP）。相对 V17 仅多改 96 字节，完整保留 J5 补丁。",
-        "v17": "V17：仅解锁 J5 的 HDMI 2.0b（4K60 / 2K120），不含 J1 原生 DP 的 PHY / PLL / LEVELS 修复；"
-        "如果你只用 J5、或想复现早期 V17 基线，可选此档。",
-        "v16": "V16：仅 J5 纯单链路 DVI-D 基线（HDMI=0，上限 1080p60），一般仅作对照 / 排障用，不推荐日常使用。",
-    }
-
-    def _refresh_profile_hint(self) -> None:
-        p = self.vbios_profile.get()
-        self.lbl_profile.configure(text=self._PROFILE_HINTS.get(p, self._PROFILE_HINTS["v19"]))
-
-    def _on_profile_toggle(self) -> None:
-        self._refresh_profile_hint()
-        if not self._out_custom:
-            self._update_out_path()
-        self._save_cfg()
-
-    def _update_out_path(self) -> None:
-        raw = self.vbios_in.get().strip()
-        if not raw:
-            return
-        p = Path(raw)
-        info = core.VBIOS_PROFILES.get(self.vbios_profile.get(), core.VBIOS_PROFILES["v19"])
-        self.vbios_out.set(str(p.with_name(p.stem + info["suffix"])))
-
-    def _pick_vbios(self) -> None:
-        p = filedialog.askopenfilename(
-            title="选择用 GPU-Z 导出的原始 VBIOS",
-            filetypes=[("VBIOS ROM", "*.rom *.bin"), ("所有文件", "*.*")],
-            parent=self,
-        )
-        if not p:
-            return
-        self.vbios_in.set(p)
-        self._out_custom = False
-        self._update_out_path()
-        self._validate_vbios_ui(quiet=False)
-        self._validate_vbios_out_ui(quiet=True)
-        self._save_cfg()
-
-    def _pick_out(self) -> None:
-        cur = self.vbios_out.get().strip()
-        p = filedialog.asksaveasfilename(
-            title="补丁 VBIOS 另存为",
-            defaultextension=".bin",
-            initialfile=Path(cur).name if cur else "cmp40hx_v19.bin",
-            initialdir=str(Path(cur).parent) if cur else None,
-            filetypes=[("BIN 文件", "*.bin"), ("ROM 文件", "*.rom")],
-            parent=self,
-        )
-        if p:
-            self.vbios_out.set(p)
-            self._out_custom = True
-            self._validate_vbios_out_ui(quiet=False)
-            self._save_cfg()
-
-    def _on_out_key(self, _event=None) -> None:
-        """用户手动编辑输出路径：标记为自定义并即时校验。"""
-        if getattr(self, "_inputs_setting", False):
-            return
-        self._out_custom = True
-        self._validate_vbios_out_ui(quiet=True)
-
-    def _on_out_focus_out(self, _event=None) -> bool:
-        ok = self._validate_vbios_out_ui(quiet=False)
-        self._save_cfg()
-        return ok
-
-    def _validate_vbios_out_ui(self, quiet: bool = False) -> bool:
-        """输出路径校验：非空 / 目录存在 / 后缀 / 与原始 VBIOS 重名冲突 / 将覆盖已有文件。"""
-        if not hasattr(self, "lbl_out"):
-            return True
-        out = self.vbios_out.get().strip()
-        if not out:
-            self.lbl_out.configure(text="✘ 输出路径为空（请填写 .bin / .rom 输出路径）", fg=BAD)
-            return False
-        raw_p = Path(out)
-        name = raw_p.name
-        bad_chars = set('<>"|?*')
-        if not name or any(ch in bad_chars for ch in name) or (":" in name):
-            self.lbl_out.configure(text="✘ 输出路径含非法字符，请重新填写", fg=BAD)
-            return False
-        if not raw_p.parent.exists():
-            self.lbl_out.configure(text=f"✘ 输出目录不存在：{raw_p.parent}", fg=BAD)
-            return False
-        suffix = raw_p.suffix.lower()
-        warn = ""
-        if suffix not in (".bin", ".rom"):
-            warn = "▲ 建议使用 .bin / .rom 后缀（当前后缀可能不方便后续识别）"
-        vice = self.vbios_in.get().strip()
-        if vice:
-            try:
-                same = raw_p.resolve() == Path(vice).resolve()
-            except Exception:
-                same = str(raw_p).lower() == str(Path(vice)).lower()
-            if same:
-                self.lbl_out.configure(text="✘ 输出文件与原始 VBIOS 重名（不能覆盖原文件），请另存为其他文件名", fg=BAD)
-                return False
-        if raw_p.exists() and raw_p.is_dir():
-            self.lbl_out.configure(text=f"✘ 输出路径是目录，请指定文件名：{name}", fg=BAD)
-            return False
-        if raw_p.exists() and suffix in (".bin", ".rom"):
-            text = f"▲ 文件已存在，生成时将被覆盖：{name}"
-            self.lbl_out.configure(text=(warn + "；" + text) if warn else text, fg=AMBER)
-            if not quiet:
-                self.log(f"输出路径已存在同名文件，后续生成将覆盖：{raw_p}", "warn")
-            return True
-        if warn:
-            self.lbl_out.configure(text=warn, fg=AMBER)
-            return True
-        self.lbl_out.configure(text=f"✔ 输出路径可用：{name}", fg=OK)
-        return True
-
-    def _validate_vbios_ui(self, quiet: bool = False) -> bool:
-        raw = self.vbios_in.get().strip()
-        if not raw:
-            self.lbl_vbios.configure(text="尚未选择文件", fg=MUTED)
-            return False
-        try:
-            res = core.validate_vbios_file(raw)
-        except Exception as exc:
-            self.lbl_vbios.configure(text=f"✘ {exc}", fg=BAD)
-            if not quiet:
-                self.log(f"VBIOS 校验失败：{exc}", "err")
-            return False
-        note = "与参考原版摘要一致" if res["exact_stock"] else "摘要与参考原版不同，补丁将逐字节严格校验"
-        extra = ""
-        if res.get("embedded"):
-            extra = f" · IFR转储，已提取内嵌 ROM@0x{res['offset']:X}"
-        elif res.get("version"):
-            extra = f" · v{res['version']}"
-        self.lbl_vbios.configure(
-            text=f"✔ 有效 VBIOS：{res['size']} 字节 · PCI 10DE:1F0B{extra} · SHA256 {res['sha256'][:16]}… · {note}",
-            fg=OK if res["exact_stock"] else AMBER,
-        )
-        if not self.vbios_out.get().strip():
-            self._update_out_path()
-        if not quiet:
-            if res.get("embedded"):
-                self.log(
-                    "VBIOS 校验通过（整卡转储）：文件 {} 字节，偏移 0x{:X} 处提取到 {} 字节 PCI ROM，"
-                    "副本 {} 处，镜像 SHA256={}（{}）".format(
-                        res["file_size"],
-                        res["offset"],
-                        res["size"],
-                        len(res.get("offset_list", [])),
-                        res["sha256"],
-                        note,
-                    ),
-                    "ok",
-                )
-            else:
-                self.log(f"VBIOS 校验通过：{res['sha256']}（{note}）", "ok")
-        return True
-
-    def _pick_efi(self) -> None:
-        p = filedialog.askopenfilename(
-            title="选择官方 v3.2.0 FULL EFI（40HXUNLK-v3.2.0-full.efi，需与内置哈希一致）",
-            filetypes=[("EFI 应用", "*.efi"), ("所有文件", "*.*")],
-            parent=self,
-        )
-        if not p:
-            return
-        self._efi_builtin = None
-        self.efi_path.set(p)
-        self._validate_efi_ui(quiet=False)
-        self._save_cfg()
-
-    def _use_bundled_efi(self, kind: str) -> None:
-        p = core.bundled_efi_path(kind)
-        if p is None:
-            meta = core.BUNDLED_EFIS.get(kind, {})
-            messagebox.showwarning(
-                "内置 EFI 不可用",
-                f"未找到内置 EFI 或 SHA256 校验失败：\n{meta.get('file', kind)}",
-                parent=self,
-            )
-            return
-        self._efi_builtin = kind
-        self.efi_path.set(str(p))
-        self._validate_efi_ui(quiet=False)
-        self._save_cfg()
-        self.log(f"已选择内置 EFI：{p}（SHA256 校验通过）", "ok")
-
-    def _refresh_efi_buttons(self) -> None:
-        """内置 EFI 按钮选中态高亮（当前选中 = primary 蓝底，未选中 = ghost 白底）。"""
-        for kind, btn in (self._efi_buttons or {}).items():
-            try:
-                self._set_btn_kind(btn, "primary" if self._efi_builtin == kind else "ghost")
-            except Exception:
-                pass
-
-    def _validate_efi_ui(self, quiet: bool = False) -> bool:
-        raw = self.efi_path.get().strip()
-        if not raw:
-            self._efi_info = None
-            self._efi_builtin = None
-            self.lbl_efi.configure(
-                text="尚未选择 EFI 文件（可点上方内置 v3.2.0 官方 FULL，或选择同哈希的官方 FULL .efi）", fg=MUTED
-            )
-            self._set_tooltip(self.lbl_efi, "")
-            self._refresh_efi_buttons()
-            self._refresh_devid_hint()
-            return False
-        # 以实际路径反推内置镜像选中态：手动改成其它路径时自动取消高亮
-        try:
-            raw_norm = str(Path(raw)).lower()
-        except Exception:
-            raw_norm = raw.lower()
-        self._efi_builtin = None
-        for _kind in ("v320",):
-            try:
-                _bp = core.bundled_efi_path(_kind)
-            except Exception:
-                _bp = None
-            if _bp is not None and str(_bp).lower() == raw_norm:
-                self._efi_builtin = _kind
-                break
-        try:
-            res = core.validate_efi_file(raw)
-        except Exception as exc:
-            self._efi_info = None
-            self.lbl_efi.configure(text=f"✘ EFI 校验失败：{exc}", fg=BAD)
-            self._set_tooltip(self.lbl_efi, str(exc))
-            self._refresh_efi_buttons()
-            if not quiet:
-                self.log(f"EFI 校验失败：{exc}", "err")
-            self._refresh_devid_hint()
-            return False
-        self._efi_info = res
-        official = bool(res.get("official_full"))
-        variant = res.get("variant") or "未知版本"
-        if official:
-            text = (
-                f"✔ 官方 v3.2.0 FULL · 显示由 DISPLAY.CFG 驱动 · DEVID 支持 · "
-                f"SHA256 {res['sha256'][:16]}… · {res['size']:,} 字节"
-            )
-            color = OK
-        else:
-            text = (
-                f"⚠ {variant} · 非官方 v3.2.0 FULL：部署/一键只接受内置官方 FULL"
-                f"（SHA256 f2fb02a6…，{res['size']:,} 字节）"
-            )
-            color = AMBER
-        self.lbl_efi.configure(text=text, fg=color)
-        self._set_tooltip(
-            self.lbl_efi,
-            f"{res['path']}\n大小：{res['size']} 字节\nSHA256：{res['sha256']}\n版本：{variant}\n"
-            f"{res.get('variant_note') or ''}",
-        )
-        self._refresh_efi_buttons()
-        if not quiet:
-            self.log(
-                f"EFI 校验{'通过' if official else '完成（非官方 v3.2.0 FULL）'}：PE32+ x86-64 / Subsystem=10，"
-                f"{res['size']:,} 字节，SHA256={res['sha256']}，版本={variant}，"
-                f"DISPLAY.CFG={'支持' if res.get('display_cfg_reader') else '无'}，"
-                f"DEVID={'支持' if res.get('devid_capable') else '不支持'}",
-                "ok" if official else "warn",
-            )
-            if official:
-                self.log(
-                    "官方 v3.2.0 FULL 支持 DEVID 切换：可在“2 · 写入并试跑”页 ⑥ 常用调优区开启 2070 / 2060 SUPER 模式，"
-                    "或在“一键执行”里选择驱动路线 A（官方驱动）。",
-                    "info",
-                )
-        self._refresh_devid_hint()
-        return True
 
     def _refresh_devid_hint(self) -> None:
         if not hasattr(self, "lbl_devid"):
             return
         want = bool(self.devid_swap.get())
-        info = self._efi_info
-        if info is None:
-            efi_txt = "未选择 EFI"
-            cap: bool | None = None
-        elif info.get("devid_capable"):
-            efi_txt = f"当前 EFI 支持 DEVID（{info.get('variant')}）"
-            cap = True
-        else:
-            efi_txt = f"当前 EFI 不含 DEVID（{info.get('variant')}）"
-            cap = False
         state_txt = DEVID_STATE_LABELS.get(self._devid_state or "", "未检测（点只读检测 / 应用后更新）")
         txt = (
             f"DEVID 模式：{'开启（2070 / 2060S）' if want else '关闭（原生 1F0B）'} · "
-            f"ESP DEVID.CFG 状态：{state_txt} · {efi_txt}"
+            f"ESP DEVID.CFG 状态：{state_txt} · EFI：内置官方 v3.2.0 FULL（支持 DEVID）"
         )
-        fg = MUTED
-        if want and cap is False:
-            txt += " · ⚠ 当前 EFI 非官方 v3.2.0 FULL（不含 DEVID），请改用内置 v3.2.0 官方 FULL"
-            fg = AMBER
-        self.lbl_devid.configure(text=txt, fg=fg)
+        self.lbl_devid.configure(text=txt, fg=MUTED)
 
     def _on_devid_toggle(self) -> None:
         self._refresh_devid_hint()
         self._save_cfg()
-
-    def _pick_src(self) -> None:
-        p = filedialog.askdirectory(title="选择 cmpunlocker 源码目录（应包含 windows/efi-rust）", parent=self)
-        if p:
-            self.src_dir.set(p)
-            self._save_cfg()
 
     def _pick_installer(self) -> None:
         p = filedialog.askopenfilename(
@@ -1921,7 +1419,7 @@ class App(tk.Tk):
             )
 
     # ------------------------------------------------------------------ #
-    # Tab 2 · 写入并试跑
+    # Tab 1 · 写入并试跑
     # ------------------------------------------------------------------ #
     def _build_tab_install(self) -> None:
         inner = self._scrollable(self.tab_install)
@@ -2211,7 +1709,7 @@ class App(tk.Tk):
         self._wrap_label(note, min_wrap=260, pad=28)
 
     # ------------------------------------------------------------------ #
-    # Tab 3 · 验证与文档
+    # Tab 2 · 验证与文档
     # ------------------------------------------------------------------ #
     def _build_tab_verify(self) -> None:
         inner = self._scrollable(self.tab_verify)
@@ -2319,7 +1817,7 @@ class App(tk.Tk):
         ).pack(fill="x", pady=(8, 0))
 
     # ------------------------------------------------------------------ #
-    # “4 · 关于作者”页
+    # “3 · 关于作者”页
     # ------------------------------------------------------------------ #
     def _open_url(self, url: str) -> None:
         if not url:
@@ -2589,58 +2087,6 @@ class App(tk.Tk):
     # ------------------------------------------------------------------ #
     # 具体动作
     # ------------------------------------------------------------------ #
-    def _do_patch(self) -> None:
-        if not self._validate_vbios_ui():
-            messagebox.showwarning("VBIOS 无效", "请先选择有效的 CMP 40HX 原始 VBIOS 文件。", parent=self)
-            return
-        out = self.vbios_out.get().strip()
-        if not out:
-            self._update_out_path()
-            out = self.vbios_out.get().strip()
-        if not self._validate_vbios_out_ui(quiet=False):
-            messagebox.showwarning(
-                "输出路径不可用",
-                "请检查输出文件路径（不能为空、不能与原版 VBIOS 重名、目录需存在）。",
-                parent=self,
-            )
-            return
-
-        def task():
-            return core.patch_vbios(
-                self.vbios_in.get().strip(), out, profile=self.vbios_profile.get(), log=self.log
-            )
-
-        self.run_task("生成补丁 VBIOS", task, on_done=self._after_patch)
-
-    def _after_patch(self, res: dict) -> None:
-        self._last_patch = res
-        verified = " · 与参考摘要一致" if res["verified"] else ""
-        self.lbl_patch.configure(
-            text=f"✔ 已生成：{res['output']}（{res['variant']}，改动 {res['diff']} 字节{verified}）", fg=OK
-        )
-
-    def _do_build(self) -> None:
-        src = self.src_dir.get().strip()
-        if not src:
-            messagebox.showwarning(
-                "缺少源码目录", "请先选择 cmpunlocker 源码目录（应包含 windows/efi-rust）。", parent=self
-            )
-            return
-        self.lbl_build.configure(text="正在打补丁并构建，编译日志见下方……", fg=MUTED)
-        self._save_cfg()
-
-        def task():
-            return core.build_efi_from_source(src, log=self.log)
-
-        def done(out_path) -> None:
-            self._efi_builtin = None
-            self.efi_path.set(str(out_path))
-            self._validate_efi_ui(quiet=False)
-            self.lbl_build.configure(text=f"✔ 构建成功：{out_path}", fg=OK)
-            self._save_cfg()
-
-        self.run_task("打补丁并构建 UEFI 解锁器", task, on_done=done)
-
     def _do_apply(self) -> None:
         if not self._require_admin():
             return
@@ -3023,11 +2469,6 @@ class App(tk.Tk):
         ]
         warns: list[str] = []
         if devid:
-            info = self._efi_info
-            if info is not None and not info.get("devid_capable"):
-                warns.append(
-                    f"当前 EFI（{info.get('variant')}）不是官方 v3.2.0 FULL（不含 DEVID）；勾选 2070 / 2060S 模式不会生效，请改用内置 v3.2.0 官方 FULL"
-                )
             warns.append(
                 "DEVID 模式重启后设备变为 1F07 / 1F06：需安装官方未修改驱动 621.40 / 621.47；未装好前不要反复重启"
             )
@@ -3320,7 +2761,7 @@ class App(tk.Tk):
             ],
             warnings=[
                 "建议保持 DEVID 关闭（原生 1F0B），或先安装官方未修改驱动 621.40 / 621.47 再开启",
-                "已开启并出现不认卡：到“2 · 写入并试跑”页 ⑥ 常用调优区点“恢复原生 1F0B”后重启",
+                "已开启并出现不认卡：到“1 · 写入并试跑”页 ⑥ 常用调优区点“恢复原生 1F0B”后重启",
             ],
             default_yes=False,
         )
@@ -3437,7 +2878,6 @@ class App(tk.Tk):
         self._devid_state = "enabled" if route == "A" else "disabled"
         self._save_cfg()
         self._refresh_devid_hint()
-        self.lbl_patch.configure(text="（一键流程使用官方内置 V19 + 恒频补丁，不再依赖第②步补丁文件）", fg=MUTED)
         self.lbl_boot.configure(text="✔ “40HX Unlock” 已部署并设为第一启动项（官方 v3.2.0 FULL）", fg=OK)
         self.lbl_apply.configure(
             text=("✔ 官方显示配置已写入（V19 + 16 显示键 + 备份 + DISPLAY.CFG）" if not deferred
