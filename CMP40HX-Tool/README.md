@@ -2,9 +2,30 @@
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
 图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程并打包为单文件 exe。
-当前工具版本 **`v1.4.1`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
+当前工具版本 **`v1.4.2`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
 `40HXUninstaller.exe`、官方 FULL EFI `40HXUNLK-v3.2.0-full.efi`、`cmp40hx_v19.bin`），
 并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
+
+**v1.4.2 变更（Reset-All 彻底清理第三方 / 旧版残留）**
+- `CMP40HX-Reset-All.py`：
+  - 无 `last-apply.json` 时不再跳过注册表：统一调用 `core.recover_native_mode()`，走官方
+    `-display-disable`（undo 恒频补丁 + 清理旧版/无备份显示实验值与 `CMP40HXDisplayBackupV1`）
+    + `-nodevid-swap`；失败时直接写 ESP `DEVID.CFG=0 / REBAR.CFG=0 / DISPLAY.CFG=0` 兜底；
+  - 备份阶段新增 ESP 原始内容快照（`\EFI\40HX`、`\EFI\40HX-DIAG`、`bootx64*`）；
+  - ESP 清理改为“先备份、后清空整目录”：`\EFI\40HX` 与 `\EFI\40HX-DIAG` 全部删除；
+    `\EFI` 下其它含 `40HX/CMP40HX` 的目录与散落文件（`.efi/.cfg/.bak/.bin/.old`）一并备份清理；
+  - `bootx64.efi` 若仍是解锁 EFI：先查 `bootx64*` 备份还原，无备份时用 `bootmgfw.efi` 重建；
+    清理残留的 `.40hx.bak` / `unlock` 备份；
+  - 计划任务匹配放宽为名称含 `40HX/CMP40HX/RMPcieLinkSpeed`，或动作指向
+    `40HXUnlock/40HXInstaller/40HXUninstaller/40HXCheck/linkspeed_guard/gen3_retry/register_resume_task`；
+  - Run/RunOnce、固件启动项（UEFI BootOrder/BootXXXX）按 `40HX/CMP40HX` 宽匹配（仍保护 Windows Boot Manager
+    与 `\EFI\Microsoft\`）；
+  - 新增清理 `%LOCALAPPDATA%\40HXUnlock`、`%TEMP%`/`Windows\Temp` 下 `40HX*.log|txt|tmp`；
+  - 新增备份并移除旧版驱动服务（`ImagePath` 指向 `ThrottleStop.sys` / `WinRing0x64.sys` /
+    `WinRing0ARM64.sys`）与对应驱动文件，服务注册表导出到 `reset-backups\...\drivers\`；
+  - 重置后校验覆盖上述所有目录 / 任务 / 驱动 / ESP 残留；`--dry-run` 会先只读扫描并列出当前残留；
+  - `--keep-unlock` 保持原语义：跳过官方显示/DEVID 复位与 EFI/BootOrder 清理，仅清其它设置。
+- 工具版本升至 **v1.4.2**。
 
 **v1.4.1 修复（三级校验误报“没有 EFI 日志”）**
 - `verify_all()` 的 `efi_log` 项此前在退出 `_esp_mounted` 上下文（临时挂载已卸载）后才调用

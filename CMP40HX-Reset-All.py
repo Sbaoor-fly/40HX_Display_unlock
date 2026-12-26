@@ -8,8 +8,10 @@
   2. 按工具写前备份还原显示类注册表（vbios / RMI2cValidatedPortMask / RM keys）；
   3. 按 Gen3 备份还原 RMPcieLinkSpeed / 电源计划 / PCIe ASPM / 快速启动 / ESP 策略；
   4. 清除 BootNext、移除 40HX Display Unlock Test 启动项（含官方 40HX Unlock 残留）；
-  5. 删除本工具部署的 ESP EFI、策略、LOGS；删除计划任务、固定运行组件和本地状态；
-  6. 校验并留下 reset-all.log 与备份，供安全恢复。
+  5. 删除 ESP 上 40HX 解锁 EFI 与策略（整目录备份后清空，bootx64.efi 还原）、
+     其它 40HX/CMP40HX 目录与散落文件；删除计划任务、固定运行组件和本地状态；
+  6. 即使没有本工具备份，也通过官方 -display-disable / -nodevid-swap 复位显示与 DEVID，
+     并清理旧版驱动服务/驱动文件、官方日志目录与 Run 项；校验并留下 reset-all.log 与备份。
 
 注意：完整重置会让下次开机回到未解锁、未改 Gen3 的状态；如 CMP 40HX 是无输出矿卡，
 重启前请准备核显 / 远程桌面或恢复 U 盘。只想保留当前显示解锁、仅清工具设置时，可用
@@ -19,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -53,7 +57,26 @@ TASK_NAMES = [
     "40HX Unlock",
     "40HX Gen3 Auto Retry",
     "40HX OneClick Resume",
+    "40HXGen2",
+    "40HX PCIe Gen2 Bring-up",
+    "40HXGen2Retry",
+    "40HXGspEnsure",
+    "40HX Display Unlock Test",
 ]
+# 第三方 / 旧版工具可能留下的本地目录、驱动服务与文件（v1.4.2 起一并清理）。
+LOCALAPPDATA = Path(
+    os.environ.get("LOCALAPPDATA")
+    or os.environ.get("LocalAppData")
+    or (Path.home() / "AppData" / "Local")
+)
+LEGACY_LOG_DIR = LOCALAPPDATA / "40HXUnlock"
+LEGACY_DRIVER_FILES = ("ThrottleStop.sys", "WinRing0x64.sys", "WinRing0ARM64.sys")
+DRIVER_DIRS = (
+    Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "drivers",
+    Path(os.environ.get("SystemRoot") or r"C:\Windows") / "SysWOW64" / "drivers",
+)
+SERVICES_KEY = r"SYSTEM\CurrentControlSet\Services"
+TASK_NAME_PATTERN = re.compile(r"(?i)40hx|cmp\s?40hx|rmpcielinkspeed")
 # 与官方 rollback_registry_overrides.ps1 的移除清单一致；由 Python 直接删，
 # 不再依赖该 PowerShell 的“强信号”匹配（真机上 RTX 2070 模式可能没有 PNP/SUBSYS）。
 DISPLAY_EXPERIMENTAL_VALUES = (
@@ -156,6 +179,117 @@ def _mkdir_new_backup() -> Path:
     return dst
 
 
+def scan_legacy_services() -> list[dict]:
+    """只读枚举 ImagePath 指向旧版 40HX 工具驱动文件的服务。"""
+    found: list[dict] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, SERVICES_KEY, 0, winreg.KEY_READ) as root:
+            i = 0
+            while True:
+                try:
+                    name = winreg.EnumKey(root, i)
+                    i += 1
+                except OSError:
+                    break
+                try:
+                    with winreg.OpenKey(root, name, 0, winreg.KEY_QUERY_VALUE) as sk:
+                        val, _typ = winreg.QueryValueEx(sk, "ImagePath")
+                    image = str(val)
+                except OSError:
+                    continue
+                low = image.lower()
+                if any(fn.lower() in low for fn in LEGACY_DRIVER_FILES):
+                    found.append({"name": name, "image": image})
+    except OSError:
+        pass
+    return found
+
+
+def scan_legacy_driver_files() -> list[Path]:
+    hits: list[Path] = []
+    seen: set[str] = set()
+    for d in DRIVER_DIRS:
+        for fn in LEGACY_DRIVER_FILES:
+            p = d / fn
+            key = str(p).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if p.is_file():
+                hits.append(p)
+    return hits
+
+
+def scan_temp_residue() -> list[Path]:
+    out: list[Path] = []
+    try:
+        import tempfile
+
+        roots = {Path(tempfile.gettempdir()), Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Temp"}
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for p in root.iterdir():
+                if p.is_file() and re.match(r"(?i)^40hx.*\.(log|txt|tmp)$", p.name):
+                    out.append(p)
+    except Exception:
+        pass
+    return out
+
+
+def scan_residual_tasks() -> list[str]:
+    """按 schtasks CSV 清单查找所有含 40HX / CMP40HX / RMPcieLinkSpeed 的任务（带路径）。"""
+    names: list[str] = []
+    try:
+        r = subprocess.run(
+            ["schtasks.exe", "/Query", "/FO", "CSV", "/NH"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=60,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        txt = decode_console(r.stdout)
+    except Exception:
+        return names
+    for row in csv.reader(txt.splitlines()):
+        if not row:
+            continue
+        name = row[0].strip()
+        if not name:
+            continue
+        if TASK_NAME_PATTERN.search(name):
+            names.append(name)
+    return sorted(set(names))
+
+
+def _sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _looks_like_40hx_efi(p: Path) -> bool:
+    """判断某个 .efi 是否像 40HX 解锁 EFI（内置哈希或二进制特征串）。"""
+    try:
+        if not p.is_file() or p.stat().st_size > 8 * 1024 * 1024:
+            return False
+        data = p.read_bytes()
+    except OSError:
+        return False
+    known = {
+        str(v.get("sha256") or "").lower()
+        for v in getattr(core, "BUNDLED_EFIS", {}).values()
+        if isinstance(v, dict)
+    }
+    known.discard("")
+    if hashlib.sha256(data).hexdigest() in known:
+        return True
+    low = data.lower()
+    return any(k in low for k in (b"40hxunlk", b"\\efi\\40hx", b"40hx-diag", b"40hx-disp", b"cmp40hx"))
+
+
 def dry_run(keep_unlock: bool) -> int:
     print("=" * 72)
     print(" CMP 40HX 一键还原所有设定 —— 只读预览（DRY RUN，不修改任何内容）")
@@ -184,21 +318,41 @@ def dry_run(keep_unlock: bool) -> int:
         print("当前工具配置 WORK_DIR:", WORK_DIR, "存在:", WORK_DIR.exists())
     except Exception as exc:
         print("读取当前状态时警告:", repr(exc))
+    print("\n当前检测到的第三方 / 旧版残留（只读扫描）:")
+    try:
+        svcs = scan_legacy_services()
+        print("  旧版驱动服务:", ", ".join(f"{s['name']} ({s['image']})" for s in svcs) or "(无)")
+        dfiles = scan_legacy_driver_files()
+        print("  旧版驱动文件:", ", ".join(str(p) for p in dfiles) or "(无)")
+        print("  官方安装器日志目录:", LEGACY_LOG_DIR, "存在" if LEGACY_LOG_DIR.exists() else "不存在")
+        temps = scan_temp_residue()
+        print("  临时日志残留:", ", ".join(str(p) for p in temps) or "(无)")
+        tasks = scan_residual_tasks()
+        print("  残留计划任务:", ", ".join(tasks) or "(无)")
+        print("  last-apply.json 备份:", "存在" if (core.BACKUP_DIR / "last-apply.json").is_file() else "不存在（将改用官方复位）")
+    except Exception as exc:
+        print("  残留扫描警告:", repr(exc))
     print("\n完整重置将执行:")
-    print("  1) 备份工具数据/注册表/BCD 到:", BACKUP_BASE)
-    print("  2) 按 last-apply.json 备份还原显示类注册表（vbios + RM 键）")
-    print("  3) 按 gen3-env-*.json 还原 RMPcieLinkSpeed/快速启动/电源/ASPM/ESP 策略")
+    print("  1) 备份工具数据/注册表/BCD/ESP 内容到:", BACKUP_BASE)
+    print("  2) 注册表：有 last-apply.json 时按写前 .reg 还原；")
+    print("     无论有无备份，都用官方 v3.2.0 栈复位：undo 恒频补丁 + -display-disable +")
+    print("     清理旧版/无官方备份的显示实验值与 CMP40HXDisplayBackupV1 残留 + -nodevid-swap（ESP 兜底写 0）")
+    print("  3) 按 gen3-env-*.json 还原 RMPcieLinkSpeed/快速启动/电源/ASPM/ESP 策略（无备份时官方兜底）")
     print("  4) 删除这些计划任务（若存在）:", ", ".join(TASK_NAMES))
+    print("     并删除任务名含 40HX/CMP40HX/RMPcieLinkSpeed 或动作指向 40HXUnlock/40HXInstaller/40HXUninstaller/40HXCheck/")
+    print("     linkspeed_guard/gen3_retry/register_resume_task 的所有任务")
     if keep_unlock:
         print("  5) [--keep-unlock] 保留显示解锁 EFI、BootOrder 与 ESP 文件")
     else:
-        print("  5) 清除 BootNext，移除 40HX 启动项；删除 ESP 中 \\EFI\\40HX-DIAG、")
-        print("     \\EFI\\40HX 的 CMP 策略/日志（默认完整重置，重启后回到未解锁状态）")
-    print("  6) 删除数据目录:")
-    print("     ", WORK_DIR)
-    print("     ", TOOL_PD)
-    print("     ", GEN3_PD)
-    print("  7) 删除本工具 Run/RunOnce 启动项（若有）")
+        print("  5) 清除 BootNext，移除全部 40HX 固件启动项（含第三方命名/路径）；")
+        print("     \\EFI\\40HX 与 \\EFI\\40HX-DIAG 整目录备份后清空，\\EFI 下其它 40HX/CMP40HX 目录与散落文件一并清理；")
+        print("     bootx64.efi 若仍是解锁 EFI：优先用 .40hx.bak 还原，无备份时用 bootmgfw.efi 恢复后删除残留备份")
+    print("  6) 备份并移除旧版驱动服务（ImagePath 指向 ThrottleStop.sys / WinRing0x64.sys 等）与驱动文件")
+    print("  7) 删除 HKLM/HKCU Run/RunOnce 中所有指向 40HX / CMP40HX 的启动值")
+    print("  8) 删除数据目录（存在即删，已先备份）:")
+    for d in (WORK_DIR, TOOL_PD, GEN3_PD, LEGACY_LOG_DIR):
+        print("     ", d)
+    print("     并删除 %TEMP% / Windows\\Temp 下 40HX*.log / 40HX*.txt 等临时日志")
     print("\n这是预览模式，未执行任何修改。")
     return 0
 
@@ -234,6 +388,7 @@ def make_backup() -> Path:
         ("localappdata_CMP40HX-Unlock", WORK_DIR),
         ("programdata_CMP40HX-Unlock", TOOL_PD),
         ("programdata_40HXUnlock", GEN3_PD),
+        ("localappdata_40HXUnlock", LEGACY_LOG_DIR),
     ):
         if src.exists():
             dst = backup / rel
@@ -280,6 +435,32 @@ def make_backup() -> Path:
             (backup / "boot-status-before.txt").write_text(core.boot_status(), encoding="utf-8")
         except Exception as exc:
             log(f"保存启动项快照失败（只影响安全快照，不影响后续还原）：{exc}", "warn")
+        # ESP 原始内容快照（修改前先备份 \EFI\40HX、\EFI\40HX-DIAG、\EFI\Boot\bootx64*）。
+        try:
+            with core._esp_mounted(log=log) as letter:
+                esp_bak = backup / "esp-before"
+                for rel, tag in (
+                    (r"\EFI\40HX", "dir-40HX"),
+                    (r"\EFI\40HX-DIAG", "dir-40HX-DIAG"),
+                    (r"\EFI\Boot\bootx64.efi", "boot/bootx64.efi"),
+                ):
+                    src = Path(f"{letter}:{rel}")
+                    if src.is_dir():
+                        shutil.copytree(src, esp_bak / tag, dirs_exist_ok=True)
+                        log(f"已备份 ESP 目录 {letter}:{rel}")
+                    elif src.is_file():
+                        (esp_bak / tag).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src, esp_bak / tag)
+                        log(f"已备份 ESP 文件 {letter}:{rel}")
+                boot_dir = Path(f"{letter}:\\EFI\\Boot")
+                if boot_dir.is_dir():
+                    for p in boot_dir.iterdir():
+                        if p.is_file() and p.name.lower().startswith("bootx64") and p.name.lower() != "bootx64.efi":
+                            (esp_bak / "boot").mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(p, esp_bak / "boot" / p.name)
+                            log(f"已备份 ESP 引导备份 {letter}:\\EFI\\Boot\\{p.name}")
+        except Exception as exc:
+            log(f"保存 ESP 内容快照失败（只影响安全快照，不影响后续清理）：{exc}", "warn")
     except Exception as exc:
         log(f"保存注册表/清单快照警告：{exc}", "warn")
     return backup
@@ -397,13 +578,13 @@ def remove_tool_tasks(backup: Path) -> None:
         catch { Write-Output ('ERROR|Get-ScheduledTask|' + $_.Exception.Message); exit 1 }
         foreach ($t in $all) {
             $name = [string]$t.TaskName
-            $hit = $name -match '(?i)^(40HX($|[_ -])|CMP ?40HX|RMPcieLinkSpeed)'
+            $hit = $name -match '(?i)40HX|CMP ?40HX|RMPcieLinkSpeed'
             if (-not $hit) {
                 foreach ($a in @($t.Actions)) {
                     $exe = ''; $argline = ''
                     if ($null -ne $a.Execute) { $exe = [string]$a.Execute }
                     if ($null -ne $a.Arguments) { $argline = [string]$a.Arguments }
-                    if (($exe + ' ' + $argline) -match '(?i)CMP40HX-Unlock|40HXInstaller|linkspeed_guard_run|gen3_retry_run') { $hit = $true; break }
+                    if (($exe + ' ' + $argline) -match '(?i)CMP40HX|40HXUnlock|40HXInstaller|40HXUninstaller|40HXCheck|40HX-DIAG|40HXGen2|40HXGspEnsure|linkspeed_guard_run|gen3_retry_run|register_resume_task|40hxunlk') { $hit = $true; break }
                 }
             }
             if (-not $hit) { continue }
@@ -441,20 +622,28 @@ def remove_tool_tasks(backup: Path) -> None:
             log("  PS> " + line, "ps")
     if r.returncode != 0:
         raise RuntimeError("PowerShell 清理计划任务失败，退出码 %s" % r.returncode)
-    # 交叉核对：管理员下 schtasks /Query 对已删除的任务应返回找不到。
-    still = []
-    for name in TASK_NAMES:
-        q = subprocess.run(
-            ["schtasks.exe", "/Query", "/TN", name],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=20,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        if q.returncode == 0:
-            still.append(name)
+    # 交叉核对：除已知名称外，再按 schtasks CSV 清单复核所有 40HX/CMP40HX/RMPcie 任务。
+    still: list[str] = []
+
+    def _residual() -> list[str]:
+        out = list(scan_residual_tasks())
+        for name in TASK_NAMES:
+            if name in out:
+                continue
+            q = subprocess.run(
+                ["schtasks.exe", "/Query", "/TN", name],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=20,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if q.returncode == 0:
+                out.append(name)
+        return sorted(set(out))
+
+    still = _residual()
     if still:
-        # PowerShell 已尽力，对已知残留用 schtasks 删除一次。
+        # PowerShell 已尽力，对残留用 schtasks 逐个删除一次。
         for name in still:
             d = subprocess.run(
                 ["schtasks.exe", "/Delete", "/TN", name, "/F"],
@@ -464,11 +653,7 @@ def remove_tool_tasks(backup: Path) -> None:
                 creationflags=CREATE_NO_WINDOW,
             )
             log(f"  schtasks 补删 {name}：rc={d.returncode} {decode_console(d.stdout).strip()}", "warn")
-        still = []
-        for name in TASK_NAMES:
-            q = subprocess.run(["schtasks.exe", "/Query", "/TN", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20, creationflags=CREATE_NO_WINDOW)
-            if q.returncode == 0:
-                still.append(name)
+        still = _residual()
     if still:
         raise RuntimeError("以下计划任务仍存在：" + ", ".join(still))
     log("计划任务清理完成（存在的已删除，不存在的已跳过）。")
@@ -495,12 +680,17 @@ def remove_extra_boot_entries() -> None:
             path_txt = (fpl or b"").decode("utf-16le", errors="ignore").replace("\x00", "").lower()
         except Exception:
             continue
-        if desc == "Windows Boot Manager":
+        desc_l = (desc or "").strip().lower()
+        if desc_l == "windows boot manager" or "\\efi\\microsoft\\" in path_txt:
             continue
         is_40hx = (
-            desc in ("40HX Unlock", "40HX Display Unlock Test")
-            or "40hx-diag" in path_txt
-            or "\\efi\\40hx\\" in path_txt
+            "40hx" in desc_l
+            or "cmp40hx" in desc_l
+            or "40hx-diag" in desc_l
+            or "display unlock" in desc_l
+            or "40hx" in path_txt
+            or "cmp40hx" in path_txt
+            or "40hxunlk" in path_txt
         )
         if is_40hx:
             removed.append(slot)
@@ -522,51 +712,156 @@ def remove_extra_boot_entries() -> None:
     log("已移除其它 40HX Boot 项：" + ", ".join(f"Boot{x:04X}" for x in removed) + "；BootOrder 现在：" + str([f"Boot{x:04X}" for x in kept]))
 
 
-def cleanup_esp(keep_unlock: bool) -> None:
+def cleanup_esp(keep_unlock: bool, backup: Path | None = None) -> None:
     if keep_unlock:
         log("== --keep-unlock：保留显示解锁 EFI / BootOrder / ESP 文件 ==")
         return
-    log("== 清理 ESP 上的 EFI、策略和日志 ==")
+    log("== 清理 ESP 上的 EFI、策略和日志（整目录 + 其它 40HX 残留，先备份） ==")
     # 先调用工具自己的函数删掉已部署的 \EFI\40HX-DIAG（有日志与原子替换保护）。
     core.remove_deployed_efi(log=log)
+    backup_esp = (backup / "esp") if backup is not None else None
     with core._esp_mounted(log=log) as letter:
-        root = Path(f"{letter}:\\EFI\\40HX")
-        diag = Path(f"{letter}:\\EFI\\40HX-DIAG")
-        if diag.exists():
-            shutil.rmtree(diag)
-            log(f"已删除残留 {letter}:\\EFI\\40HX-DIAG")
-        # 官方 v3.2.0 安装器把解锁 EFI 同时放到 \EFI\Boot\bootx64.efi（原文件备份 .40hx.bak）：
-        # 删除前必须先还原原 bootx64.efi，否则机器将无法引导 Windows。
+
+        def _save(src: Path, tag: str) -> None:
+            if backup_esp is None or not src.exists():
+                return
+            dst = backup_esp / tag
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if src.is_dir():
+                    shutil.copytree(src, dst, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(src, dst)
+            except Exception as exc:
+                log(f"备份 ESP 项失败（仍继续清理）：{src} -> {dst}：{exc}", "warn")
+
+        # ---- bootx64.efi：先备份、优先还原备份、无备份用 bootmgfw.efi 兜底 ----
         boot_dir = Path(f"{letter}:\\EFI\\Boot")
         boot_cur = boot_dir / "bootx64.efi"
-        boot_bak = boot_dir / "bootx64.efi.40hx.bak"
-        if boot_bak.is_file():
-            if boot_cur.is_file():
-                boot_cur.unlink()
-            boot_bak.rename(boot_cur)
-            log(f"已用 {letter}:\\EFI\\Boot\\bootx64.efi.40hx.bak 还原原 bootx64.efi 并移除备份")
-        if root.exists():
-            # 策略与官方整合包 EFI 残留均属于本次 CMP 40HX 测试范围。
-            names = ["GEN3.CFG", "DISPLAY.CFG", "REBAR.CFG", "DEVID.CFG",
-                     "40HXUNLK.EFI", "40HXUNLK.EFI.bak"]
-            for name in names:
-                p = root / name
-                if p.is_file():
-                    p.unlink()
-                    log(f"已删除 {letter}:\\EFI\\40HX\\{name}")
-            logs = root / "LOGS"
-            if logs.exists():
-                shutil.rmtree(logs)
-                log(f"已删除 {letter}:\\EFI\\40HX\\LOGS（旧解锁日志）")
+        bak_candidates: list[Path] = []
+        if boot_dir.is_dir():
+            for p in sorted(boot_dir.iterdir()):
+                if not p.is_file() or p == boot_cur:
+                    continue
+                n = p.name.lower()
+                if n.startswith("bootx64") and any(k in n for k in ("bak", "orig", "old", "40hx", "unlock")):
+                    bak_candidates.append(p)
+        if _looks_like_40hx_efi(boot_cur):
+            restored_from = None
+            for bak in bak_candidates:
+                if _looks_like_40hx_efi(bak):
+                    continue
+                try:
+                    _save(boot_cur, "boot/bootx64.efi.unlock-leftover")
+                    _save(bak, f"boot/{bak.name}")
+                    tmp = boot_dir / "bootx64.efi.__reset_tmp"
+                    shutil.copy2(bak, tmp)
+                    os.replace(tmp, boot_cur)
+                    restored_from = bak.name
+                    break
+                except Exception as exc:
+                    log(f"用 {bak.name} 还原 bootx64.efi 失败：{exc}", "warn")
+            if restored_from:
+                log(f"已用 {letter}:\\EFI\\Boot\\{restored_from} 还原原 bootx64.efi")
+            else:
+                mg = Path(f"{letter}:\\EFI\\Microsoft\\Boot\\bootmgfw.efi")
+                try:
+                    if mg.is_file():
+                        _save(boot_cur, "boot/bootx64.efi.unlock-leftover")
+                        tmp = boot_dir / "bootx64.efi.__reset_tmp"
+                        shutil.copy2(mg, tmp)
+                        os.replace(tmp, boot_cur)
+                        log(f"未找到 bootx64 备份，已用 \\EFI\\Microsoft\\Boot\\bootmgfw.efi 重建 {letter}:\\EFI\\Boot\\bootx64.efi", "warn")
+                    else:
+                        log("警告：bootx64.efi 仍是解锁 EFI，且找不到备份或 bootmgfw.efi；请先修复引导再重启！", "err")
+                except Exception as exc:
+                    log(f"用 bootmgfw.efi 重建 bootx64.efi 失败：{exc}", "err")
+            if not _looks_like_40hx_efi(boot_cur):
+                # 备份文件已保存，清掉残留备份避免下次误判。
+                for bak in bak_candidates:
+                    try:
+                        bak.unlink()
+                        log(f"已移除残留引导备份：{letter}:\\EFI\\Boot\\{bak.name}")
+                    except Exception as exc:
+                        log(f"删除引导备份失败 {bak}：{exc}", "warn")
+        else:
+            # 当前 bootx64.efi 不是解锁 EFI：只清理名字带 40hx/unlock 的遗留备份（先备份）。
+            for bak in bak_candidates:
+                if any(k in bak.name.lower() for k in ("40hx", "unlock")):
+                    _save(bak, f"boot/{bak.name}")
+                    try:
+                        bak.unlink()
+                        log(f"已移除残留引导备份：{letter}:\\EFI\\Boot\\{bak.name}")
+                    except Exception as exc:
+                        log(f"删除引导备份失败 {bak}：{exc}", "warn")
+
+        # ---- \EFI\40HX-DIAG ----
+        diag = Path(f"{letter}:\\EFI\\40HX-DIAG")
+        if diag.exists():
+            _save(diag, "dir-40HX-DIAG")
             try:
-                root.rmdir()
-                log(f"已删除空目录 {letter}:\\EFI\\40HX")
-            except OSError:
-                left = sorted(p.name for p in root.iterdir()) if root.exists() else []
-                if left:
-                    log(f"提示：{letter}:\\EFI\\40HX 中仍有未识别的文件，未删除：{left}", "warn")
+                shutil.rmtree(diag)
+                log(f"已删除 {letter}:\\EFI\\40HX-DIAG")
+            except Exception as exc:
+                log(f"删除 {diag} 失败：{exc}", "warn")
+
+        # ---- \EFI\40HX 整目录（备份后全部清理，含未知文件） ----
+        root = Path(f"{letter}:\\EFI\\40HX")
+        if root.exists():
+            _save(root, "dir-40HX")
+            try:
+                names = sorted(p.name + ("/" if p.is_dir() else "") for p in root.iterdir())
+                shutil.rmtree(root)
+                log(f"已备份并删除 {letter}:\\EFI\\40HX（含：{', '.join(names) or '空目录'}）")
+            except Exception as exc:
+                log(f"删除 \\EFI\\40HX 整目录失败，尝试逐项清理：{exc}", "warn")
+                for p in sorted(root.iterdir()) if root.exists() else []:
+                    try:
+                        if p.is_dir():
+                            shutil.rmtree(p)
+                        else:
+                            p.unlink()
+                        log(f"  已删除 {letter}:\\EFI\\40HX\\{p.name}")
+                    except Exception as e2:
+                        log(f"  删除 {p} 仍失败：{e2}", "warn")
+                with contextlib.suppress(OSError):
+                    root.rmdir()
         else:
             log(f"ESP 上没有 {letter}:\\EFI\\40HX，无需清理。")
+
+        # ---- \EFI 下其它 40HX/CMP40HX 命名目录与散落文件（不动 Microsoft / Boot） ----
+        efi_root = Path(f"{letter}:\\EFI")
+        if efi_root.is_dir():
+            for entry in sorted(efi_root.iterdir()):
+                low = entry.name.lower()
+                if low in ("boot", "microsoft", "40hx", "40hx-diag"):
+                    continue
+                if entry.is_dir() and ("40hx" in low or "cmp40hx" in low):
+                    _save(entry, f"dir-{entry.name}")
+                    try:
+                        shutil.rmtree(entry)
+                        log(f"已备份并删除第三方目录 {letter}:\\EFI\\{entry.name}")
+                    except Exception as exc:
+                        log(f"删除 {entry} 失败：{exc}", "warn")
+            for sub in sorted(efi_root.iterdir()):
+                if not sub.is_dir():
+                    continue
+                if sub.name.lower() in ("boot", "microsoft", "40hx", "40hx-diag"):
+                    continue
+                for cur_dir, _dirs, files in os.walk(sub):
+                    for fn in files:
+                        low = fn.lower()
+                        if not any(k in low for k in ("40hx", "cmp40hx")):
+                            continue
+                        if os.path.splitext(low)[1] not in (".efi", ".cfg", ".bak", ".bin", ".old"):
+                            continue
+                        p = Path(cur_dir) / fn
+                        _save(p, f"file-{p.parent.name}-{fn}")
+                        try:
+                            p.unlink()
+                            log(f"已备份并删除第三方 40HX 文件：{p}")
+                        except Exception as exc:
+                            log(f"删除 {p} 失败：{exc}", "warn")
 
 
 def remove_startup_values() -> None:
@@ -594,7 +889,11 @@ def remove_startup_values() -> None:
                     except OSError:
                         break
                     v = str(value).lower()
-                    if any(x in v for x in ("cmp40hx-unlock", "40hxinstaller.exe", "40hxunlk.efi", "linkspeed_guard")):
+                    name_l = str(name).lower()
+                    if re.search(
+                        r"40hx|cmp40hx|rmpcielinkspeed|linkspeed_guard|gen3_retry|register_resume_task",
+                        name_l + " " + v,
+                    ):
                         to_del.append(name)
                 for name in to_del:
                     winreg.DeleteValue(key, name)
@@ -606,10 +905,71 @@ def remove_startup_values() -> None:
         log("未发现本工具的 Run/RunOnce 启动项。")
 
 
+def remove_legacy_drivers(backup: Path) -> list[str]:
+    """备份并移除旧版 Gen2 工具可能留下的驱动服务与驱动文件。"""
+    log("== 清理旧版工具可能留下的驱动服务与驱动文件 ==")
+    errors: list[str] = []
+    out_dir = backup / "drivers"
+
+    def _run(args: list[str], timeout: int = 40) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+
+    services = scan_legacy_services()
+    if not services:
+        log("未发现引用 ThrottleStop.sys / WinRing0x64.sys 的驱动服务。")
+    for svc in services:
+        name = svc["name"]
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            reg_file = out_dir / f"service-{name}.reg"
+            r = _run(["reg.exe", "export", f"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{name}", str(reg_file), "/y"], 30)
+            if r.returncode == 0 and reg_file.is_file():
+                log(f"已备份驱动服务注册表：{name} -> {reg_file.name}")
+            else:
+                log(f"导出服务 {name} 注册表警告：{decode_console(r.stdout).strip()[:200]}", "warn")
+            st = _run(["sc.exe", "stop", name], 30)
+            log(f"sc stop {name}: rc={st.returncode} {decode_console(st.stdout).strip()[:160]}")
+            d = _run(["sc.exe", "delete", name], 30)
+            log(f"sc delete {name}: rc={d.returncode} {decode_console(d.stdout).strip()[:200]}")
+            still = False
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, f"{SERVICES_KEY}\\{name}"):
+                    still = True
+            except FileNotFoundError:
+                still = False
+            if still:
+                errors.append(f"驱动服务 {name} 仍存在（可能已标记为重启后删除）")
+                log(f"驱动服务 {name} 仍存在（可能需重启后才彻底移除）", "warn")
+            else:
+                log(f"已移除驱动服务：{name}")
+        except Exception as exc:
+            errors.append(f"移除驱动服务 {name} 失败：{exc}")
+            log(f"移除驱动服务 {name} 失败：{exc}", "err")
+
+    for p in scan_legacy_driver_files():
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            dst = out_dir / p.name
+            shutil.copy2(p, dst)
+            log(f"已备份驱动文件 {p} -> {dst.name}")
+            p.unlink()
+            log(f"已删除旧版驱动文件：{p}")
+        except Exception as exc:
+            errors.append(f"删除旧版驱动文件 {p} 失败：{exc}")
+            log(f"删除旧版驱动文件 {p} 失败：{exc}", "err")
+    return errors
+
+
 def cleanup_state_dirs() -> list[str]:
     log("== 删除工具数据目录 / 配置 / 日志 / 运行组件（备份中已保留副本） ==")
     failures: list[str] = []
-    for path in (WORK_DIR, TOOL_PD, GEN3_PD):
+    for path in (WORK_DIR, TOOL_PD, GEN3_PD, LEGACY_LOG_DIR):
         if not path.exists():
             log(f"不存在，跳过：{path}")
             continue
@@ -626,32 +986,50 @@ def cleanup_state_dirs() -> list[str]:
         except Exception as exc:
             failures.append(f"删除 {path} 失败：{exc}")
             log(f"删除失败：{path}：{exc}", "err")
-    # 官方安装器在临时目录写的日志（不删系统 Temp 下其它内容）。
-    try:
-        import tempfile
-        t = Path(tempfile.gettempdir()) / "40HX_installer.log"
-        if t.exists():
+    # 官方安装器 / 检查器在临时目录写的 40HX 日志（不删系统 Temp 下其它内容）。
+    for t in scan_temp_residue():
+        try:
             t.unlink()
             log(f"已删除临时日志：{t}")
-    except Exception as exc:
-        log(f"删除临时日志警告：{exc}", "warn")
+        except Exception as exc:
+            failures.append(f"删除临时日志 {t} 失败：{exc}")
+            log(f"删除临时日志 {t} 失败：{exc}", "err")
     return failures
 
 
 def verify_after() -> list[str]:
     log("== 重置后校验 ==")
     issues: list[str] = []
-    for path in (WORK_DIR, TOOL_PD, GEN3_PD):
+    for path in (WORK_DIR, TOOL_PD, GEN3_PD, LEGACY_LOG_DIR):
         if path.exists():
             issues.append(f"数据目录仍存在：{path}")
         else:
             log(f"[OK] 已不存在：{path}")
+    for name in scan_residual_tasks():
+        issues.append(f"计划任务仍存在：{name}")
     for name in TASK_NAMES:
         q = subprocess.run(["schtasks.exe", "/Query", "/TN", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20, creationflags=CREATE_NO_WINDOW)
         if q.returncode == 0:
             issues.append(f"计划任务仍存在：{name}")
         else:
             log(f"[OK] 任务不存在或已移除：{name}")
+    for svc in scan_legacy_services():
+        issues.append(f"旧版驱动服务仍存在：{svc['name']}")
+    for p in scan_legacy_driver_files():
+        issues.append(f"旧版驱动文件仍存在：{p}")
+    for p in scan_temp_residue():
+        issues.append(f"临时日志仍存在：{p}")
+    # 只读核对 ESP 是否仍有 40HX 残留（需要管理员挂载）。
+    try:
+        with core._esp_mounted(log=log) as letter:
+            for rel in ("\\EFI\\40HX", "\\EFI\\40HX-DIAG"):
+                if Path(f"{letter}:{rel}").exists():
+                    issues.append(f"ESP 仍有 {rel}：{letter}:")
+            boot = Path(f"{letter}:\\EFI\\Boot\\bootx64.efi")
+            if _looks_like_40hx_efi(boot):
+                issues.append("ESP 的 \\EFI\\Boot\\bootx64.efi 仍是 40HX 解锁 EFI")
+    except Exception as exc:
+        log(f"ESP 只读复核警告：{exc}", "warn")
     # 只读环境报告（此时任务应不存在；只做信息展示，ESP 的管理员检查由前面步骤完成）。
     try:
         rep = core.gen3_report(include_esp=False, log=None)
@@ -661,7 +1039,7 @@ def verify_after() -> list[str]:
         log("  ASPM：" + str(rep.get("aspm")))
     except Exception as exc:
         log(f"只读校验警告：{exc}", "warn")
-    return issues
+    return list(dict.fromkeys(issues))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -703,7 +1081,21 @@ def main(argv: list[str] | None = None) -> int:
                 failures.append(f"注册表还原失败：{exc}")
                 log(traceback.format_exc(), "err")
         else:
-            log("--- 未发现 last-apply.json，跳过注册表还原（可能已还原过或无修改） ---")
+            log("--- 未发现 last-apply.json：仍将调用官方 v3.2.0 栈复位显示配置（含第三方工具残留） ---")
+        # 无论是否有本工具写前备份，都走一遍官方复位：undo 恒频补丁 + -display-disable
+        # + 旧版/第三方显示实验值清理 + -nodevid-swap（ESP 写 DEVID/REBAR/DISPLAY=0 兜底）。
+        if args.keep_unlock:
+            log("--- --keep-unlock：跳过官方显示配置 / DEVID 复位（保留当前显示解锁状态） ---")
+        else:
+            log("--- 官方显示配置 / 原生 1F0B 复位（-display-disable + -nodevid-swap + ESP 兜底） ---")
+            try:
+                rn = core.recover_native_mode(log=log)
+                log("[完成] 官方显示策略已复位；DEVID.CFG=0 · REBAR.CFG=0 · DISPLAY.CFG=0。", "ok")
+                if not rn.get("ok"):
+                    failures.append(f"官方显示/DEVID 复位返回异常：{rn}")
+            except Exception as exc:
+                failures.append(f"官方显示配置 / DEVID 复位失败：{exc}")
+                log(traceback.format_exc(), "err")
         # 2) Gen3/电源/快速启动/ASPM/ESP 策略（按首次备份）。
         log("--- 还原 Gen3 / 电源 / 快速启动 / ASPM / ESP 策略 ---")
         try:
@@ -736,11 +1128,16 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 failures.append(f"清理其它 40HX 启动项失败：{exc}")
                 log(traceback.format_exc(), "err")
+            try:
+                core.remove_legacy_efi_entries(log=log)
+            except Exception as exc:
+                failures.append(f"清理旧版 EFI 启动项失败：{exc}")
+                log(traceback.format_exc(), "err")
         else:
             log("--- --keep-unlock：跳过 BootNext/BootOrder/EFI 清理 ---")
-        # 4) ESP 清理（restore_gen3_settings 已按备份删/还原策略，这里删 DIAG/LOGS/空目录）。
+        # 4) ESP 清理（restore_gen3_settings 已按备份删/还原策略，这里整目录备份后清理）。
         try:
-            cleanup_esp(args.keep_unlock)
+            cleanup_esp(args.keep_unlock, backup)
         except Exception as exc:
             failures.append(f"清理 ESP 失败：{exc}")
             log(traceback.format_exc(), "err")
@@ -755,6 +1152,12 @@ def main(argv: list[str] | None = None) -> int:
             remove_startup_values()
         except Exception as exc:
             failures.append(f"清理启动项注册表失败：{exc}")
+            log(traceback.format_exc(), "err")
+        # 6b) 旧版驱动服务 / 驱动文件（备份后移除）。
+        try:
+            failures.extend(remove_legacy_drivers(backup))
+        except Exception as exc:
+            failures.append(f"清理旧版驱动残留失败：{exc}")
             log(traceback.format_exc(), "err")
         # 7) 只有前面全部成功，才删除活动数据目录；失败则保留恢复数据/日志。
         if failures:
@@ -786,7 +1189,7 @@ def main(argv: list[str] | None = None) -> int:
         (backup / "reset-result.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         log("")
         log("=" * 72)
-        log("一键还原完成：所有本工具写入的设置/任务/启动项/EFI/数据已清理。", "ok")
+        log("一键还原完成：本工具及第三方 40HX 解锁工具写入的设置/EFI/启动项/任务/驱动/数据已清理。", "ok")
         log("还原前状态已安全备份到：" + str(backup))
         log("完整日志：" + str(LOG_PATH))
         log(f"现在可以重启 Windows，再从初始状态重新运行 v{core.APP_VERSION} 工具做完整测试。")
