@@ -52,6 +52,7 @@ TASK_NAMES = [
     "40HX RMPcieLinkSpeed Guard",
     "40HX Unlock",
     "40HX Gen3 Auto Retry",
+    "40HX OneClick Resume",
 ]
 # 与官方 rollback_registry_overrides.ps1 的移除清单一致；由 Python 直接删，
 # 不再依赖该 PowerShell 的“强信号”匹配（真机上 RTX 2070 模式可能没有 PNP/SUBSYS）。
@@ -534,9 +535,20 @@ def cleanup_esp(keep_unlock: bool) -> None:
         if diag.exists():
             shutil.rmtree(diag)
             log(f"已删除残留 {letter}:\\EFI\\40HX-DIAG")
+        # 官方 v3.2.0 安装器把解锁 EFI 同时放到 \EFI\Boot\bootx64.efi（原文件备份 .40hx.bak）：
+        # 删除前必须先还原原 bootx64.efi，否则机器将无法引导 Windows。
+        boot_dir = Path(f"{letter}:\\EFI\\Boot")
+        boot_cur = boot_dir / "bootx64.efi"
+        boot_bak = boot_dir / "bootx64.efi.40hx.bak"
+        if boot_bak.is_file():
+            if boot_cur.is_file():
+                boot_cur.unlink()
+            boot_bak.rename(boot_cur)
+            log(f"已用 {letter}:\\EFI\\Boot\\bootx64.efi.40hx.bak 还原原 bootx64.efi 并移除备份")
         if root.exists():
             # 策略与官方整合包 EFI 残留均属于本次 CMP 40HX 测试范围。
-            names = ["GEN3.CFG", "REBAR.CFG", "DEVID.CFG", "40HXUNLK.EFI", "40HXUNLK.EFI.bak"]
+            names = ["GEN3.CFG", "DISPLAY.CFG", "REBAR.CFG", "DEVID.CFG",
+                     "40HXUNLK.EFI", "40HXUNLK.EFI.bak"]
             for name in names:
                 p = root / name
                 if p.is_file():

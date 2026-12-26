@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Adapted from cat3399/cmp40hx-display-unlock 4312b98. See LICENSE.
 """
 Read-only Windows display diagnostic for CMP 40HX research.
 Zero external Python dependencies (uses ctypes -> nvapi64.dll, user32.dll, gdi32.dll).
@@ -11,8 +13,9 @@ Checks:
   4. Direct WDDM D3DKMTGetScanLine live hardware scanline sampling (verifies real CRTC scanout)
 """
 
+import argparse
 import ctypes
-from ctypes import wintypes
+import sys
 import struct
 import time
 
@@ -153,26 +156,53 @@ class D3DKMT_GETSCANLINE(ctypes.Structure):
     ]
 
 
-def check_nvapi() -> None:
-    print("=== 1. NVAPI Physical GPU / Output / EDID / I2C ===")
-    try:
-        nv = ctypes.WinDLL("nvapi64.dll")
-    except OSError as exc:
-        print(f"  nvapi64.dll unavailable: {exc}")
-        return
+def check_headless(fn, gpus, get_name) -> None:
+    # NvAPI_GPU_GetAllDisplayIds, count-only query. Disconnected outputs
+    # can be listed without attempting to read a monitor's EDID over I2C.
+    get_count = fn(0x785210A2, ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])
+    if not gpus:
+        raise OSError("NVAPI returned no physical GPUs")
+    failed = False
+    for i, gpu in enumerate(gpus):
+        name = ctypes.create_string_buffer(64)
+        label = name.value.decode(errors="replace") if get_name(gpu, name) == 0 else "unknown GPU"
+        count = ctypes.c_uint32()
+        rc = get_count(gpu, None, ctypes.byref(count))
+        if rc:
+            print(f"  GPU[{i}] {label} | GetAllDisplayIds rc={rc}")
+            failed = True
+        else:
+            print(f"  GPU[{i}] {label} | possible display IDs={count.value}")
+    print("Counts include disconnected outputs. A count alone cannot confirm a physical signal.")
+    if failed:
+        raise OSError("NVAPI could not enumerate outputs on every GPU")
+
+
+def check_nvapi(headless: bool = False) -> None:
+    print("=== NVAPI display inventory ===" if headless else "=== 1. NVAPI Physical GPU / Output / EDID / I2C ===")
+    nv = ctypes.WinDLL("nvapi64.dll")
     qi = nv.nvapi_QueryInterface
     qi.argtypes = [ctypes.c_uint32]
     qi.restype = ctypes.c_void_p
 
     def fn(fid, rt, at):
-        return ctypes.CFUNCTYPE(rt, *at)(qi(fid))
+        address = qi(fid)
+        if not address:
+            raise OSError(f"NVAPI function {fid:#x} unavailable")
+        return ctypes.CFUNCTYPE(rt, *at)(address)
 
-    fn(0x0150E828, ctypes.c_int, [])()
+    if fn(0x0150E828, ctypes.c_int, [])() != 0:
+        raise OSError("NVAPI initialization failed")
     gpus = (ctypes.c_void_p * 64)()
     cnt = ctypes.c_uint32(0)
-    fn(0xE5AC921F, ctypes.c_int, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])(gpus, ctypes.byref(cnt))
+    rc = fn(0xE5AC921F, ctypes.c_int, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])(gpus, ctypes.byref(cnt))
+    if rc or cnt.value > len(gpus):
+        raise OSError(f"NVAPI GPU enumeration failed (rc={rc}, count={cnt.value})")
 
     get_name = fn(0xCEEE8E9F, ctypes.c_int, [ctypes.c_void_p, ctypes.c_char_p])
+    if headless:
+        check_headless(fn, gpus[:cnt.value], get_name)
+        return
     get_all = fn(0x7D554F8E, ctypes.c_int, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])
     get_conn = fn(0x1730BFC9, ctypes.c_int, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])
     get_act = fn(0xE3E89B6F, ctypes.c_int, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)])
@@ -226,17 +256,24 @@ def check_qdc_and_scanline() -> None:
 
     np = ctypes.c_uint32()
     nm = ctypes.c_uint32()
-    user32.GetDisplayConfigBufferSizes(2, ctypes.byref(np), ctypes.byref(nm))
+    if user32.GetDisplayConfigBufferSizes(2, ctypes.byref(np), ctypes.byref(nm)):
+        raise OSError("Could not count active display paths")
     paths = (DISPLAYCONFIG_PATH_INFO * np.value)()
     modes = (DISPLAYCONFIG_MODE_INFO * nm.value)()
-    user32.QueryDisplayConfig(2, ctypes.byref(np), paths, ctypes.byref(nm), modes, None)
+    if user32.QueryDisplayConfig(2, ctypes.byref(np), paths, ctypes.byref(nm), modes, None):
+        raise OSError("Could not read active display paths. Retry after the display settles.")
 
     for idx in range(np.value):
         p = paths[idx]
+        if max(p.sourceInfo.modeInfoIdx, p.targetInfo.modeInfoIdx) >= nm.value:
+            print(f"  Path[{idx}] timing details unavailable")
+            continue
         sm = modes[p.sourceInfo.modeInfoIdx]
         sw, sh = struct.unpack_from("<II", bytes(sm.raw), 0)
         tm = modes[p.targetInfo.modeInfoIdx]
-        pclk, hs_n, hs_d, vs_n, vs_d, aw, ah, tw, th = struct.unpack_from("<QIIIIIIII", bytes(tm.raw), 0)
+        # DISPLAYCONFIG_VIDEO_SIGNAL_INFO 字段顺序（wingdi.h）：
+        #   pixelRate(Q), activeSize(cx,cy), totalSize(cx,cy), vSyncFreq(Num,Den), hSyncFreq(Num,Den)
+        pclk, aw, ah, tw, th, vs_n, vs_d, hs_n, hs_d = struct.unpack_from("<QIIIIIIII", bytes(tm.raw), 0)
 
         tn = DISPLAYCONFIG_TARGET_DEVICE_NAME()
         tn.header.type = 2
@@ -309,6 +346,19 @@ def check_modes() -> None:
 
 
 if __name__ == "__main__":
-    check_nvapi()
-    check_qdc_and_scanline()
-    check_modes()
+    parser = argparse.ArgumentParser(description="Inspect NVIDIA display outputs on Windows.")
+    parser.add_argument("--headless", action="store_true", help="Count possible display IDs per GPU without a monitor or EDID queries.")
+    args = parser.parse_args()
+    if sys.platform != "win32" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        sys.exit("Run with 64-bit Python on Windows.")
+    if args.headless:
+        try:
+            check_nvapi(headless=True)
+        except (OSError, AttributeError) as exc:
+            sys.exit(str(exc))
+        sys.exit(0)
+    for check in (check_nvapi, check_qdc_and_scanline, check_modes):
+        try:
+            check()
+        except (OSError, AttributeError) as exc:
+            print(f"{check.__name__}: {exc}")

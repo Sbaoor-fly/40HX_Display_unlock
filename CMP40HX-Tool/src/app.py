@@ -64,13 +64,18 @@ BTN_STYLES = {
 
 # 首次启动 / 没有历史 config.json 时的默认选择；已保存的显式选择仍优先（force_j5=true 会保留）。
 # v1.3.13：默认不勾选强制连接 J5，避免干扰 J1 原生 DP 输出；仅无信号降级时才手动勾选。
-DEFAULT_EFI_BUILTIN = "allinone"
+# v1.4.0：EFI 全部改用上游官方 v3.2.0 FULL（不再自带/使用自编译旧 EFI）。
+DEFAULT_EFI_BUILTIN = "v320"
 DEFAULT_FORCE_J5 = False
 # v1.3.15：Gen3 与“电源计划”拆开：Gen3 优化默认勾选；切换高性能电源计划单独一项且默认不勾选。
 DEFAULT_GEN3_IN_ONECLICK = True
 DEFAULT_POWER_PLAN = False
-# 配置迁移版本：<2 的旧 config.json（v1.3.14 及更早）在 v1.3.15 首次读取时按新默认处理 Gen3 / 电源计划。
-CFG_VERSION = 2
+# v1.4.0 一键流程默认项：高刷恒频修复默认开；重启后自动续跑默认开；驱动路线默认 B（保留现有魔改驱动）。
+DEFAULT_STRIPE_FIX = True
+DEFAULT_DRIVER_ROUTE = "B"
+DEFAULT_RESUME = True
+# 配置迁移版本：<2 的旧 config.json 按新默认处理 Gen3 / 电源计划；<3 的旧配置里 efi_builtin=allinone 迁移为 v320。
+CFG_VERSION = 3
 
 DEV_SHORT_LABELS = {
     "1f0b": "1F0B（原生）",
@@ -173,10 +178,16 @@ class App(tk.Tk):
         self.apply_power_plan = tk.BooleanVar(value=DEFAULT_POWER_PLAN)
         self.enable_rebar = tk.BooleanVar(value=False)
         self.devid_swap = tk.BooleanVar(value=False)
+        self.stripe_fix = tk.BooleanVar(value=DEFAULT_STRIPE_FIX)
+        self.resume_after_reboot = tk.BooleanVar(value=DEFAULT_RESUME)
+        self.driver_route = tk.StringVar(value=DEFAULT_DRIVER_ROUTE)
+        self.driver_exe = tk.StringVar()
         self.installer_exe = tk.StringVar()
         self.efi_path = tk.StringVar(value=str(_default_efi) if _default_efi is not None else "")
         self.src_dir = tk.StringVar()
         self.status_var = tk.StringVar(value="就绪")
+        self._verify_result: dict | None = None
+        self._driver_info: dict | None = None
         self._env_gen = 0
 
         self._build_ui()
@@ -257,27 +268,36 @@ class App(tk.Tk):
             self.enable_rebar.set(bool(c.get("enable_rebar")))
         if c.get("devid_swap"):
             self.devid_swap.set(True)
+        # v1.4.0 新选项：旧配置没有这些键时保持默认（高刷修复开 / 续跑开 / 驱动路线 B）
+        if "stripe_fix" in c:
+            self.stripe_fix.set(bool(c.get("stripe_fix")))
+        if "resume_after_reboot" in c:
+            self.resume_after_reboot.set(bool(c.get("resume_after_reboot")))
+        if str(c.get("driver_route") or "").upper() in ("A", "B"):
+            self.driver_route.set(str(c.get("driver_route")).upper())
+        if c.get("driver_exe"):
+            self.driver_exe.set(c["driver_exe"])
         if c.get("installer_exe") and Path(c["installer_exe"]).is_file():
             self.installer_exe.set(c["installer_exe"])
-        # EFI 默认选 allinone；已保存的显式内置其它版本/自定义路径仍然优先。
+        # EFI 默认选 v3.2.0 官方 FULL；旧配置里的 allinone / v315 一律迁移到 v320。
         saved_builtin = str(c.get("efi_builtin") or "")
         saved_efi_path = str(c.get("efi_path") or "")
         if saved_builtin:
-            if saved_builtin == "v315":
-                saved_builtin = "allinone"
+            if saved_builtin in ("v315", "allinone", "full"):
+                saved_builtin = "v320"
             bp = core.bundled_efi_path(saved_builtin)
             if bp is not None:
                 self._efi_builtin = saved_builtin
                 self.efi_path.set(str(bp))
             else:
-                # 保存的内置版本失效时回到默认 allinone，而不是留下空选择。
+                # 保存的内置版本失效时回到默认 v320，而不是留下空选择。
                 fallback = core.bundled_efi_path(DEFAULT_EFI_BUILTIN)
                 self._efi_builtin = DEFAULT_EFI_BUILTIN if fallback is not None else None
                 self.efi_path.set(str(fallback) if fallback is not None else "")
         elif saved_efi_path:
             self._efi_builtin = None
             self.efi_path.set(saved_efi_path)
-        # else: 空配置/旧配置未记录 EFI → 保持 __init__ 中的 allinone 默认值。
+        # else: 空配置/旧配置未记录 EFI → 保持 __init__ 中的 v320 默认值。
         if c.get("src_dir"):
             self.src_dir.set(c["src_dir"])
         if self.vbios_in.get().strip() and not self._out_custom:
@@ -288,6 +308,7 @@ class App(tk.Tk):
         self._validate_efi_ui(quiet=True)
         self._validate_installer_ui(quiet=True)
         self._refresh_devid_hint()
+        self._refresh_driver_hint()
 
     def _save_cfg(self) -> None:
         efi_raw = self.efi_path.get().strip()
@@ -308,6 +329,10 @@ class App(tk.Tk):
             "cfg_version": CFG_VERSION,
             "enable_rebar": bool(self.enable_rebar.get()),
             "devid_swap": bool(self.devid_swap.get()),
+            "stripe_fix": bool(self.stripe_fix.get()),
+            "resume_after_reboot": bool(self.resume_after_reboot.get()),
+            "driver_route": self.driver_route.get(),
+            "driver_exe": self.driver_exe.get().strip(),
             "installer_exe": self.installer_exe.get().strip(),
             "efi_path": "" if builtin else efi_raw,
             "efi_builtin": builtin or "",
@@ -845,7 +870,7 @@ class App(tk.Tk):
         ).pack(anchor="w")
         tk.Label(
             left,
-            text="纯软件方案 · 不刷 SPI · 不烧熔丝 · 不改驱动文件 · 内置 v3.1.5 / v3.1.0 解锁 EFI（可选）",
+            text="纯软件方案 · 不刷 SPI · 不烧熔丝 · 不改驱动文件 · 官方 v3.2.0 FULL EFI + 高刷恒频修复",
             font=(self.font, 9),
             fg="#94a3b8",
             bg=NAVY,
@@ -894,7 +919,7 @@ class App(tk.Tk):
         ).pack(side="left", padx=14)
         tk.Label(
             bar,
-            text=f"v{core.APP_VERSION} · 脚本来源 cat3399/cmp40hx-display-unlock (MIT) · 整合 2070/官驱",
+            text=f"v{core.APP_VERSION} · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.0 FULL EFI",
             font=(self.font, 8),
             bg="#dbe3ef",
             fg="#475569",
@@ -1383,41 +1408,29 @@ class App(tk.Tk):
         b = self._card(tab)
         self._card_title(
             b,
-            "③ UEFI 解锁程序",
-            "内置镜像（SHA256 校验）或自备 .efi",
-            details="可直接使用本工具内置、带 SHA256 校验的三个镜像（与 release 目录同一份，均为本机编译）：\n"
-            "• v3.1.5 全功能静默版（推荐）：7-Gate 显示解锁 + J5 GPIO/AUX0/I2C3 交权 + TPC +2 SM + "
-            "DEVID 切换（36 SM→1F07 RTX 2070 / 34 SM→1F06 RTX 2060 SUPER，官方驱动 621.40 / 621.47）+ 默认静默；\n"
-            "• v3.1.0 静默版：7-Gate 显示解锁 + J5 交权，默认静默（不支持 DEVID / 2060S 模式）；\n"
-            "• v3.0.0 旧版（7-Gate）：开机打印状态码（对照 / 排障用）。\n"
-            "也可选择你自编译的 cmp40-unlock-full.efi（不要选 ZERO / 测试镜像）。",
+            "③ UEFI 解锁程序（上游 v3.2.0 官方 FULL）",
+            "官方 FULL 镜像（SHA256 校验）· 显示解锁由 DISPLAY.CFG 驱动",
+            details="v1.4.0 起统一改用上游官方 v3.2.0 FULL EFI（不再自带/使用旧的自编译 v3.1.5 / v3.1.0 / v3.0.0 镜像）：\n"
+            "• 算力 / RT / Gen3 解锁 + ASUS 显示解锁（由 \\EFI\\40HX\\DISPLAY.CFG 驱动） + DEVID 切换\n"
+            "  （DEVID.CFG=1：36 SM→1F07 RTX 2070 / 34 SM→1F06 RTX 2060 SUPER，需官方驱动 621.40 / 621.47）；\n"
+            "• 由官方 40HXInstaller.exe -y -silent 部署到 \\EFI\\40HX\\40HXUNLK.EFI 与 \\EFI\\Boot\\bootx64.efi，\n"
+            "  并注册 “40HX Unlock” 启动项；一键流程会自动置顶并保留原 bootx64 备份（.40hx.bak）。\n"
+            "如需自备 EFI，只有与内置哈希一致的官方 v3.2.0 FULL 才会被部署；旧版 EFI 会被拒绝。",
         )
         tk.Label(b, text="内置镜像", font=(self.font, 9), bg=CARD, fg=MUTED).pack(anchor="w")
         row_b = tk.Frame(b, bg=CARD)
         row_b.pack(fill="x", pady=(4, 8))
         self.btn_bundled_allinone = self._btn(
-            row_b, "v3.1.5 全功能（推荐）", lambda: self._use_bundled_efi("allinone"), "ghost", small=True
+            row_b, "v3.2.0 全功能（官方 FULL，推荐）", lambda: self._use_bundled_efi("v320"), "ghost", small=True
         )
         self.btn_bundled_allinone.pack(side="left")
-        self.btn_bundled_v310 = self._btn(
-            row_b, "v3.1.0 静默版", lambda: self._use_bundled_efi("v310"), "ghost", small=True
-        )
-        self.btn_bundled_v310.pack(side="left", padx=(6, 0))
-        self.btn_bundled_v300 = self._btn(
-            row_b, "v3.0.0 旧版", lambda: self._use_bundled_efi("v300"), "ghost", small=True
-        )
-        self.btn_bundled_v300.pack(side="left", padx=(6, 0))
         self._efi_buttons = {
-            "allinone": self.btn_bundled_allinone,
-            "v310": self.btn_bundled_v310,
-            "v300": self.btn_bundled_v300,
+            "v320": self.btn_bundled_allinone,
         }
         self._attach_tooltip(
             self.btn_bundled_allinone,
-            "v3.1.5 全功能静默版：7-Gate 显示解锁 + J5 交权 + TPC +2 SM + DEVID（2070/2060S）",
+            "上游官方 v3.2.0 FULL EFI：算力/RT/Gen3 + 官方 DISPLAY.CFG 显示解锁 + DEVID（2070/2060S）",
         )
-        self._attach_tooltip(self.btn_bundled_v310, "v3.1.0 静默版：7-Gate 显示解锁 + J5 交权，不含 DEVID")
-        self._attach_tooltip(self.btn_bundled_v300, "v3.0.0 旧版：7-Gate + 开机状态码输出")
         row = tk.Frame(b, bg=CARD)
         row.pack(fill="x")
         self.e_efi = self._entry(row, self.efi_path)
@@ -1425,20 +1438,19 @@ class App(tk.Tk):
         self.e_efi.bind("<FocusOut>", lambda _e: self._validate_efi_ui(quiet=True))
         self._btn(row, "选择 .EFI…", self._pick_efi).pack(side="left", padx=(8, 0))
         self.lbl_efi = self._status_label(
-            b, text="尚未选择 EFI 文件（可点上方内置镜像，或选择自编译的 .efi）", fg=MUTED
+            b, text="尚未选择 EFI 文件（可点上方内置 v3.2.0 官方 FULL，或选择同哈希的官方 FULL .efi）", fg=MUTED
         )
 
         tk.Frame(b, bg=BORDER, height=1).pack(fill="x", pady=(8, 4))
         src_sec = self._collapsible(
-            b, "高级：从源码打补丁并构建 EFI（可选）", bg=CARD, expanded=False,
+            b, "高级：从 cmpunlocker 源码构建 EFI（不推荐，v1.4.0 不用于部署）", bg=CARD, expanded=False,
         )
         src_body = src_sec["body"]
         hint = tk.Label(
             src_body,
-            text="需要本机已装 Rust（rustup + x86_64-unknown-uefi）、Git Bash、Python 3；"
-            "源码目录为 cmpunlocker 检出目录，且 windows/tools/unlock40x 下已备齐 5 个固件资产（需自备）。"
-            "支持 v3.0.0 与 v3.1.0：v3.1.0 自动依次应用 0001/0002/0003 补丁并构建默认静默的显示解锁 EFI"
-            "（含 J5 GPIO/AUX0 交权，J5+J1 双口）。",
+            text="v1.4.0 的一键/部署流程只接受与内置哈希一致的官方 v3.2.0 FULL EFI（assets/vendor/v320/efi/40HXUNLK-v3.2.0-full.efi）。"
+            "旧的 cmpunlocker 源码构建（v3.0.0 / v3.1.0 / v3.1.5）产出的自编译 EFI 不含 v3.2.0 的 DISPLAY.CFG / "
+            "FUSE_DISPLAY_V2 标记，已不再用于部署，仅保留作研究参考。",
             font=(self.font, 8), bg=CARD, fg=MUTED, anchor="w", justify="left", wraplength=0,
         )
         hint.pack(fill="x", pady=(2, 4))
@@ -1613,7 +1625,7 @@ class App(tk.Tk):
 
     def _pick_efi(self) -> None:
         p = filedialog.askopenfilename(
-            title="选择已编译的 UEFI 解锁器（cmp40-unlock-full.efi）",
+            title="选择官方 v3.2.0 FULL EFI（40HXUNLK-v3.2.0-full.efi，需与内置哈希一致）",
             filetypes=[("EFI 应用", "*.efi"), ("所有文件", "*.*")],
             parent=self,
         )
@@ -1641,7 +1653,7 @@ class App(tk.Tk):
         self.log(f"已选择内置 EFI：{p}（SHA256 校验通过）", "ok")
 
     def _refresh_efi_buttons(self) -> None:
-        """内置 EFI 三个快捷按钮选中态高亮（当前选中 = primary 蓝底，其余 ghost 白底）。"""
+        """内置 EFI 按钮选中态高亮（当前选中 = primary 蓝底，未选中 = ghost 白底）。"""
         for kind, btn in (self._efi_buttons or {}).items():
             try:
                 self._set_btn_kind(btn, "primary" if self._efi_builtin == kind else "ghost")
@@ -1653,7 +1665,9 @@ class App(tk.Tk):
         if not raw:
             self._efi_info = None
             self._efi_builtin = None
-            self.lbl_efi.configure(text="尚未选择 EFI 文件（可点上方内置镜像，或选择自编译的 .efi）", fg=MUTED)
+            self.lbl_efi.configure(
+                text="尚未选择 EFI 文件（可点上方内置 v3.2.0 官方 FULL，或选择同哈希的官方 FULL .efi）", fg=MUTED
+            )
             self._set_tooltip(self.lbl_efi, "")
             self._refresh_efi_buttons()
             self._refresh_devid_hint()
@@ -1664,7 +1678,7 @@ class App(tk.Tk):
         except Exception:
             raw_norm = raw.lower()
         self._efi_builtin = None
-        for _kind in ("allinone", "v310", "v300"):
+        for _kind in ("v320",):
             try:
                 _bp = core.bundled_efi_path(_kind)
             except Exception:
@@ -1684,44 +1698,39 @@ class App(tk.Tk):
             self._refresh_devid_hint()
             return False
         self._efi_info = res
-        complete = bool(res.get("policy_markers") or res.get("devid_capable"))
+        official = bool(res.get("official_full"))
         variant = res.get("variant") or "未知版本"
-        extra = ""
-        if res.get("gates7"):
-            extra += " · 7-Gate"
-        if res.get("tpc_unlock"):
-            extra += " · TPC +2 SM"
-        if res.get("silent"):
-            extra += " · 静默"
-        devid_txt = "DEVID 支持" if res.get("devid_capable") else "DEVID 不支持"
-        sha_ok = bool(res.get("policy_markers")) or complete
-        if complete:
+        if official:
             text = (
-                f"✔ 版本 {variant}{extra} · {devid_txt} · SHA256 校验={'通过' if sha_ok else '未确认'}"
-                f"（{res['sha256'][:16]}…）· {res['size']} 字节"
+                f"✔ 官方 v3.2.0 FULL · 显示由 DISPLAY.CFG 驱动 · DEVID 支持 · "
+                f"SHA256 {res['sha256'][:16]}… · {res['size']:,} 字节"
             )
             color = OK
         else:
-            text = f"⚠ {variant} · SHA256 校验未确认 · 策略读取标记不全（可能不是完整解锁镜像）"
+            text = (
+                f"⚠ {variant} · 非官方 v3.2.0 FULL：部署/一键只接受内置官方 FULL"
+                f"（SHA256 f2fb02a6…，{res['size']:,} 字节）"
+            )
             color = AMBER
         self.lbl_efi.configure(text=text, fg=color)
         self._set_tooltip(
             self.lbl_efi,
-            f"{res['path']}\n大小：{res['size']} 字节\nSHA256：{res['sha256']}\n版本：{variant} · {devid_txt}",
+            f"{res['path']}\n大小：{res['size']} 字节\nSHA256：{res['sha256']}\n版本：{variant}\n"
+            f"{res.get('variant_note') or ''}",
         )
         self._refresh_efi_buttons()
         if not quiet:
             self.log(
-                f"EFI 校验通过：PE32+ x86-64 / Subsystem=10，{res['size']} 字节，SHA256={res['sha256']}，"
-                f"版本={variant}，策略标记={'齐全' if res.get('policy_markers') else '不全'}，"
-                f"DEVID 切换={'支持' if res.get('devid_capable') else '不支持'}，"
-                f"TPC={'支持' if res.get('tpc_unlock') else '无'}，7-Gate={'是' if res.get('gates7') else '否'}",
-                "ok" if complete else "warn",
+                f"EFI 校验{'通过' if official else '完成（非官方 v3.2.0 FULL）'}：PE32+ x86-64 / Subsystem=10，"
+                f"{res['size']:,} 字节，SHA256={res['sha256']}，版本={variant}，"
+                f"DISPLAY.CFG={'支持' if res.get('display_cfg_reader') else '无'}，"
+                f"DEVID={'支持' if res.get('devid_capable') else '不支持'}",
+                "ok" if official else "warn",
             )
-            if res.get("devid_capable"):
+            if official:
                 self.log(
-                    f"该 EFI 支持 DEVID 切换{'（全功能静默版：含 J5 交权 + TPC + DEVID，推荐）' if res.get('allinone') else ''}："
-                    "可在“2 · 写入并试跑”页 ⑥ 常用调优区开启 2070 / 2060 SUPER 模式（写入 DEVID.CFG=1）。",
+                    "官方 v3.2.0 FULL 支持 DEVID 切换：可在“2 · 写入并试跑”页 ⑥ 常用调优区开启 2070 / 2060 SUPER 模式，"
+                    "或在“一键执行”里选择驱动路线 A（官方驱动）。",
                     "info",
                 )
         self._refresh_devid_hint()
@@ -1748,7 +1757,7 @@ class App(tk.Tk):
         )
         fg = MUTED
         if want and cap is False:
-            txt += " · ⚠ 当前 EFI 不含 DEVID，勾选不会生效（请改用内置 v3.1.5 全功能版）"
+            txt += " · ⚠ 当前 EFI 非官方 v3.2.0 FULL（不含 DEVID），请改用内置 v3.2.0 官方 FULL"
             fg = AMBER
         self.lbl_devid.configure(text=txt, fg=fg)
 
@@ -1764,7 +1773,7 @@ class App(tk.Tk):
 
     def _pick_installer(self) -> None:
         p = filedialog.askopenfilename(
-            title="选择自定义 40HXInstaller.exe（留空则使用内置 v3.1.5）",
+            title="选择自定义 40HXInstaller.exe（留空则使用内置 v3.2.0）",
             filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")],
             parent=self,
         )
@@ -1782,14 +1791,14 @@ class App(tk.Tk):
                 if b.get("exists"):
                     self.lbl_installer_kind.configure(
                         text=(
-                            f"✔ 默认使用内置官方安装器 v3.1.5（{b['size']:,} 字节 · SHA256 {b['sha256'][:16]}… · "
+                            f"✔ 默认使用内置官方安装器 v3.2.0（{b['size']:,} 字节 · SHA256 {b['sha256'][:16]}… · "
                             f"{b.get('note') or ''}）；上方留空即用内置，也可选择自定义文件覆盖"
                         ),
                         fg=OK,
                     )
                 else:
                     self.lbl_installer_kind.configure(
-                        text=f"✘ 内置官方安装器不可用：{b.get('note') or '缺失'}（请选择自备 v3.1.5 40HXInstaller.exe）",
+                        text=f"✘ 内置官方 v3.2.0 安装器不可用：{b.get('note') or '缺失'}（请确认杀软未隔离文件，或自备 v3.2.0 40HXInstaller.exe）",
                         fg=BAD,
                     )
             return b if b.get("exists") else None
@@ -1819,25 +1828,27 @@ class App(tk.Tk):
             live_dev = ""
         devid_problem = core.installer_devid_problem(res, live_dev) if res.get("exists") else None
         if hasattr(self, "lbl_installer_kind"):
-            if devid_problem:
+            if kind == "v3.2.0":
+                self.lbl_installer_kind.configure(text=f"✔ 识别为 v3.2.0 官方安装器 · {txt}", fg=OK)
+            elif devid_problem:
                 self.lbl_installer_kind.configure(
-                    text=f"✘ 与当前 dev_{live_dev} 不兼容（只认 1F0B，需换 v3.1.5）· {txt}", fg=BAD
+                    text=f"✘ 与当前 dev_{live_dev} 不兼容（需 v3.2.0）· {txt}", fg=BAD
                 )
             elif kind == "v3.1.5":
-                self.lbl_installer_kind.configure(text=f"✔ 识别为 {kind} · {txt}", fg=OK)
-            elif kind in ("v3.1.0", "legacy"):
-                self.lbl_installer_kind.configure(text=f"▲ 识别为 {kind}（旧版，无 DEVID 支持）· {txt}", fg=AMBER)
+                self.lbl_installer_kind.configure(
+                    text=f"▲ 识别为 v3.1.5（无官方显示栈 -display-enable，v1.4.0 需 v3.2.0）· {txt}", fg=AMBER
+                )
             else:
-                self.lbl_installer_kind.configure(text=f"▲ 未识别版本 · {txt}", fg=AMBER)
+                self.lbl_installer_kind.configure(text=f"▲ 识别为 {kind}（旧版，建议清空改用内置 v3.2.0）· {txt}", fg=AMBER)
         if not quiet:
             if devid_problem:
                 self.log(f"官方安装器不兼容当前设备：{devid_problem}", "err")
             else:
-                self.log(f"官方安装器识别：{kind} · {txt}", "ok" if kind == "v3.1.5" else "warn")
-            if kind == "v3.1.5":
+                self.log(f"官方安装器识别：{kind} · {txt}", "ok" if kind == "v3.2.0" else "warn")
+            if kind != "v3.2.0":
                 self.log(
-                    "提示：v3.1.5 安装器自带 “40HX Unlock” 启动项与 -gen3-enable / -devid-swap 等整套流程；"
-                    "本工具只把它复制到固定目录并用于注册/修复 SYSTEM 登录任务，请勿与本工具 BootOrder 流程混用。",
+                    "提示：v1.4.0 的显示解锁 / 恒频补丁 / 三级校验 / 一键续跑依赖 v3.2.0 官方安装器"
+                    "（-display-enable / -display-enable-swap / -devid-swap / -gen3-enable）；请清空安装器栏改用内置 v3.2.0。",
                     "warn",
                 )
         return res
@@ -1849,8 +1860,65 @@ class App(tk.Tk):
             return f"自定义 {Path(raw).name}，识别为 {info.get('kind', 'unknown')}"
         b = self._installer_info or core.bundled_installer_info()
         if b.get("exists"):
-            return "内置 v3.1.5（SHA256 校验通过）"
+            return "内置 v3.2.0（SHA256 校验通过）"
         return "未找到可用安装器"
+
+    # ------------------------------------------------------------------ #
+    # 一键流程 · 驱动路线（方案 B 现有魔改驱动 / 方案 A 官方驱动）
+    # ------------------------------------------------------------------ #
+    def _pick_driver(self) -> None:
+        p = filedialog.askopenfilename(
+            title="选择 NVIDIA 官方驱动安装包（621.40 / 621.47，Win10/11 64bit DCH WHQL）",
+            filetypes=[("NVIDIA 驱动安装包", "*.exe"), ("所有文件", "*.*")],
+            parent=self,
+        )
+        if p:
+            self.driver_exe.set(p)
+            self._refresh_driver_hint(log=True)
+            self._save_cfg()
+
+    def _on_driver_route_change(self) -> None:
+        self._refresh_driver_hint()
+        self._save_cfg()
+
+    def _refresh_driver_hint(self, log: bool = False) -> None:
+        if not hasattr(self, "lbl_driver"):
+            return
+        route = (self.driver_route.get() or "B").upper()
+        if route == "A":
+            raw = self.driver_exe.get().strip()
+            drv = None
+            try:
+                drv = core.find_driver_package(raw or None)
+            except Exception:
+                drv = None
+            self._driver_info = {"route": route, "path": str(drv) if drv else ""}
+            if drv is not None:
+                try:
+                    size = drv.stat().st_size
+                except OSError:
+                    size = 0
+                self.lbl_driver.configure(
+                    text=f"方案 A 驱动包已就绪：{drv}（{size / 1048576:.1f} MB）；"
+                         "重启后会由续跑任务静默安装（-s -noreboot，必要时 -s -clean -noreboot）",
+                    fg="#166534",
+                )
+                if log:
+                    self.log(f"官方驱动包已就绪：{drv}", "ok")
+            else:
+                hint = core.driver_manual_hint()
+                self.lbl_driver.configure(
+                    text="方案 A 需要 NVIDIA 官方驱动安装包（621.40 或 621.47）：本工具不会自动下载。\n" + hint,
+                    fg="#b45309",
+                )
+                if log or raw:
+                    self.log("未找到 NVIDIA 官方驱动安装包：" + hint.replace("\n", " "), "warn")
+        else:
+            self._driver_info = {"route": route, "path": ""}
+            self.lbl_driver.configure(
+                text="方案 B：保留当前已安装的 1F0B 魔改驱动（如 RainCandy），无需驱动包，也不会重装驱动。",
+                fg="#1e40af",
+            )
 
     # ------------------------------------------------------------------ #
     # Tab 2 · 写入并试跑
@@ -1871,19 +1939,23 @@ class App(tk.Tk):
         left = tk.Frame(body, bg=SOFT_BLUE)
         left.pack(side="left", fill="both", expand=True)
         tk.Label(
-            left, text="▶ 一键执行（推荐）", font=(self.font, 11, "bold"), bg=SOFT_BLUE, fg="#1e3a8a"
+            left, text="▶ 一键安装 / 修复（社区整合 v3.2.0 流程 · 推荐）", font=(self.font, 11, "bold"), bg=SOFT_BLUE, fg="#1e3a8a"
         ).pack(anchor="w")
         sub = tk.Label(
-            left, text="补丁 → 注册表 → 部署 EFI → 永久解锁 → Gen3 优化；所有改动可回滚。",
+            left,
+            text="部署官方 v3.2.0 FULL EFI → Gen3 → DEVID → 官方显示解锁（V19 + 16 显示键）→ 电源保护；"
+                 "失败自动回滚；重启后由登录任务自动续跑并做完整校验。",
             font=(self.font, 9), bg=SOFT_BLUE, fg="#1e40af", anchor="w", justify="left", wraplength=0,
         )
         sub.pack(anchor="w", fill="x", pady=(3, 0))
         self._wrap_label(sub, min_wrap=280, pad=10)
+
         self._check(
             left,
-            "永久解锁",
-            self.persist_unlock,
-            hint="写入 BootOrder 第一位，每次开机自动解锁；取消勾选退化为一次性 BootNext（仅本次重启生效）",
+            "高刷闪屏修复（显存恒频）",
+            self.stripe_fix,
+            hint="对 V19 vbios 就地改 12 字节（PS[0]/PS[3] 显存恒频 7001）并重算 ROM[3] 校验和；"
+                 "解决高刷 / 低负载下的局部白条纹；反向改回在卸载/回滚前自动执行",
             bg=SOFT_BLUE,
             fg="#1e40af",
             activefg="#1e3a8a",
@@ -1892,65 +1964,102 @@ class App(tk.Tk):
         )
         self._check(
             left,
-            "应用 Gen3 优化",
-            self.gen3_in_oneclick,
-            hint="默认勾选：写 RMPcieLinkSpeed=0x5 / GEN3.CFG=1 / 关快速启动与 ASPM / 注册 Gen3 任务与守护（不改电源计划）",
+            "重启后自动续跑",
+            self.resume_after_reboot,
+            hint="注册计划任务 “40HX OneClick Resume”（登录后 25 秒）自动续跑并校验；失败自动回滚",
             bg=SOFT_BLUE,
             fg="#1e40af",
             activefg="#1e3a8a",
             command=self._save_cfg,
             pady=(4, 0),
         )
-        self._check(
-            left,
-            "切换高性能电源计划",
-            self.apply_power_plan,
-            hint="默认不勾选，与 Gen3 拆开：只勾此项则仅切电源计划；不勾选保持当前电源计划",
-            bg=SOFT_BLUE,
-            fg="#1e40af",
-            activefg="#1e3a8a",
-            command=self._save_cfg,
-            pady=(4, 0),
+        # 驱动路线（方案 B 保留现有魔改驱动 / 方案 A 切官方驱动）
+        route_row = tk.Frame(left, bg=SOFT_BLUE)
+        route_row.pack(fill="x", pady=(6, 0))
+        tk.Label(route_row, text="驱动路线", font=(self.font, 9, "bold"), bg=SOFT_BLUE, fg="#1e40af").pack(side="left")
+        for val, txt in (
+            ("B", "方案 B · 保留现有魔改驱动（1F0B）"),
+            ("A", "方案 A · 切官方驱动（2070 / 2060S）"),
+        ):
+            tk.Radiobutton(
+                route_row,
+                text=txt,
+                value=val,
+                variable=self.driver_route,
+                command=self._on_driver_route_change,
+                bg=SOFT_BLUE,
+                activebackground=SOFT_BLUE,
+                selectcolor="#ffffff",
+                font=(self.font, 9),
+                fg="#1e3a8a",
+                anchor="w",
+                cursor="hand2",
+                takefocus=0,
+            ).pack(side="left", padx=(10, 0))
+        driver_row = tk.Frame(left, bg=SOFT_BLUE)
+        driver_row.pack(fill="x", pady=(4, 0))
+        tk.Label(driver_row, text="驱动包", font=(self.font, 9), bg=SOFT_BLUE, fg="#1e40af").pack(side="left", padx=(0, 6))
+        self.e_driver = self._entry(driver_row, self.driver_exe)
+        self.e_driver.pack(side="left", fill="x", expand=True, ipady=3)
+        self.e_driver.bind("<FocusOut>", lambda _e: self._refresh_driver_hint(log=True))
+        self._btn(driver_row, "选择…", self._pick_driver, "ghost", small=True, action=False).pack(
+            side="left", padx=(6, 0)
         )
+        self.lbl_driver = tk.Label(
+            left, text="", font=(self.font, 8), bg=SOFT_BLUE, fg="#1e40af",
+            anchor="w", justify="left", wraplength=0,
+        )
+        self.lbl_driver.pack(fill="x", pady=(3, 0))
+        self._wrap_label(self.lbl_driver, min_wrap=260, pad=10)
+        self.lbl_one_click = self._status_label(
+            left, text="", fg="#1e40af", bg=SOFT_BLUE, pady=(6, 0)
+        )
+
         self.btn_one_click = self._btn(right, "▶ 一键执行（含永久解锁）", self._one_click, "primary")
         self.btn_one_click.pack(fill="x")
+        self.btn_dry_run = self._btn(right, "预演（只读，不写入）", self._do_dry_run, "secondary")
+        self.btn_dry_run.pack(fill="x", pady=(8, 0))
+        self._attach_tooltip(
+            self.btn_dry_run,
+            "按当前选项只读预演：检查设备 / 内置文件 / 驱动 / 电源 / ESP / 启动项，并列出将执行的官方命令；不改任何设置",
+        )
         self._btn(right, "回滚全部改动", self._rollback_all, "danger").pack(fill="x", pady=(8, 0))
 
         # ④ 注册表
         b = self._card(tab)
         self._card_title(
             b,
-            "④ 注册表覆盖",
-            "自动匹配 1F0B / 1F07 / 1F06 显示类键，写入前自动备份",
-            details="调用官方 apply_registry_overrides.ps1（-DevId auto）：按在位设备自动选择 1F0B、1F07（RTX 2070 模式）"
-            "或 1F06（RTX 2060 SUPER 模式）的显示类键（非 1F0B 需带 SUBSYS_88041043 或 CMP 40HX 标识，避免误伤同型号真卡）；"
-            "写入 vbios = 第②步镜像 + 16 个 RM 键（含 RMPcieLinkSpeed=0x5、RMDisableOptimalPowerForPadlinkPll=1、"
-            "RMI2cValidatedPortMask=0x3FF、RMI2cRevalidateDdcPortWAR=1、RMEnableIMP=0、RmDisableGspLoad=1、"
-            "EnableMsHybrid=0 等），并删除 RmDisableGsp / RmDisableDisplay / EdidLock 风险键。写入前自动 reg export 备份全部候选键。",
+            "④ 注册表覆盖（官方显示配置 -display-enable）",
+            "调用 v3.2.0 官方安装器写入 V19 + 16 显示键 + 备份 + DISPLAY.CFG（并应用高刷恒频补丁）",
+            details="v1.4.0 起改由官方 40HXInstaller.exe -display-enable（1F0B）/ -display-enable-swap（1F07 / 1F06）写入显示配置：\n"
+            "• 16 个 RM 显示键（AdapterType=1、EnableMsHybrid=0、EnableGpuFirmware=0、RmDisableGspLoad=1、"
+            "RmDpuHdcpOffload=0、RmDisableHdcp22=1、RMHdcpOffload=0、RMDisableDispNotifyCfgCmd=1、RMEnableIMP=0、"
+            "RmDisableDisplayMux=17、RMDisableOptimalPowerForPadlinkPll=1、RMDisableDispClkDisablement=1、"
+            "RmDispLowPowerFeatures=0、RmDispInitLatencyDispclkOptimization=0、RMI2cValidatedPortMask=0x3FF、"
+            "RMI2cRevalidateDdcPortWAR=1）与 vbios（内置原版 V19，哈希校验）；\n"
+            "• 原始值由官方备份到类键 CMP40HXDisplayBackupV1（REG_BINARY JSON）；写前要求显示未受管"
+            "（若有残留会先 -display-disable / Undo 恒频补丁 再重写）；\n"
+            "• 自动清理冲突键 RmDisableGsp / RmDisableDisplay / EdidLock / DevicesConnected / DisableDynamicPstate；\n"
+            "• 高刷闪屏修复：官方写入后对 vbios 的 PS[0]/PS[3] 改 12 字节显存恒频并重算 ROM[3] 校验和（结果哈希 3f943584…）。\n"
+            "说明：v3.2.0 官方流程不再支持“强制连接 J5”（DevicesConnected 会被清理），J1 原生 DP 请用 DP 线直连。",
         )
         row = tk.Frame(b, bg=CARD)
         row.pack(fill="x")
         self._btn(row, "写入覆盖", self._do_apply, "primary").pack(side="left")
         self._btn(row, "回滚注册表", self._do_rollback, "secondary").pack(side="left", padx=(8, 0))
-        self._check(
-            b,
-            "强制连接 J5",
-            self.force_j5,
-            hint="默认不勾选：仅 J5 无信号且 EDID 读不到时手动启用（写 DevicesConnected=0x100）；使用 J1 原生 DP 请保持不勾选",
-            command=self._save_cfg,
-            pady=(8, 0),
-        )
         self.lbl_apply = self._status_label(b, text="未执行", fg=MUTED)
 
         # ⑤ 部署与启动项
         b = self._card(tab)
         self._card_title(
             b,
-            "⑤ 部署与启动项",
-            "部署 EFI 到 ESP 并设置 UEFI 启动项",
-            details="官方 uefi_boot_helper.py：EFI 会先写同目录暂存文件并回读 SHA256 校验，再备份旧文件后原子替换到 ESP 的 "
-            "\\EFI\\40HX-DIAG\\40HX-DISP.EFI，并通过 UEFI NVRAM 设置一次性 BootNext 试跑；不覆盖 Windows Boot Manager。"
-            "“一次性试跑”= 只生效一次，异常时再次重启会自动回到 Windows。",
+            "⑤ 部署与启动项（官方 v3.2.0 FULL EFI）",
+            "部署 EFI 到 ESP 并注册 “40HX Unlock” 固件启动项",
+            details="调用官方 40HXInstaller.exe -y -silent -lang zh 部署内置 v3.2.0 FULL EFI：\n"
+            "• EFI 写入 \\EFI\\40HX\\40HXUNLK.EFI 并同步到 \\EFI\\Boot\\bootx64.efi（原 bootx64 自动备份为 bootx64.efi.40hx.bak）；\n"
+            "• 注册固件启动项 “40HX Unlock”（不覆盖 Windows Boot Manager 的启动文件，卸载时自动还原）；\n"
+            "• 写 REBAR.CFG=0，删除旧版遗留的 \\EFI\\40HX\\GEN3.CFG 与旧 40HX-DIAG 启动项。\n"
+            "“一次性试跑”= 只对本次重启设置 BootNext；“设为日常解锁”= 把 “40HX Unlock” 置为 BootOrder 第一位。",
         )
         row = tk.Frame(b, bg=CARD)
         row.pack(fill="x")
@@ -1968,19 +2077,19 @@ class App(tk.Tk):
         self._card_title(
             b,
             "⑥ 常用调优",
-            "Gen3 优化 · 电源计划 · ReBAR · DEVID（可选）",
-            details="Gen3：写入 RMPcieLinkSpeed=0x5（同步写入全部匹配的 1F0B / 1F07 / 1F06 显示类键）、ESP 的 "
-            "\\EFI\\40HX\\GEN3.CFG=1 与 REBAR.CFG、关闭快速启动 HiberbootEnabled=0、关闭 PCIe ASPM（交流/直流=0），"
-            "全部回读校验；并注册 SYSTEM 登录任务 “40HX PCIe Gen3 Bring-up”（登录后 15 秒执行 40HXInstaller.exe -gen3 -silent，"
-            "按版本必要时回退 -gen3-enable / -task -y）与 LinkSpeed 登录守护任务 “40HX RMPcieLinkSpeed Guard”"
+            "Gen3 优化 · 电源保护 · ReBAR · DEVID（可选）",
+            details="Gen3 / 电源（v3.2.0 官方栈）：\n"
+            "• 官方 40HXInstaller.exe -gen3-enable -silent；写 RMPcieLinkSpeed=0x5（同步写入全部匹配的 1F0B / 1F07 / 1F06 显示类键）；\n"
+            "• ESP 只写 \\EFI\\40HX\\REBAR.CFG 与 \\EFI\\40HX\\DEVID.CFG（v3.2.0 不再使用 GEN3.CFG，若残留会删除）；\n"
+            "• 电源保护：保存快照（.pow + /q）后切回安装前原方案、关闭 PCIe ASPM（交流/直流=0）、睡眠设为“从不”、"
+            "关闭快速启动 HiberbootEnabled=0 与休眠（powercfg /h off）；\n"
+            "• 注册 SYSTEM 登录任务 “40HX PCIe Gen3 Bring-up”（登录后 15 秒运行 40HXInstaller.exe -gen3 -silent，"
+            "并包装为“成功即停”自动重试，最长 20 分钟）与 “40HX RMPcieLinkSpeed Guard” 登录守护"
             "（每次登录 5 秒后把缺失或被重置的 0x5 写回）。\n"
-            "“切换高性能电源计划”是单独可选项（默认不勾选）：不勾选则保持当前电源计划，与 Gen3 互不绑定。\n"
-            "重启后 0x5 看似失效的两种常见情况：① 驱动更新/重装或 DEVID 切换后值被重置 → 守护任务自动写回；"
-            "② 值仍在 0x5 但链路仍停在 Gen1/Gen2 → 需 Gen3 登录任务每次重启后重训。\n"
-            "安装器留空即用内置官方 40HXInstaller.exe v3.1.5（7,675,392 字节，SHA256 78e9b034…，支持 1F07 / 1F06）；"
-            "工具会复制到 C:\\ProgramData\\CMP40HX-Unlock\\Agent 并校验。官方安装器会装另一套 “40HX Unlock” 启动项，"
-            "请勿与本工具流程混用。\n"
-            "首次应用前自动保存原始状态到 backups\\gen3-env-*.json，可一键还原。",
+            "“切换高性能电源计划”是单独可选项（默认不勾选）：不勾选则保持当前电源计划。\n"
+            "安装器留空即用内置官方 40HXInstaller.exe v3.2.0（含 -display-enable / -devid-swap / -gen3-enable）；"
+            "工具会复制到固定运行目录并校验。首次应用前自动保存原始状态到 backups\\gen3-env-*.json / "
+            "power\\snapshot.json，可一键还原。",
         )
         row_i = tk.Frame(b, bg=CARD)
         row_i.pack(fill="x")
@@ -1994,7 +2103,7 @@ class App(tk.Tk):
         )
         self.lbl_installer_kind = self._status_label(
             b,
-            text="默认使用内置官方安装器 v3.1.5（留空即用内置，也可选择自定义文件覆盖）",
+            text="默认使用内置官方安装器 v3.2.0（留空即用内置，也可选择自定义文件覆盖）",
             fg=MUTED,
             pady=(4, 0),
         )
@@ -2020,7 +2129,7 @@ class App(tk.Tk):
         self.btn_gen3_apply.pack(side="left")
         self._attach_tooltip(
             self.btn_gen3_apply,
-            "写入并校验 RMPcieLinkSpeed=0x5、GEN3.CFG=1、REBAR/DEVID 策略、关闭快速启动与 ASPM；"
+            "写入并校验 RMPcieLinkSpeed=0x5、REBAR/DEVID 策略、关闭快速启动 / ASPM / 睡眠 / 休眠；"
             "电源计划仅在上方勾选时切换。",
         )
         self._btn(row_g, "仅切电源", self._do_power_plan_only, "secondary").pack(side="left", padx=(8, 0))
@@ -2030,7 +2139,7 @@ class App(tk.Tk):
             b,
             "2070 / 2060S 模式",
             self.devid_swap,
-            hint="写 DEVID.CFG=1（需 v3.1.5 EFI 与 621 驱动；36 SM→1F07 / 34 SM→1F06）；不勾选 = 原生 1F0B",
+            hint="写 DEVID.CFG=1（需 v3.2.0 官方 FULL EFI 与官方 621.40 / 621.47 驱动；36 SM→1F07 / 34 SM→1F06）；不勾选 = 原生 1F0B",
             command=self._on_devid_toggle,
             pady=(0, 0),
         )
@@ -2112,15 +2221,18 @@ class App(tk.Tk):
         b = self._card(tab)
         self._card_title(
             b,
-            "显示状态验证",
-            "只读：NVAPI / QDC / 扫描行（官方 verify_display_state.py）",
-            details="通过 NVAPI / Windows QDC / EDID / 分辨率枚举 / D3DKMTGetScanLine 真实扫描行，"
-            "确认 CMP 40HX（原生 1F0B / 2070 模式 1F07 / 2060 SUPER 模式 1F06）是否已被系统识别、"
-            "是否跑出目标分辨率与像素时钟（如 3840x2160@60Hz / 594 MHz）。",
+            "显示状态验证 · 三级校验",
+            "只读：verify_all（通过 / 提醒 / 未通过）+ NVAPI / QDC / 扫描行（官方 verify_display_state.py）",
+            details="三级校验（40hx-oneclick-verify/v1）：内置文件与固定运行目录、ESP 上的官方 v3.2.0 FULL EFI 与 "
+            "REBAR / DEVID / DISPLAY.CFG、40HX Unlock 启动项、Gen3 登录任务、EFI 日志（FUSE_GATE / FUSE_DISPLAY_V2）、"
+            "注册表显示键与恒频补丁、算力（40HXCheck.exe -json）、PCIe Gen3 链路、电源保护设置；"
+            "下方 4 格与完整输出为显示状态验证（NVAPI / Windows QDC / EDID / 分辨率枚举 / D3DKMTGetScanLine 扫描行）。",
         )
         row = tk.Frame(b, bg=CARD)
         row.pack(fill="x")
         self._btn(row, "运行验证", self._do_verify, "primary").pack(side="left")
+        self.btn_export_verify = self._btn(row, "导出 JSON", self._do_export_verify, "secondary")
+        self.btn_export_verify.pack(side="left", padx=(8, 0))
         self.lbl_verify = self._status_label(b, text="尚未运行验证", fg=MUTED, pady=(6, 0))
 
         chips = tk.Frame(b, bg=CARD)
@@ -2186,9 +2298,17 @@ class App(tk.Tk):
         self._btn(row, "解锁原理", lambda: self._open_doc("02-uefi-silicon-unlock.md"), "ghost").pack(
             side="left", padx=(8, 0)
         )
-        self._btn(row, "DP 取证", lambda: self._open_doc("06-displayport-j1-forensics.md"), "ghost").pack(
+        self._btn(row, "DP / J1 取证", lambda: self._open_doc("06-displayport-j1-forensics.md"), "ghost").pack(
             side="left", padx=(8, 0)
         )
+        row_doc2 = tk.Frame(b, bg=CARD)
+        row_doc2.pack(fill="x", pady=(6, 0))
+        self._btn(
+            row_doc2, "v3.2.0 上游说明", lambda: self._open_doc("09-上游v3.2.0-说明.md"), "ghost", small=True
+        ).pack(side="left")
+        self._btn(
+            row_doc2, "v3.2.0 修复指南", lambda: self._open_doc("08-上游v3.2.0-修复指南.md"), "ghost", small=True
+        ).pack(side="left", padx=(8, 0))
         tk.Label(
             b,
             text="仓库：https://github.com/cat3399/cmp40hx-display-unlock　·　上游：https://github.com/Cyridd/cmpunlocker",
@@ -2361,25 +2481,31 @@ class App(tk.Tk):
             docrow, "解锁原理", lambda: self._open_doc("02-uefi-silicon-unlock.md"),
             "ghost", small=True, action=False,
         ).pack(side="left", padx=(6, 0))
+        self._btn(
+            docrow, "v3.2.0 上游说明", lambda: self._open_doc("09-上游v3.2.0-说明.md"),
+            "ghost", small=True, action=False,
+        ).pack(side="left", padx=(6, 0))
 
         # 引用项目与致谢卡片
         b = self._card(tab)
         self._card_title(
             b,
             "引用项目与开源致谢",
-            "底层解锁脚本与补丁来自以下 MIT 开源项目，版权归原作者所有",
-            details="本工具没有重写底层解锁原理：VBIOS 补丁、注册表覆盖、UEFI 启动项助手、"
-                    "显示状态验证与解锁 EFI 补丁均来自上游项目；本仓库负责图形界面封装、一键流程编排、"
-                    "故障排查与文档整理。",
+            "底层解锁脚本、官方安装器 / EFI 与显示补丁来自以下 MIT 开源项目，版权归原作者所有",
+            details="本工具没有重写底层解锁原理：VBIOS 补丁、UEFI 启动项助手、"
+                    "显示状态验证与解锁 EFI 补丁均来自上游项目；v1.4.0 起整合上游 v3.2.0 官方 FULL EFI / "
+                    "40HXInstaller / 40HXCheck / 40HXUninstaller、官方显示配置（DISPLAY.CFG）、"
+                    "高刷显存恒频补丁、电源保护、三级校验与一键续跑；本仓库负责图形界面封装、"
+                    "一键流程编排、故障排查与文档整理。",
         )
         self._author_link_row(
             b, "cat3399/cmp40hx-display-unlock", UPSTREAM_CAT3399_URL,
-            "MIT · 上游解锁方案：VBIOS 补丁、注册表脚本、UEFI 启动助手与显示验证脚本（同步至提交 4312b98）。",
+            "MIT · 上游解锁方案：VBIOS 补丁、UEFI 启动助手与显示验证脚本（同步至提交 4312b98）。",
             key="cat3399",
         )
         self._author_link_row(
             b, "Cyridd/cmpunlocker", UPSTREAM_CYRIDD_URL,
-            "MIT · 解锁 EFI 补丁基础：v3.0.0 7-gate、v3.1.0 静默、v3.1.5 swapfix（全功能静默 + DEVID 切换）。",
+            "MIT · 解锁 EFI 补丁基础与上游 v3.2.0 官方 FULL EFI / 安装器 / 检查器 / 卸载器。",
             key="cyridd",
         )
         lic = tk.Frame(b, bg=CARD)
@@ -2392,9 +2518,9 @@ class App(tk.Tk):
         ).pack(side="left", padx=(10, 0))
 
         for note in (
-            "官方 40HXInstaller.exe 与解锁 EFI 镜像（v3.1.5 / v3.1.0 / v3.0.0）仅用于本工具的一键部署流程，版权归原作者所有；"
-            "仓库不分发 VBIOS 原始转储、个人配置与注册表备份。",
-            "社区设计参考：40HX-Silent-Boot-v3.1.0 与 40hx解锁整合(2070,DP,官驱)测试版v2（仅致谢思路，未随仓库分发）。",
+            "官方 40HXInstaller.exe / 40HXCheck.exe / 40HXUninstaller.exe 与解锁 EFI 镜像（v3.2.0 官方 FULL）"
+            "仅用于本工具的一键部署与校验流程，版权归原作者所有；仓库不分发 VBIOS 原始转储、个人配置与注册表备份。",
+            "社区整合参考：40HX-oneclick-v3.2.0-v3 整合包（r1 显存恒频补丁 / 电源保护 / 三级校验 / 续跑流程，仅致谢思路与脚本约定）。",
         ):
             self._hint(b, note, padx=0, pady=(8, 0))
 
@@ -2518,46 +2644,50 @@ class App(tk.Tk):
     def _do_apply(self) -> None:
         if not self._require_admin():
             return
-        vb = self.vbios_out.get().strip()
-        if not vb or not Path(vb).is_file():
-            messagebox.showwarning(
-                "缺少补丁 VBIOS", "请先在“1 · 准备”页生成补丁 VBIOS（第②步），再写入注册表。", parent=self
-            )
-            self.nb.select(0)
-            return
         if not self._confirm_impacts(
-            "确认写入注册表覆盖",
-            "向 HKLM 显示类键（自动匹配 1F0B / 1F07 / 1F06）写入 vbios 与 16 个 RM 实验键。",
+            "确认写入官方显示配置覆盖",
+            "调用 v3.2.0 官方 40HXInstaller.exe -display-enable（1F0B）/ -display-enable-swap（1F07 / 1F06）：",
             [
-                f"vbios = {Path(vb).name}",
-                "16 个 RM 键（含 RMPcieLinkSpeed=0x5、RMDisableOptimalPowerForPadlinkPll=1、"
-                "RMI2cValidatedPortMask=0x3FF、RMI2cRevalidateDdcPortWAR=1、RMEnableIMP=0、RmDisableGspLoad=1、EnableMsHybrid=0 等）",
-                "删除 RmDisableGsp / RmDisableDisplay / EdidLock 风险键",
-            ] + (["DevicesConnected = 0x100（已勾选“强制连接 J5”）"] if self.force_j5.get() else []),
-            warnings=["写入前自动 reg export 备份全部候选键；非 1F0B 需带 SUBSYS_88041043 或 CMP 40HX 标识"],
+                "写入内置原版 V19 vbios（SHA256 校验）+ 16 个 RM 显示键（AdapterType=1、EnableMsHybrid=0、"
+                "RmDisableGspLoad=1、RMI2cValidatedPortMask=0x3FF 等）",
+                "原始值备份到类键 CMP40HXDisplayBackupV1；写入 \\EFI\\40HX\\DISPLAY.CFG",
+                "清理冲突键 RmDisableGsp / RmDisableDisplay / EdidLock / DevicesConnected / DisableDynamicPstate",
+                "按当前勾选应用“高刷闪屏修复”（vbios PS[0]/PS[3] 改 12 字节显存恒频 + 重算 ROM[3] 校验和）"
+                if self.stripe_fix.get() else "未勾选高刷闪屏修复：保留原版 V19（高刷可能出现局部白条纹）",
+            ],
+            warnings=[
+                "需要已安装并运行对应驱动（1F0B 用魔改驱动；1F07/1F06 用官方 621.40 / 621.47）",
+                "若之前启用了旧版/官方显示配置会先自动复位（Undo 恒频补丁 → -display-disable）再重写",
+            ],
         ):
             return
 
         def task():
-            return core.apply_registry(vb, log=self.log, force_j5=bool(self.force_j5.get()))
+            res = core.apply_registry(None, log=self.log, force_j5=False)
+            if not self.stripe_fix.get():
+                # 官方 -display-enable 默认写入恒频补丁；未勾选则写完后立即撤销回原版 V19
+                core.undo_stripe_fix(log=self.log)
+                self.log("未勾选“高刷闪屏修复”：已把 vbios 还原为原版 V19（高刷可能出现局部白条纹）。", "warn")
+            return res
 
-        self.run_task("写入注册表覆盖", task, on_done=self._after_apply)
+        self.run_task("写入官方显示配置", task, on_done=self._after_apply)
 
-    def _after_apply(self, _res) -> None:
-        extra = "（含 DevicesConnected=0x100 强制 J5 连接）" if self.force_j5.get() else ""
-        self.lbl_apply.configure(text=f"✔ 已写入注册表覆盖{extra}（下次启动解锁 EFI 后生效）", fg=OK)
+    def _after_apply(self, res) -> None:
+        extra = f"（{res}）" if isinstance(res, str) and res else ""
+        self.lbl_apply.configure(text=f"✔ 官方显示配置已写入{extra}（重启解锁后生效）", fg=OK)
         self._refresh_env()
 
     def _do_rollback(self) -> None:
         if not self._require_admin():
             return
         if not self._confirm_impacts(
-            "确认回滚注册表",
-            "移除本工具写入的 VBIOS 覆盖与实验性 RM 键，恢复原厂设置。",
+            "确认回滚显示配置",
+            "Undo 显存恒频补丁 → 官方 -display-disable：按 CMP40HXDisplayBackupV1 还原显示键并写 DISPLAY.CFG=0，"
+            "同时清理旧版遗留显示值。",
             [
-                "移除 vbios 覆盖与全部实验性 RM 键",
-                "恢复 AdapterType=1、EnableMsHybrid=1",
-                "若存在写入前导出的备份：一并还原 vbios（原厂镜像）、RMI2cValidatedPortMask 等原始值",
+                "先反向还原 vbios 恒频补丁（恢复原版 V19），再调用官方 -display-disable",
+                "官方按 CMP40HXDisplayBackupV1 还原 16 个显示键原始值与 vbios，并写 DISPLAY.CFG=0",
+                "清理旧版自建显示配置的残留值（无备份的键）",
             ],
         ):
             return
@@ -2565,37 +2695,47 @@ class App(tk.Tk):
         def task():
             return core.rollback_registry(log=self.log)
 
-        self.run_task("回滚注册表", task, on_done=lambda _r: self._after_rollback())
+        self.run_task("回滚显示配置", task, on_done=lambda _r: self._after_rollback())
 
     def _after_rollback(self) -> None:
-        self.lbl_apply.configure(text="已回滚注册表（实验键已移除，原始值已按备份还原）", fg=MUTED)
+        self.lbl_apply.configure(text="已回滚显示配置（官方备份已还原，DISPLAY.CFG=0，旧版残留已清理）", fg=MUTED)
         self._refresh_env()
 
     def _do_deploy_only(self) -> None:
-        if not self._require_admin() or not self._validate_efi_ui():
-            if not self.efi_path.get().strip():
-                messagebox.showwarning("缺少 EFI", "请先在“1 · 准备”页选择已编译的 cmp40-unlock-full.efi。", parent=self)
-                self.nb.select(0)
+        if not self._require_admin():
+            return
+        if not self._confirm_impacts(
+            "确认部署官方 v3.2.0 FULL EFI",
+            "调用官方 40HXInstaller.exe -y -silent -lang zh 部署内置 v3.2.0 FULL EFI：",
+            [
+                "写入 \\EFI\\40HX\\40HXUNLK.EFI 并同步到 \\EFI\\Boot\\bootx64.efi（原文件备份 .40hx.bak）",
+                "注册固件启动项 “40HX Unlock”（不改 Windows Boot Manager 的启动顺序）",
+                "写 REBAR.CFG=0，删除旧版 GEN3.CFG 与旧版 40HX-DIAG 启动项",
+            ],
+            warnings=["不写显示配置 / 恒频补丁 / Gen3 注册表；完整流程请用“一键执行”"],
+        ):
             return
 
         def task():
-            return core.deploy_efi(self.efi_path.get().strip(), log=self.log)
+            core.deploy_efi(None, log=self.log)
+            return core.boot_status(log=self.log)
 
-        self.run_task("部署 EFI 到 ESP", task, on_done=lambda path: None)
+        self.run_task("部署官方 v3.2.0 FULL EFI 到 ESP", task, on_done=self._after_oneshot_status_only)
+
+    def _after_oneshot_status_only(self, status_text: str) -> None:
+        self._set_boot_text(status_text)
+        self.lbl_boot.configure(text="✔ 官方 v3.2.0 FULL EFI 已部署并注册 “40HX Unlock” 启动项。", fg=OK)
+        self._refresh_env()
 
     def _do_oneshot(self) -> None:
         if not self._require_admin():
             return
-        if not self._validate_efi_ui():
-            messagebox.showwarning("缺少 EFI", "请先在“1 · 准备”页选择已编译的 cmp40-unlock-full.efi。", parent=self)
-            self.nb.select(0)
-            return
         if not self._confirm_impacts(
-            "确认一次性试跑",
-            "把当前 EFI 部署到 ESP 并设置一次性 BootNext（仅本次重启先运行解锁 EFI）。",
+            "确认部署并置顶解锁启动项",
+            "部署官方 v3.2.0 FULL EFI，并把 “40HX Unlock” 设为固件第一启动项（每次开机先解锁再进 Windows）。",
             [
-                "复制 EFI 到 \\EFI\\40HX-DIAG\\40HX-DISP.EFI",
-                "设置一次性 BootNext（异常时再次重启会自动回到 Windows）",
+                "写入 \\EFI\\40HX\\40HXUNLK.EFI + \\EFI\\Boot\\bootx64.efi（原文件备份 .40hx.bak）",
+                "注册 “40HX Unlock” 并设为 BootOrder 第一位（持久生效，非一次性）",
                 "不覆盖 Windows Boot Manager",
             ],
             warnings=["请确认已备份 ESP，并准备核显 / 远程桌面 / 恢复 U 盘"],
@@ -2603,21 +2743,20 @@ class App(tk.Tk):
             return
 
         def task():
-            core.deploy_efi(self.efi_path.get().strip(), log=self.log)
-            core.arm_oneshot(log=self.log)
-            return core.boot_status(log=self.log)
+            core.deploy_efi(None, log=self.log)
+            return core.arm_oneshot(log=self.log)
 
-        self.run_task("部署并设置一次性 BootNext", task, on_done=self._after_oneshot)
+        self.run_task("部署并置顶 40HX Unlock", task, on_done=self._after_oneshot)
 
     def _after_oneshot(self, status_text: str) -> None:
         self._set_boot_text(status_text)
-        self.lbl_boot.configure(text="✔ 一次性 BootNext 已生效：重启后先运行解锁 EFI 再进入 Windows。", fg=OK)
+        self.lbl_boot.configure(text="✔ “40HX Unlock” 已部署并设为第一启动项（每次开机自动解锁）。", fg=OK)
         if messagebox.askyesno(
             "即将重启",
-            "一次性 BootNext 已设置完成。\n\n重启后先运行解锁 EFI（约数秒），随后进入 Windows。\n"
-            "进入系统后可在“3 · 验证”页运行显示状态验证。\n\n"
-            "⚠ 重要：一次性 BootNext 只在这一次重启生效！之后再次重启不会运行解锁 EFI，"
-            "画面会再次变黑（解锁是易失性的）。确认出图稳定后，请务必点击“设为日常自动解锁”。\n\n"
+            "“40HX Unlock” 已部署并设为第一启动项（v3.2.0 为持久启动项，不再使用一次性 BootNext）。\n\n"
+            "重启后先运行解锁 EFI（约数秒），随后进入 Windows。\n"
+            "进入系统后可在“3 · 验证”页运行三级校验与显示状态验证。\n\n"
+            "若重启后不亮：接口锈死、氧化、积灰或线材接触不良都可能导致无显示，请先断电清理 / 换线排查。\n\n"
             "是否现在重启（5 秒后）？",
             parent=self,
         ):
@@ -2627,27 +2766,22 @@ class App(tk.Tk):
     def _do_install_daily(self) -> None:
         if not self._require_admin():
             return
-        if not self._validate_efi_ui():
-            messagebox.showwarning("缺少 EFI", "请先在“1 · 准备”页选择已编译的 cmp40-unlock-full.efi。", parent=self)
-            self.nb.select(0)
-            return
         if not self._confirm_impacts(
             "确认设为日常自动解锁",
-            "把解锁 EFI 注册为 BootOrder 第一项（每次开机自动解锁，不写一次性 BootNext）。",
+            "确保官方 v3.2.0 FULL EFI 已部署，并把 “40HX Unlock” 置于 BootOrder 第一位。",
             [
-                "把 “40HX Display Unlock Test” 写入 BootOrder 第一位",
-                "ESP 原有 Windows 引导项保持不变",
-                "仅写 BootOrder，不写 BootNext（避免部分固件重置 BootOrder 导致第二次重启黑屏）",
+                "部署（或校验）\\EFI\\40HX\\40HXUNLK.EFI 与 \\EFI\\Boot\\bootx64.efi",
+                "把 “40HX Unlock” 写入 BootOrder 第一位（每次开机自动解锁）",
+                "Windows Boot Manager 保持不变",
             ],
             warnings=[
-                "仅在“一次性试跑”已验证稳定后再使用",
-                "若主板仍重置 BootOrder：进 BIOS Setup 把 “40HX Display Unlock Test” 设为 Boot Option #1",
+                "若主板固件重置 BootOrder：进 BIOS Setup 把 “40HX Unlock” 设为 Boot Option #1",
             ],
         ):
             return
 
         def task():
-            core.deploy_efi(self.efi_path.get().strip(), log=self.log)
+            core.deploy_efi(None, log=self.log)
             core.install_daily(log=self.log)
             return core.boot_status(log=self.log)
 
@@ -2655,15 +2789,16 @@ class App(tk.Tk):
 
     def _after_daily(self, status_text: str) -> None:
         self._set_boot_text(status_text)
-        self.lbl_boot.configure(text="✔ 已设为日常自动解锁启动项（BootOrder 第一位）。", fg=OK)
+        self.lbl_boot.configure(text="✔ 已设为日常自动解锁启动项（40HX Unlock 位于 BootOrder 第一位）。", fg=OK)
         messagebox.showinfo(
             "完成",
-            "已设为日常自动解锁启动项（BootOrder 第一位，不使用一次性 BootNext）。\n"
+            "已设为日常自动解锁启动项（“40HX Unlock” 位于 BootOrder 第一位）。\n"
             "之后每次开机都会先运行解锁 EFI，再进入 Windows。\n\n"
             "建议连续重启两次确认每次都能自动解锁出图。\n"
-            "若下次开机无画面：点“查看启动项”核对 BootOrder 第一项是否仍是本解锁项 —— "
+            "若下次开机无画面：点“查看启动项”核对第一启动项是否仍是 40HX Unlock —— "
             "若被主板固件重置回 Windows Boot Manager，请用核显/远程桌面进系统，进主板 BIOS Setup "
-            "把“40HX Display Unlock Test”设为 Boot Option #1 保存。",
+            "把“40HX Unlock”设为 Boot Option #1 保存。\n\n"
+            "提示：显示配置 / Gen3 / 电源保护仍需要“一键执行”或 ⑥ / ④ 区单独应用。",
             parent=self,
         )
 
@@ -2692,13 +2827,45 @@ class App(tk.Tk):
         self.txt_boot.configure(state="disabled")
 
     def _do_verify(self) -> None:
-        self.status_var.set("正在运行显示状态验证（只读）…")
-        self.log("▶ 运行显示状态验证（只读）", "head")
+        self.status_var.set("正在运行三级校验与显示状态验证（只读）…")
+        self.log("▶ 运行三级校验（verify_all）+ 显示状态验证（只读）", "head")
 
         def task():
-            return core.verify_display(log=self.log)
+            res = core.verify_all(route=None, log=self.log)
+            text = ""
+            disp_err = ""
+            try:
+                text = core.verify_display(log=self.log)
+            except Exception as exc:
+                disp_err = f"{type(exc).__name__}: {exc}"
+                self.log(f"显示状态验证失败（不影响三级校验）：{disp_err}", "warn")
+            return {"all": res, "display": text, "display_err": disp_err}
 
-        self.run_task("显示状态验证", task, on_done=self._after_verify)
+        self.run_task("三级校验 + 显示状态验证", task, on_done=self._after_verify)
+
+    def _do_export_verify(self) -> None:
+        res = self._verify_result
+        if not isinstance(res, dict) or "items" not in res:
+            messagebox.showinfo("尚无校验结果", "请先运行一次“运行验证”。", parent=self)
+            return
+        try:
+            default = core.OC_ONE_DIR / "last-verify.json"
+            default.parent.mkdir(parents=True, exist_ok=True)
+            p = filedialog.asksaveasfilename(
+                title="导出三级校验结果 JSON",
+                defaultextension=".json",
+                initialfile="40hx-verify.json",
+                initialdir=str(default.parent),
+                filetypes=[("JSON 文件", "*.json"), ("所有文件", "*.*")],
+                parent=self,
+            )
+            if not p:
+                return
+            saved = core.verify_save_json(res, p)
+            self.log(f"已导出三级校验 JSON：{saved}", "ok")
+            self.lbl_verify.configure(text=f"✔ 已导出校验结果：{saved}", fg=OK)
+        except Exception as exc:
+            messagebox.showerror("导出失败", f"{type(exc).__name__}: {exc}", parent=self)
 
     def _set_verify_text(self, text: str) -> None:
         try:
@@ -2756,9 +2923,23 @@ class App(tk.Tk):
             "found": bool(resolution or refresh or scanline),
         }
 
-    def _after_verify(self, text: str) -> None:
+    def _after_verify(self, result) -> None:
+        if not isinstance(result, dict) or "all" not in result:
+            result = {"all": None, "display": str(result or ""), "display_err": ""}
+        res = result.get("all")
+        text = result.get("display") or ""
         fields = self._parse_verify_fields(text)
-        self._set_verify_text(text)
+        combined = ""
+        if isinstance(res, dict):
+            self._verify_result = res
+            combined = "\n".join(res.get("lines") or [])
+        if text:
+            combined = (combined + "\n\n===== 显示状态验证（NVAPI / QDC / 扫描行）=====\n" + text) if combined else text
+        elif result.get("display_err"):
+            combined = (combined + "\n\n显示状态验证未完成：" + result["display_err"]) if combined else (
+                "显示状态验证未完成：" + result["display_err"]
+            )
+        self._set_verify_text(combined or "（无输出）")
         for key, lbl in self.verify_fields.items():
             val = fields.get(key) or "—"
             color = TEXT if val != "—" else GRAY
@@ -2768,7 +2949,28 @@ class App(tk.Tk):
                 lbl.configure(text=val, fg=color)
             except Exception:
                 pass
-        if fields["found"]:
+        if isinstance(res, dict):
+            try:
+                core.verify_save_json(res)
+            except Exception:
+                pass
+            status = res.get("status")
+            counts = res.get("counts") or {}
+            summary = (
+                f"通过 {counts.get('ok', 0)} · 提醒 {counts.get('warn', 0)} · "
+                f"未通过 {counts.get('fail', 0)} · 跳过 {counts.get('skip', 0)}"
+            )
+            if status == "pass":
+                self.lbl_verify.configure(text=f"✔ 校验通过（{summary}）：安装完整，全部功能就绪", fg=OK)
+            elif status == "warn":
+                self.lbl_verify.configure(
+                    text=f"▲ 校验通过（有提醒项，{summary}）：核心功能就绪，请查看下方输出与提醒项", fg=AMBER
+                )
+            else:
+                self.lbl_verify.configure(
+                    text=f"✘ 校验未通过（{summary}）：请按下方“建议”修复，或直接重跑“一键安装 / 修复”", fg=BAD
+                )
+        elif fields["found"]:
             self.lbl_verify.configure(
                 text="✔ 已读取活动显示路径：" + core.summarize_verify(text), fg=OK
             )
@@ -2804,16 +3006,18 @@ class App(tk.Tk):
         have_installer = bool(installer) or core.bundled_installer_path() is not None
         impacts = [
             "RMPcieLinkSpeed = 0x5（全部匹配的 1F0B / 1F07 / 1F06 显示类键）",
-            "HiberbootEnabled = 0（关闭快速启动）· 关闭 PCIe ASPM（交流/直流=0）",
+            "电源保护：保存快照 → 关闭 PCIe ASPM（交流/直流=0）· 睡眠设为“从不”· 关闭快速启动 HiberbootEnabled=0 · 关闭休眠",
             "电源计划：" + (
                 "切换为“高性能”（已勾选）" if power_plan else "保持当前不变（未勾选，默认）"
             ),
-            "ESP 策略：GEN3.CFG=1 · REBAR.CFG=" + ("1（实验性）" if rebar else "0")
-            + " · DEVID.CFG=" + ("1（2070 / 2060S 模式）" if devid else "0（原生 1F0B）"),
+            "ESP 策略：REBAR.CFG=" + ("1（实验性）" if rebar else "0")
+            + " · DEVID.CFG=" + ("1（2070 / 2060S 模式）" if devid else "0（原生 1F0B）")
+            + "（v3.2.0 不再写 GEN3.CFG，残留会删除）",
             (
                 f"部署 40HXInstaller.exe（{self._installer_desc()}）并注册 SYSTEM 登录任务 “40HX PCIe Gen3 Bring-up”"
+                f"（-gen3 -silent + 成功即停自动重试，最长 20 分钟）"
                 if have_installer
-                else "未找到 40HXInstaller.exe：不注册 Gen3 登录任务"
+                else "未找到 v3.2.0 安装器：不注册 Gen3 登录任务"
             ),
             "安装/更新 LinkSpeed 登录守护任务 “40HX RMPcieLinkSpeed Guard”（可在还原时移除）",
         ]
@@ -2822,14 +3026,14 @@ class App(tk.Tk):
             info = self._efi_info
             if info is not None and not info.get("devid_capable"):
                 warns.append(
-                    f"当前 EFI（{info.get('variant')}）不含 DEVID；勾选 2070 / 2060S 模式不会生效，请改用内置 v3.1.5 全功能版"
+                    f"当前 EFI（{info.get('variant')}）不是官方 v3.2.0 FULL（不含 DEVID）；勾选 2070 / 2060S 模式不会生效，请改用内置 v3.2.0 官方 FULL"
                 )
             warns.append(
                 "DEVID 模式重启后设备变为 1F07 / 1F06：需安装官方未修改驱动 621.40 / 621.47；未装好前不要反复重启"
             )
         if rebar:
             warns.append("实验性 ReBAR：主板固件不接受时可能无法启动 / 黑屏，请确保能从固件启动菜单选回 Windows")
-        warns.append("首次应用前自动保存原始状态备份，可用“按备份还原”恢复")
+        warns.append("首次应用前自动保存原始状态备份（gen3-env-*.json + power\\snapshot.json），可用“按备份还原”恢复")
         if not self._confirm_impacts(
             "确认应用 Gen3 优化",
             "写入 Gen3 相关注册表 / ESP 策略并回读校验（约 6 项）。",
@@ -2857,7 +3061,7 @@ class App(tk.Tk):
             "确认仅切换高性能电源计划",
             "只把当前 Windows 电源计划切换为“高性能”并回读校验。",
             ["切换当前电源计划为高性能"],
-            warnings=["不修改 Gen3（RMPcieLinkSpeed / GEN3.CFG / 登录任务）、快速启动或 PCIe ASPM"],
+            warnings=["不修改 Gen3（RMPcieLinkSpeed / 登录任务）、电源保护项（ASPM / 睡眠 / 休眠 / 快速启动）或显示配置"],
         ):
             return
 
@@ -2893,11 +3097,11 @@ class App(tk.Tk):
         else:
             guard_txt = "LinkSpeed 登录守护未安装"
         msg = (
-            "✔ 已应用并回读通过：RMPcieLinkSpeed=0x5 · GEN3.CFG=1 · REBAR.CFG="
+            "✔ 已应用并回读通过：RMPcieLinkSpeed=0x5 · REBAR.CFG="
             + ("1" if res.get("enable_rebar") else "0")
             + " · DEVID.CFG=" + DEVID_STATE_LABELS.get(dstate, dstate)
             + (" · 高性能电源" if res.get("apply_power_plan") else " · 电源计划未改动")
-            + " · 快速启动关闭 · ASPM 关闭；" + task_txt + "；" + guard_txt
+            + " · 快速启动关闭 · ASPM 关闭 · 睡眠从不 · 休眠关闭；" + task_txt + "；" + guard_txt
         )
         if not res.get("task_missing") and not (guard_err or guard_info is None):
             fg = OK
@@ -2944,11 +3148,11 @@ class App(tk.Tk):
             "按首次应用前的备份还原 Gen3 相关设置。",
             [
                 "RMPcieLinkSpeed（全部 CMP 候选键）",
-                "HiberbootEnabled（快速启动）· 电源计划 · PCIe ASPM",
-                "ESP 策略文件 GEN3.CFG / REBAR.CFG / DEVID.CFG",
+                "电源快照：原电源方案 · PCIe ASPM · 睡眠超时 · 休眠 · HiberbootEnabled（快速启动）",
+                "ESP 策略文件：REBAR.CFG / DEVID.CFG（v3.2.0 无 GEN3.CFG，残留会删除）",
                 "移除 “40HX RMPcieLinkSpeed Guard” 登录守护任务",
             ],
-            warnings=["不会删除官方 Gen3 登录任务与固定运行组件"],
+            warnings=["不会删除 Gen3 登录任务与固定运行组件；不会还原官方显示配置（请用“回滚注册表 / 回滚全部改动”）"],
         ):
             return
 
@@ -2978,34 +3182,35 @@ class App(tk.Tk):
         if enabled:
             confirmed = self._confirm_impacts(
                 "确认开启 DEVID 模式",
-                "只写入 ESP 的 \\EFI\\40HX\\DEVID.CFG = 1（2070 / 2060 SUPER 模式）。",
+                "先复位官方显示配置，再调用 v3.2.0 官方 -devid-swap 写 DEVID.CFG=1（2070 / 2060 SUPER 模式）。",
                 [
-                    "重启后设备 ID 变为 1F07（36 SM → RTX 2070）或 1F06（34 SM → RTX 2060 SUPER）",
-                    "需要 v3.1.5 全功能版 EFI 与官方未修改驱动（621.40 / 621.47）",
+                    "完全关机重启并走 40HX Unlock 后，设备 ID 变为 1F07（36 SM → RTX 2070）或 1F06（34 SM → RTX 2060 SUPER）",
+                    "需要 v3.2.0 官方 FULL EFI 与官方未修改驱动（621.40 / 621.47）；显示配置需重启后再重新启用",
                 ],
-                warnings=["不修改 GEN3 / REBAR / 注册表；驱动未匹配时请在设备管理器重新安装驱动或扫描硬件改动"],
+                warnings=["已有显示配置会先被复位（DISPLAY.CFG=0、恒频补丁撤销）；重装好官方驱动后再运行“一键执行”或 ④ 写入覆盖"],
             )
         else:
             confirmed = self._confirm_impacts(
                 "确认关闭 DEVID 模式",
-                "只写入 ESP 的 \\EFI\\40HX\\DEVID.CFG = 0（恢复原生 1F0B）。",
-                ["重启并运行解锁 EFI 后设备恢复原生 1F0B"],
-                warnings=["需使用对应 1F0B 的驱动配置；不修改 GEN3 / REBAR / 注册表"],
+                "先复位官方显示配置，再调用 v3.2.0 官方 -nodevid-swap 写 DEVID.CFG=0（恢复原生 1F0B）。",
+                ["完全关机重启并走 40HX Unlock 后，设备恢复原生 1F0B"],
+                warnings=["需使用支持 1F0B 的驱动（如魔改驱动）；已有显示配置会先被复位，需重新写入"],
             )
         if not confirmed:
             return
 
         def task():
-            return core.set_devid_swap(enabled, log=self.log)
+            return core.set_devid_swap(enabled, log=self.log, installer_exe=self.installer_exe.get().strip() or None)
 
         def done(res: dict) -> None:
             self._devid_state = res.get("state", "unknown")
             self._refresh_devid_hint()
             self.lbl_gen3.configure(
                 text=f"✔ 已写入 \\EFI\\40HX\\DEVID.CFG：{'1（2070 / 2060 SUPER 模式）' if enabled else '0（保持原生 1F0B）'}"
-                f"，回读状态 {self._devid_state}；重启后生效。",
+                f"，回读状态 {self._devid_state}；完全关机重启后生效。",
                 fg=OK,
             )
+            self._refresh_env()
 
         self.run_task("切换 DEVID 模式", task, on_done=done)
 
@@ -3014,18 +3219,18 @@ class App(tk.Tk):
             return
         if not self._confirm_impacts(
             "确认恢复原生 1F0B",
-            "只写 ESP 策略文件（不写注册表、不依赖显卡驱动，nvlddmkm 未运行时也能执行）。",
+            "复位官方显示配置 + 官方 -nodevid-swap；失败时直接写 ESP 兜底（DEVID.CFG=0、REBAR.CFG=0、DISPLAY.CFG=0）。",
             [
-                "GEN3.CFG = 1（保留 Gen3 解锁）",
-                "REBAR.CFG = 0（关闭实验性 ReBAR）",
                 "DEVID.CFG = 0（关闭 2070 / 2060 SUPER 模式，恢复原生 1F0B）",
+                "REBAR.CFG = 0（关闭实验性 ReBAR）",
+                "DISPLAY.CFG = 0（已启用的官方显示配置会被复位，恒频补丁撤销）",
             ],
-            warnings=["用于开启 2070 模式后“不认卡”（错误 28）或黑屏；写入后重启，解锁 EFI 会按原生 1F0B 启动，原驱动重新接管显卡"],
+            warnings=["用于开启 2070 模式后“不认卡”（错误 28）或黑屏；写入后完全关机再开机走 40HX Unlock，设备恢复 1F0B，原 1F0B 驱动重新接管显卡"],
         ):
             return
 
         def task():
-            return core.recover_native_mode(log=self.log)
+            return core.recover_native_mode(log=self.log, installer_exe=self.installer_exe.get().strip() or None)
 
         def done(res: dict) -> None:
             self.devid_swap.set(False)
@@ -3034,16 +3239,17 @@ class App(tk.Tk):
             self._devid_state = res.get("devid_cfg", "disabled")
             self._refresh_devid_hint()
             self.lbl_gen3.configure(
-                text="✔ 已写入原生 1F0B 策略：GEN3.CFG=1 · REBAR.CFG=0 · DEVID.CFG=0；"
-                "请重启使设备恢复 1F0B（重启后先跑解锁 EFI，再由 1F0B 驱动重新接管显卡）",
+                text="✔ 已写入原生 1F0B 策略：DEVID.CFG=0 · REBAR.CFG=0 · DISPLAY.CFG=0；"
+                "请完全关机后再开机走 40HX Unlock，让设备恢复 1F0B（由 1F0B 驱动重新接管显卡）",
                 fg=OK,
             )
             self._refresh_env()
             if messagebox.askyesno(
                 "即将重启",
-                "已写入恢复原生 1F0B 的 ESP 策略（DEVID.CFG=0、REBAR.CFG=0、GEN3.CFG=1）。\n\n"
+                "已写入恢复原生 1F0B 的 ESP 策略（DEVID.CFG=0、REBAR.CFG=0、DISPLAY.CFG=0）。\n\n"
                 "重启后解锁 EFI 按原生 1F0B 启动，Windows 用 1F0B 驱动重新识别显卡；"
-                "进入桌面后请等约 15 秒让 Gen3 登录任务完成重训。\n\n是否现在重启（5 秒后）？",
+                "若仍显示 1F07/1F06，请完全关机（断电 10 秒）后再开机。\n\n"
+                "进入桌面后显示解锁配置已被复位：需要出图请重新点“一键执行”（方案 B）。\n\n是否现在重启（5 秒后）？",
                 parent=self,
             ):
                 core.shutdown_restart(5)
@@ -3119,286 +3325,206 @@ class App(tk.Tk):
             default_yes=False,
         )
 
+    def _collect_oneclick_opts(self) -> dict:
+        route = (self.driver_route.get() or "B").upper()
+        if route not in ("A", "B"):
+            route = "B"
+        return {
+            "route": route,
+            "stripe_fix": bool(self.stripe_fix.get()),
+            "resume": bool(self.resume_after_reboot.get()),
+            "guard": True,
+            "enable_rebar": bool(self.enable_rebar.get()),
+            "driver_exe": self.driver_exe.get().strip(),
+        }
+
+    def _do_dry_run(self) -> None:
+        opts = self._collect_oneclick_opts()
+        self.lbl_one_click.configure(text=f"正在预演方案 {opts['route']}（只读，不写入）…", fg="#1e40af")
+        self.run_task(
+            f"一键预演（只读，方案 {opts['route']}）",
+            lambda: core.dry_run(log=self.log, opts=opts),
+            on_done=self._after_dry_run,
+        )
+
+    def _after_dry_run(self, res: dict) -> None:
+        items = res.get("items") or []
+        n_fail = sum(1 for x in items if x.get("level") == "fail")
+        n_warn = sum(1 for x in items if x.get("level") == "warn")
+        extra = "（未写入任何文件 / 注册表 / ESP / 电源 / 任务）" if res.get("wrote") is False else ""
+        if n_fail:
+            txt = f"▲ 预演（方案 {res.get('route')}）发现 {n_fail} 项未通过、{n_warn} 项提醒：请按日志建议处理后执行{extra}"
+            fg = AMBER
+        elif n_warn:
+            txt = f"✔ 预演（方案 {res.get('route')}）通过（{n_warn} 项提醒）：可执行一键安装{extra}"
+            fg = OK
+        else:
+            txt = f"✔ 预演（方案 {res.get('route')}）全部通过：可执行一键安装{extra}"
+            fg = OK
+        self.lbl_one_click.configure(text=txt, fg=fg)
+
     def _one_click(self) -> None:
         if not self._require_admin():
             return
-        if not self._validate_vbios_ui():
-            messagebox.showwarning("缺少有效 VBIOS", "请先在“1 · 准备”页选择有效的原始 VBIOS。", parent=self)
-            self.nb.select(0)
-            return
-        if not self._validate_efi_ui():
-            messagebox.showwarning("缺少有效 EFI", "请先在“1 · 准备”页选择已编译的 cmp40-unlock-full.efi。", parent=self)
-            self.nb.select(0)
-            return
-        out = self.vbios_out.get().strip()
-        if not out:
-            self._update_out_path()
-            out = self.vbios_out.get().strip()
-        if not self._validate_vbios_out_ui(quiet=False):
-            messagebox.showwarning(
-                "输出路径不可用",
-                "请检查输出文件路径（不能为空、不能与原版 VBIOS 重名、目录需存在）。",
-                parent=self,
-            )
-            self.nb.select(0)
-            return
-        efi = self.efi_path.get().strip()
-        persist = bool(self.persist_unlock.get())
-        do_gen3 = bool(self.gen3_in_oneclick.get())
-        do_power_plan = bool(self.apply_power_plan.get())
-        devid = bool(self.devid_swap.get())
-        installer = self.installer_exe.get().strip()
-        if do_gen3 and installer and not Path(installer).is_file():
-            messagebox.showwarning(
-                "找不到官方安装器",
-                f"“官方 40HXInstaller.exe（可选）”指定的文件不存在：\n{installer}\n请重新选择、清空该栏或取消勾选“同时应用 Gen3 优化”。",
-                parent=self,
-            )
-            return
-        if do_gen3 and devid and not self._confirm_devid_driver():
-            return
-        have_installer = bool(installer) or core.bundled_installer_path() is not None
-        efi_info = self._efi_info
-        impacts = [
-            f"生成补丁 VBIOS（{self.vbios_profile.get().upper()}）：{Path(out).name}",
-            "备份并写入注册表覆盖（HKLM，自动匹配 1F0B / 1F07 / 1F06）"
-            + ("，含 DevicesConnected=0x100（强制 J5）" if self.force_j5.get() else ""),
-            "部署 EFI 到 ESP：\\EFI\\40HX-DIAG\\40HX-DISP.EFI",
-            (
-                "写入 BootOrder 永久解锁（排第一，每次开机自动解锁，不写一次性 BootNext）"
-                if persist
-                else "仅设置一次性 BootNext（只对本次重启生效，之后重启不会运行解锁 EFI）"
-            ),
-        ]
-        if do_gen3:
-            impacts.append(
-                "应用 Gen3 优化：RMPcieLinkSpeed=0x5、GEN3.CFG=1、REBAR.CFG="
-                + ("1" if self.enable_rebar.get() else "0")
-                + "、DEVID.CFG=" + ("1（2070 / 2060S 模式）" if devid else "0（原生 1F0B）")
-                + "、关快速启动与 PCIe ASPM"
-                + (
-                    f"；通过 40HXInstaller.exe（{self._installer_desc()}）注册 Gen3 登录任务"
-                    if have_installer
-                    else "（未找到 40HXInstaller.exe，不注册 Gen3 登录任务）"
+        opts = self._collect_oneclick_opts()
+        route = opts["route"]
+        if route == "A":
+            drv = None
+            try:
+                drv = core.find_driver_package(opts.get("driver_exe") or None)
+            except Exception:
+                drv = None
+            need_drv = True
+            try:
+                bound = core._official_driver_bound()
+                devs = [g.get("dev") for g in (core.detect_env().get("live_cmp") or [])]
+                if bound is not None and any(d in ("1f07", "1f06") for d in devs):
+                    need_drv = False
+            except Exception:
+                pass
+            if need_drv and drv is None:
+                hint = core.driver_manual_hint()
+                messagebox.showwarning(
+                    "缺少 NVIDIA 官方驱动安装包",
+                    "方案 A（切 RTX 2070 / 2060 SUPER 官方驱动）需要本地已有官方驱动安装包（621.40 或 621.47）。\n\n"
+                    + hint,
+                    parent=self,
                 )
-                + "；安装/更新 LinkSpeed 登录守护任务"
-            )
-        else:
-            impacts.append("未勾选 Gen3 优化：跳过该步（不改 DEVID.CFG）")
-        if do_power_plan:
-            impacts.append(
-                "切换高性能电源计划" + ("（随 Gen3 一起）" if do_gen3 else "（仅切换电源计划，不改 Gen3 / 快速启动 / ASPM）")
-            )
-        else:
-            impacts.append("未勾选切换高性能电源计划：保持当前电源计划不变")
-        confirms: list[str] = []
-        if not persist:
-            confirms.append("你取消了“永久解锁”：一次性 BootNext 仅本次有效，出图后请及时点“设为日常解锁”")
-        if do_gen3 and devid and efi_info is not None and not efi_info.get("devid_capable"):
-            confirms.append(
-                f"当前 EFI 为 {efi_info.get('variant')}，不含 DEVID 切换；勾选 2070 / 2060S 模式不会生效，请改用内置 v3.1.5 全功能版"
-            )
-        if do_gen3 and devid:
-            confirms.append("开启 DEVID 后重启设备变为 1F07 / 1F06，需安装官方未修改驱动 621.40 / 621.47")
-        confirms.append("请确认已备份 ESP，并有核显 / 远程桌面 / Windows 恢复 U 盘")
-        if not self._confirm_impacts("确认一键执行", "依次执行以下步骤：", impacts, warnings=confirms):
+                self._refresh_driver_hint(log=True)
+                return
+            if drv is not None:
+                opts["driver_exe"] = str(drv)
+        try:
+            impacts = core.oneclick_plan(opts)
+        except Exception as exc:
+            impacts = [f"（生成计划失败：{type(exc).__name__}: {exc}）"]
+        warns = [
+            "请确认已备份 ESP，并有核显 / 远程桌面 / Windows 恢复 U 盘",
+            "写入显示配置前会先复位已有官方显示配置（Undo 恒频补丁 → -display-disable）",
+        ]
+        if route == "A":
+            warns.append("方案 A 会切 DEVID.CFG=1：需官方驱动 621.40 / 621.47；驱动不在自动回滚范围内，需手动重装")
+        if not self._confirm_impacts(
+            f"确认一键安装 / 修复（方案 {route}）",
+            "按以下顺序执行（任一步失败会自动回滚已做的改动）：",
+            impacts,
+            warnings=warns,
+        ):
             return
-        self._oneclick_persist = persist
-        self._oneclick_gen3 = do_gen3
-        self._oneclick_power_plan = do_power_plan
-        self._oneclick_rebar = bool(self.enable_rebar.get())
-        self._oneclick_devid = devid
-        self._oneclick_installer = installer or None
-        rebar_now = bool(self.enable_rebar.get())
-
-        def task():
-            res = core.patch_vbios(
-                self.vbios_in.get().strip(), out, profile=self.vbios_profile.get(), log=self.log
-            )
-            core.apply_registry(res["output"], log=self.log, force_j5=bool(self.force_j5.get()))
-            core.deploy_efi(efi, log=self.log)
-            if persist:
-                core.install_daily(log=self.log)
-            else:
-                core.arm_oneshot(log=self.log)
-            if do_gen3:
-                try:
-                    gres = core.apply_gen3_environment(
-                        enable_rebar=rebar_now,
-                        include_esp=True,
-                        installer_exe=installer or None,
-                        devid_swap=devid,
-                        apply_power_plan=do_power_plan,
-                        log=self.log,
-                    )
-                    res["_gen3"] = gres
-                except Exception as exc:
-                    res["_gen3_error"] = f"{type(exc).__name__}: {exc}"
-                    self.log(f"Gen3 优化未完成（不影响显示解锁）：{res['_gen3_error']}", "err")
-            elif do_power_plan:
-                try:
-                    res["_power_plan"] = core.apply_power_plan_high_perf(log=self.log)
-                except Exception as exc:
-                    res["_power_plan_error"] = f"{type(exc).__name__}: {exc}"
-                    self.log(f"电源计划切换未完成（不影响显示解锁）：{res['_power_plan_error']}", "err")
-            return res
-
-        extra = (" → Gen3" if do_gen3 else "") + (" → 高性能电源" if do_power_plan else "")
-        label = "一键执行（补丁 → 注册表 → 部署 → 永久解锁" + (extra + "/模式" if do_gen3 else extra) + "）" if persist else "一键执行（补丁 → 注册表 → 部署 → BootNext" + (extra + "/模式" if do_gen3 else extra) + "）"
-        self.run_task(label, task, on_done=self._after_one_click)
+        self._oneclick_opts = dict(opts)
+        self.lbl_one_click.configure(text=f"正在执行一键安装 / 修复（方案 {route}）…", fg="#1e40af")
+        self.run_task(
+            f"一键安装 / 修复（方案 {route}）",
+            lambda: core.oneclick_run(opts, log=self.log),
+            on_done=self._after_one_click,
+        )
 
     def _after_one_click(self, res: dict) -> None:
-        self._last_patch = res
-        persist = getattr(self, "_oneclick_persist", True)
-        self.lbl_patch.configure(text=f"✔ 已生成：{res['output']}（{res['variant']}）", fg=OK)
+        route = res.get("route") or (getattr(self, "_oneclick_opts", None) or {}).get("route") or "B"
+        needs = bool(res.get("needs_reboot"))
+        deferred = bool(res.get("deferred"))
+        stage = res.get("stage") or ""
+        state = res.get("state") or {}
+        resume_reg = bool(state.get("resume_task_registered"))
+        pre = res.get("result") or {}
+        counts = pre.get("counts") or {}
+        summary = (
+            f"预检 通过 {counts.get('ok', 0)} / 提醒 {counts.get('warn', 0)} / "
+            f"未通过 {counts.get('fail', 0)} / 跳过 {counts.get('skip', 0)}"
+        )
+        # 同步界面上的 DEVID / 模式显示
+        self.devid_swap.set(route == "A")
+        self._devid_state = "enabled" if route == "A" else "disabled"
+        self._save_cfg()
+        self._refresh_devid_hint()
+        self.lbl_patch.configure(text="（一键流程使用官方内置 V19 + 恒频补丁，不再依赖第②步补丁文件）", fg=MUTED)
+        self.lbl_boot.configure(text="✔ “40HX Unlock” 已部署并设为第一启动项（官方 v3.2.0 FULL）", fg=OK)
         self.lbl_apply.configure(
-            text="✔ 已写入注册表覆盖" + ("（含 DevicesConnected=0x100 强制 J5 连接）" if self.force_j5.get() else ""),
+            text=("✔ 官方显示配置已写入（V19 + 16 显示键 + 备份 + DISPLAY.CFG）" if not deferred
+                  else "显示解锁已延后：重启并装好官方驱动后由续跑任务调用官方 -display-enable-swap 写入"),
+            fg=OK if not deferred else AMBER,
+        )
+        self.lbl_gen3.configure(
+            text="✔ Gen3：RMPcieLinkSpeed=0x5 · 电源保护（保持原方案 / ASPM 关 / 睡眠从不 / 快速启动关 / 休眠关）",
             fg=OK,
         )
-        if persist:
-            self.lbl_boot.configure(text="✔ 已设为日常自动解锁（永久解锁，BootOrder 第一位）", fg=OK)
-            body = (
-                "一键流程全部完成：补丁已生成、注册表已写入、EFI 已部署，并已写入 BootOrder 永久解锁。\n\n"
-                "重启后先运行解锁 EFI（约数秒），随后进入 Windows；以后每次开机都会自动先解锁，"
-                "不会再出现“重启一次就不亮”。\n\n"
-                "提示：若主板固件仍把 BootOrder 重置回 Windows，请进 BIOS Setup 把 "
-                "“40HX Display Unlock Test” 设为第一启动项（详见使用说明 Q13）。\n\n是否现在重启（5 秒后）？"
-            )
-        else:
-            self.lbl_boot.configure(text="✔ 一次性 BootNext 已生效（仅本次重启）", fg=OK)
-            body = (
-                "一键流程全部完成：补丁已生成、注册表已写入、EFI 已部署、一次性 BootNext 已设置。\n\n"
-                "重启后先运行解锁 EFI（约数秒），随后进入 Windows。\n\n"
-                "⚠ 重要：你取消了“永久解锁”，一次性 BootNext 只在这一次重启生效！之后再次重启不会运行解锁 EFI，"
-                "画面会再次变黑（解锁是易失性的）。进入系统确认出图稳定后，请务必点击"
-                "“设为日常自动解锁”，否则无法承受下一次重启。\n\n是否现在重启（5 秒后）？"
-            )
-        power_res = res.get("_power_plan")
-        power_err = res.get("_power_plan_error")
-        gen3_res = res.get("_gen3")
-        gen3_err = res.get("_gen3_error")
-        if gen3_res is not None:
-            dstate = gen3_res.get("devid_state") or "unknown"
-            self._devid_state = dstate
-            devid_txt = DEVID_STATE_LABELS.get(dstate, dstate)
-            task_info = gen3_res.get("task")
-            task_mode = core.gen3_task_mode(task_info) if task_info else "official"
-            guard_res = gen3_res.get("guard")
-            guard_err = gen3_res.get("guard_error")
-            if guard_res is not None:
-                guard_txt = "；LinkSpeed 登录守护已安装"
-                guard_tail = "LinkSpeed 登录守护任务已安装（每次登录 5 秒后把缺失或被重置的 RMPcieLinkSpeed 写回 5）。\n"
-            elif guard_err:
-                guard_txt = f"；⚠ LinkSpeed 登录守护安装失败（{guard_err}）"
-                guard_tail = f"⚠ LinkSpeed 登录守护未能安装：{guard_err}\n"
+        if needs:
+            parts = [f"✔ 已完成当前阶段（方案 {route}，{summary}）"]
+            if route == "A" and stage == "driver":
+                parts.append("下一步：重启后静默安装官方驱动 → 官方显示解锁 → 再次重启")
+            elif deferred:
+                parts.append("显示解锁已延后到重启后续跑")
             else:
-                guard_txt = "；LinkSpeed 登录守护未安装"
-                guard_tail = ""
-            pp_txt = "高性能电源" if gen3_res.get("apply_power_plan") else "电源计划未改动"
-            gmsg = (
-                "✔ Gen3/模式优化已应用并回读通过：RMPcieLinkSpeed=0x5 · GEN3.CFG=1 · REBAR.CFG="
-                + ("1" if gen3_res.get("enable_rebar") else "0")
-                + " · DEVID.CFG=" + devid_txt
-                + " · " + pp_txt + " · 快速启动关闭 · ASPM 关闭"
-                + guard_txt
-            )
-            if gen3_res.get("task_missing"):
-                gmsg += "；⚠ 未注册 Gen3 登录任务（未提供官方 40HXInstaller.exe）"
-                self.lbl_gen3.configure(text=gmsg, fg=AMBER)
-                gen3_tail = (
-                    "Gen3/模式优化已应用：RMPcieLinkSpeed=0x5、GEN3.CFG=1、REBAR.CFG="
-                    + ("1" if gen3_res.get("enable_rebar") else "0")
-                    + "、DEVID.CFG=" + devid_txt + "、" + pp_txt + "、快速启动关闭、ASPM 关闭。\n"
-                    + guard_tail
-                    + "⚠ 未注册 Gen3 登录任务（未指定官方 40HXInstaller.exe）；仅写 RMPcieLinkSpeed 不会在每次重启后"
-                    "自动重训到 Gen3（重启后仍可能停在 Gen1/Gen2），如需重启后自动恢复 Gen3，"
-                    "请在“2 · 写入并试跑”页 ⑥ 指定官方安装器后重新应用。"
-                )
+                parts.append("重启后生效")
+            if resume_reg:
+                parts.append("已注册续跑任务 “40HX OneClick Resume”（登录 25 秒后自动续跑并完整校验）")
             else:
-                mode_txt = "自动重试模式" if task_mode == "retry" else "官方 -gen3 模式"
-                self.lbl_gen3.configure(text=gmsg + f"；Gen3 登录任务已注册（{mode_txt}）", fg=OK)
-                gen3_tail = (
-                    "Gen3/模式优化已应用：RMPcieLinkSpeed=0x5、GEN3.CFG=1、REBAR.CFG="
-                    + ("1" if gen3_res.get("enable_rebar") else "0")
-                    + "、DEVID.CFG=" + devid_txt + "、" + pp_txt + "、快速启动关闭、ASPM 关闭；Gen3 登录任务已注册（"
-                    + mode_txt + "）。\n"
-                    + guard_tail
-                    + (
-                        "2070 / 2060 SUPER 模式已写入 DEVID.CFG：重启并选解锁项后设备变为 1F07 / 1F06，"
-                        "请安装官方未修改驱动（621.40 / 621.47）；当前 EFI 必须为 v3.1.5 全功能版。\n"
-                        if gen3_res.get("devid_swap")
-                        else ""
-                    )
-                    + "Gen3 修改的原始状态已备份，可在 ⑥ 或“回滚全部改动”中还原。"
-                )
-        elif gen3_err:
-            self.lbl_gen3.configure(text=f"✘ Gen3 优化未完成（不影响显示解锁）：{gen3_err}", fg=AMBER)
-            gen3_tail = (
-                f"⚠ Gen3 优化未能完成（不影响上面的显示解锁结果）：\n{gen3_err}\n"
-                "可稍后在“2 · 写入并试跑”页 ⑥ 单独点击“应用 Gen3 优化”重试。"
+                parts.append("未注册续跑任务（重启登录后可再次一键或运行 --resume）")
+            self.lbl_one_click.configure(text="；".join(parts), fg=OK)
+            body = (
+                f"一键流程当前阶段已完成（方案 {route}；{summary}）。\n\n"
+                + ("显示解锁将在重启并装好官方驱动后由续跑任务自动完成。\n" if deferred else "")
+                + ("重启后会静默安装 NVIDIA 官方驱动（可能黑屏闪屏数次，请勿断电），随后自动完成显示解锁并再次重启。\n"
+                   if route == "A" and stage == "driver" else "")
+                + ("登录后 25 秒“40HX OneClick Resume”会自动续跑并做完整校验（失败自动回滚）。\n" if resume_reg
+                   else "未注册续跑任务：重启登录后请再次运行“一键执行”，或手动运行 程序 --resume。\n")
+                + "\n是否现在重启（15 秒后，可用 shutdown /a 取消）？"
             )
-        elif power_res is not None:
-            self.lbl_gen3.configure(
-                text="✔ 已单独切换电源计划为“高性能”（未勾选 Gen3：Gen3 / 快速启动 / ASPM 均未改动）", fg=OK
-            )
-            gen3_tail = "本次未勾选“同时应用 Gen3 优化”，仅把电源计划切换为“高性能”（未改 Gen3 / 快速启动 / ASPM）。"
-        elif power_err:
-            self.lbl_gen3.configure(text=f"✘ 电源计划切换未完成（不影响显示解锁）：{power_err}", fg=AMBER)
-            gen3_tail = f"⚠ 电源计划未能切换为高性能（不影响上面的显示解锁结果）：\n{power_err}"
+            self._refresh_env()
+            if messagebox.askyesno("即将重启", body, parent=self):
+                core.shutdown_restart(15)
+                self.log("已发出重启命令（15 秒后重启，可用 shutdown /a 取消）。", "warn")
         else:
-            self.lbl_gen3.configure(
-                text="本次未勾选“同时应用 Gen3 优化”：Gen3 未修改，电源计划也未改动。", fg=MUTED
+            self.lbl_one_click.configure(text=f"✔ 一键安装 / 修复完成（方案 {route}，{summary}），无需重启", fg=OK)
+            self._refresh_env()
+            messagebox.showinfo(
+                "完成",
+                f"一键安装 / 修复已完成（方案 {route}；{summary}）。\n"
+                "官方显示配置、高刷恒频修复、Gen3 与电源保护均已应用并回读通过。\n\n"
+                "可在“3 · 验证”页运行三级校验确认安装完整。",
+                parent=self,
             )
-            gen3_tail = "本次未勾选“同时应用 Gen3 优化”，Gen3 与电源计划均未改动。"
-        self._refresh_devid_hint()
-        body = body.replace(
-            "是否现在重启（5 秒后）？",
-            "⚠ 若重启后不亮：接口锈死、氧化、积灰不干净或线材接触不良都可能导致无显示，"
-            "请先断电清理接口 / 换线排查，不一定是解锁失败。\n\n"
-            + gen3_tail + "\n\n是否现在重启（5 秒后）？",
-        )
-        self._refresh_env()
-        if messagebox.askyesno("即将重启", body, parent=self):
-            core.shutdown_restart(5)
-            self.log("已发出重启命令（5 秒后重启）。", "warn")
 
     def _rollback_all(self) -> None:
         if not self._require_admin():
             return
         if not self._confirm_impacts(
             "确认回滚全部改动",
-            "将回滚全部解锁与调优改动，系统恢复为未解锁状态（下次开机不再自动运行解锁 EFI）。",
+            "回滚全部安装与调优改动（官方显示配置 → DEVID=0 → 电源快照 → RMPcieLinkSpeed → 任务 → 续跑状态）。",
             [
-                "回滚注册表：移除实验键，并按写入前备份还原原始 vbios / RMI2cValidatedPortMask 等值",
-                "清除一次性 BootNext（若不存在则跳过）",
-                "移除日常自动解锁启动项（从 BootOrder 去掉 “40HX Display Unlock Test” 并删除该 Boot 项，不动 Windows Boot Manager）",
-                "删除 ESP 上的 \\EFI\\40HX-DIAG 目录（解锁 EFI；保留 \\EFI\\40HX\\LOGS 日志）",
-                "若曾应用 Gen3 / 电源 / 模式优化：按首次备份还原 RMPcieLinkSpeed（全部 CMP 候选键）、快速启动、电源计划与 ASPM、"
-                "ESP 策略文件（GEN3.CFG / REBAR.CFG / DEVID.CFG），并移除 “40HX RMPcieLinkSpeed Guard” 登录守护任务"
-                "（保留官方 Gen3 登录任务与固定运行组件）",
+                "Undo 显存恒频补丁 → 官方 -display-disable（还原 16 显示键与 vbios，DISPLAY.CFG=0）并清理旧版残留",
+                "官方 -nodevid-swap 写回 DEVID.CFG=0（兜底直接写 ESP）",
+                "按电源快照还原：原电源方案、PCIe ASPM、睡眠超时、休眠、快速启动",
+                "按备份还原 RMPcieLinkSpeed（全部 CMP 候选键），REBAR.CFG=0，删除旧版 GEN3.CFG",
+                "移除 “40HX RMPcieLinkSpeed Guard” / Gen3 重试守护 / “40HX OneClick Resume” 续跑任务与旧版自建启动项",
+                "续跑状态标记为 rolled-back",
+            ],
+            warnings=[
+                "显卡驱动与 ESP 上官方 40HX Unlock 启动项 / EFI 不在回滚范围（彻底卸载请用官方 40HXUninstaller.exe -y -silent）",
+                "回滚前会先撤销显存恒频补丁（否则官方可能报 vbios changed since installation）",
             ],
             default_yes=False,
         ):
             return
 
         def task():
-            core.rollback_registry(log=self.log)
-            core.cancel_next(log=self.log)
-            core.remove_daily(log=self.log)
-            core.remove_deployed_efi(log=self.log)
-            try:
-                core.restore_gen3_settings(log=self.log)
-            except Exception as exc:
-                self.log(f"还原 Gen3/电源设置失败（其余回滚已完成）：{exc}", "warn")
-            return True
+            return core.rollback_all(log=self.log, installer_exe=self.installer_exe.get().strip() or None)
 
-        self.run_task("回滚全部改动", task, on_done=lambda _r: self._after_rollback_all())
+        self.run_task("回滚全部改动", task, on_done=self._after_rollback_all)
 
-    def _after_rollback_all(self) -> None:
-        self.lbl_apply.configure(text="已回滚注册表（原始值按备份还原）", fg=MUTED)
-        self.lbl_boot.configure(text="已清除 BootNext、移除日常解锁启动项并删除 ESP 上的 \\EFI\\40HX-DIAG", fg=MUTED)
-        self.lbl_gen3.configure(text="已按备份还原 Gen3/电源/模式设置并移除 LinkSpeed 登录守护（若曾应用；官方 Gen3 登录任务保留）", fg=MUTED)
-        self._devid_state = None
+    def _after_rollback_all(self, res=None) -> None:
+        if isinstance(res, dict) and not res.get("ok", True):
+            errs = res.get("errors") or []
+            self.lbl_one_click.configure(text="▲ 回滚部分失败：" + "；".join(errs[:4]), fg=AMBER)
+        else:
+            self.lbl_one_click.configure(
+                text="✔ 已回滚全部改动（显示配置 / DEVID / 电源 / RMPcieLinkSpeed / 任务 / 续跑状态）", fg=OK
+            )
+        self.lbl_apply.configure(text="已回滚显示配置（官方备份已还原，DISPLAY.CFG=0）", fg=MUTED)
+        self.lbl_boot.configure(text="已清理旧版启动项（官方 40HX Unlock 由官方卸载器管理，保持不变）", fg=MUTED)
+        self.lbl_gen3.configure(text="已按快照还原电源 / RMPcieLinkSpeed，并移除 Gen3 重试 / 守护 / 续跑任务", fg=MUTED)
+        self._devid_state = "disabled"
+        self.devid_swap.set(False)
         self._refresh_devid_hint()
         self._refresh_env()
 

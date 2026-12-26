@@ -46,13 +46,11 @@ def run_selftest(out_path: str | None = None) -> int:
 
     def t_assets():
         v = core.vendor_dir()
+        v320 = v / "v320"
         need = [
-            "patch_vbios.py",
-            "apply_registry_overrides.ps1",
-            "rollback_registry_overrides.ps1",
-            "verify_display_state.py",
             "uefi_boot_helper.py",
             "register_gen3_task.ps1",
+            "register_resume_task.ps1",
             "gen3_retry_run.ps1",
             "gen3_retry_install.ps1",
             "linkspeed_guard_run.ps1",
@@ -62,25 +60,47 @@ def run_selftest(out_path: str | None = None) -> int:
             "cmpunlocker-v3.1.0-0002-silent-console.patch",
             "cmpunlocker-v3.1.0-0003-display-7gate.patch",
             "cmpunlocker-v3.1.5-display-swapfix.patch",
-            "efi/40HXUNLK-v3.1.5-allinone-silent-display.efi",
-            "efi/40HXUNLK-v3.1.0-silent-display.efi",
-            "efi/40HXUNLK-v3.0.0-7gate-display.efi",
-            "40HXInstaller-v3.1.5.exe",
+            "LICENSE-upstream-cat3399.txt",
+        ]
+        need_v320 = [
+            "40HXInstaller.exe",
+            "40HXCheck.exe",
+            "40HXUninstaller.exe",
+            "efi/40HXUNLK-v3.2.0-full.efi",
+            "v19/cmp40hx_v19.bin",
+            "display/patch_vbios.py",
+            "display/verify_display_state.py",
+            "display/LICENSE",
         ]
         missing = [n for n in need if not (v / n).is_file()]
+        missing += [f"v320/{n}" for n in need_v320 if not (v320 / n).is_file()]
         if missing:
             raise AssertionError(f"missing vendor files: {missing}")
+        # 旧自编译 EFI / 旧安装器 / 旧注册表脚本必须已移除（v1.4.0 统一使用上游 v3.2.0）
+        stale = [
+            n for n in (
+                "efi", "40HXInstaller-v3.1.5.exe", "patch_vbios.py", "verify_display_state.py",
+                "apply_registry_overrides.ps1", "rollback_registry_overrides.ps1",
+            )
+            if (v / n).exists()
+        ]
+        if stale:
+            raise AssertionError(f"stale v1.3.x vendor files still present: {stale}")
         if not core.resource_path("assets/使用说明.txt").is_file():
             raise AssertionError("missing assets/使用说明.txt")
-        if any(core.bundled_efi_path(k) is None for k in ("allinone", "v310", "v300")):
-            raise AssertionError("bundled EFI missing or SHA256 mismatch")
-        if core.bundled_efi_path("v315") is not None:
-            raise AssertionError("upstream integrated EFI should not be bundled")
+        if core.bundled_efi_path("v320") is None:
+            raise AssertionError("bundled v3.2.0 FULL EFI missing or SHA256 mismatch")
+        if core.bundled_efi_path("v310") is not None or core.bundled_efi_path("v300") is not None:
+            raise AssertionError("old self-compiled EFIs should not be bundled anymore")
         if core.bundled_installer_path() is None:
-            raise AssertionError("bundled 40HXInstaller v3.1.5 missing or SHA256 mismatch")
+            raise AssertionError("bundled 40HXInstaller v3.2.0 missing or SHA256 mismatch")
+        if core.bundled_check_path() is None or core.bundled_uninstaller_path() is None:
+            raise AssertionError("bundled 40HXCheck / 40HXUninstaller missing or SHA256 mismatch")
+        if core.bundled_v19_path() is None:
+            raise AssertionError("bundled V19 vbios missing or SHA256 mismatch")
         return (
-            f"{len(need)} vendor files + usage txt present; bundled EFI hashes OK (allinone/v310/v300); "
-            "bundled 40HXInstaller v3.1.5 hash OK"
+            f"{len(need) + len(need_v320)} vendor files + usage txt present; "
+            "bundled v3.2.0 installer / check / uninstaller / FULL EFI / V19 hashes OK; old EFI removed"
         )
 
     def t_icon():
@@ -125,7 +145,10 @@ def run_selftest(out_path: str | None = None) -> int:
         对现有计划任务脚本做静态防回归，同时校验相关脚本能被 PowerShell 解析。
         """
         v = core.vendor_dir()
-        scripts = ("linkspeed_guard_install.ps1", "register_gen3_task.ps1", "gen3_retry_install.ps1")
+        scripts = (
+            "linkspeed_guard_install.ps1", "register_gen3_task.ps1",
+            "gen3_retry_install.ps1", "register_resume_task.ps1",
+        )
         for name in scripts:
             text = (v / name).read_text(encoding="utf-8")
             m = re.search(r"(?is)\bparam\s*\((.*?)\)", text)
@@ -178,7 +201,7 @@ def run_selftest(out_path: str | None = None) -> int:
             shutil.rmtree(d, ignore_errors=True)
 
     def t_efi_validation():
-        def _fake_efi(markers: bool = False, machine: int = 0x8664, subsys: int = 10) -> bytes:
+        def _fake_efi(kind: str = "none", machine: int = 0x8664, subsys: int = 10) -> bytes:
             buf = bytearray(9002)
             buf[0:2] = b"MZ"
             struct.pack_into("<I", buf, 0x3C, 0x40)
@@ -187,7 +210,15 @@ def run_selftest(out_path: str | None = None) -> int:
             opt = 0x40 + 24
             struct.pack_into("<H", buf, opt, 0x20B)
             struct.pack_into("<H", buf, opt + 68, subsys)
-            if markers:
+            if kind == "v320":
+                blob = (
+                    core.ESP_DISPLAY_CFG.encode("utf-16le") + b"\x00\x00"
+                    + b"CMPUNLOCKER-DISPLAY: POLICY file=" + b"\x00"
+                    + b"FUSE_DISPLAY_V2 READY devid=" + b"\x00"
+                    + b"version=3.2.0" + b"\x00"
+                )
+                buf[0x200 : 0x200 + len(blob)] = blob
+            elif kind == "legacy":
                 blob = (
                     core.EFI_POLICY_MARKERS[0] + b"\x00"
                     + core.EFI_POLICY_MARKERS[1] + b"\x00"
@@ -199,12 +230,16 @@ def run_selftest(out_path: str | None = None) -> int:
 
         d = Path(tempfile.mkdtemp(prefix="cmp40hx-st-"))
         try:
-            good = d / "cmp40-unlock-full.efi"
-            good.write_bytes(_fake_efi(markers=True))
+            good = d / "official-v320.efi"
+            good.write_bytes(_fake_efi("v320"))
             res = core.validate_efi_file(good)
             assert res["size"] == 9002
-            assert res["policy_markers"] is True
-            assert all(res["policy"].values())
+            assert res["official_full"] is True and res["devid_capable"] is True, res
+            assert "3.2.0" in res["variant"], res["variant"]
+            legacy = d / "cmp40-unlock-full.efi"
+            legacy.write_bytes(_fake_efi("legacy"))
+            rl = core.validate_efi_file(legacy)
+            assert rl["official_full"] is False and rl["policy_markers"] is True, rl
             zero = d / "cmp40-unlock-zero.efi"
             zero.write_bytes(_fake_efi())
             arm = d / "arm64.efi"
@@ -219,45 +254,17 @@ def run_selftest(out_path: str | None = None) -> int:
                 except ValueError:
                     continue
                 raise AssertionError(f"{bad.name} should be rejected")
-            b310 = core.bundled_efi_path("v310")
-            if b310 is None:
-                raise AssertionError("bundled EFI missing or SHA256 mismatch")
-            r310 = core.validate_efi_file(b310)
-            if r310["devid_capable"] or not r310["gates7"] or not r310["policy_markers"]:
-                raise AssertionError(f"bundled v3.1.0 markers unexpected: {r310}")
-            if "3.1.0" not in r310["variant"] or not r310["silent"]:
-                raise AssertionError(f"unexpected v3.1.0 variant: {r310['variant']}")
-            b300 = core.bundled_efi_path("v300")
-            if b300 is None:
-                raise AssertionError("bundled v3.0.0 EFI missing or SHA256 mismatch")
-            r300 = core.validate_efi_file(b300)
-            if (
-                r300["devid_capable"]
-                or r300["tpc_unlock"]
-                or not r300["gates7"]
-                or not r300["policy_markers"]
-                or r300["silent"]
-            ):
-                raise AssertionError(f"bundled v3.0.0 markers unexpected: {r300}")
-            if "3.0.0" not in r300["variant"]:
-                raise AssertionError(f"unexpected v3.0.0 variant: {r300['variant']}")
-            ball = core.bundled_efi_path("allinone")
-            if ball is None:
-                raise AssertionError("bundled all-in-one EFI missing or SHA256 mismatch")
-            rall = core.validate_efi_file(ball)
-            if not (
-                rall["devid_capable"]
-                and rall["tpc_unlock"]
-                and rall["gates7"]
-                and rall["silent"]
-                and rall["allinone"]
-            ):
-                raise AssertionError(f"bundled all-in-one markers unexpected: {rall}")
-            if "全功能" not in rall["variant"]:
-                raise AssertionError(f"unexpected all-in-one variant: {rall['variant']}")
+            b320 = core.bundled_efi_path("v320")
+            if b320 is None:
+                raise AssertionError("bundled v3.2.0 FULL EFI missing or SHA256 mismatch")
+            r320 = core.validate_efi_file(b320)
+            if not (r320["official_full"] and r320["devid_capable"] and r320["display_cfg_reader"]):
+                raise AssertionError(f"bundled v3.2.0 markers unexpected: {r320}")
+            if "3.2.0" not in r320["variant"]:
+                raise AssertionError(f"unexpected v3.2.0 variant: {r320['variant']}")
             return (
-                "PE32+ x86-64 EFI accepted + policy markers; ZERO/ARM64/non-EFI rejected; "
-                "bundled all-in-one (J5+TPC+DEVID+silent) / v3.1.0 / v3.0.0 verified"
+                "PE32+ x86-64 EFI accepted; official v3.2.0 marker detected (fake + bundled FULL hash OK); "
+                "legacy EFI flagged not-official; ZERO/ARM64/non-EFI rejected"
             )
         finally:
             shutil.rmtree(d, ignore_errors=True)
@@ -329,10 +336,19 @@ def run_selftest(out_path: str | None = None) -> int:
     def t_installer_kind():
         d = Path(tempfile.mkdtemp(prefix="cmp40hx-st-"))
         try:
+            v320 = d / "inst320.exe"
+            v320.write_bytes(
+                b"MZ" + b"\x00" * 100
+                + b"-display-enable-swap -display-enable -display-status -devid-swap -gen3-enable DEVID.CFG DISPLAY.CFG"
+            )
+            r320 = core.detect_installer_kind(v320)
+            assert r320["exists"] is True and r320["kind"] == "v3.2.0", r320
+            assert r320["devid_aware"] is True and r320["display_aware"] is True, r320
             a = d / "inst315.exe"
             a.write_bytes(b"MZ" + b"\x00" * 100 + b"-gen3-enable -devid-swap DEVID.CFG")
             ra = core.detect_installer_kind(a)
             assert ra["exists"] is True and ra["kind"] == "v3.1.5" and ra["devid_aware"] is True, ra
+            assert ra["display_aware"] is False, ra
             b = d / "inst310.exe"
             b.write_bytes(b"MZ" + b"\x00" * 100 + b"-task -y -gen3")
             rb = core.detect_installer_kind(b)
@@ -346,19 +362,20 @@ def run_selftest(out_path: str | None = None) -> int:
             assert core.installer_devid_problem(re_, "1f07") and core.installer_devid_problem(rb, "1f06")
             assert core.installer_devid_problem(re_, "1f0b") is None
             assert core.installer_devid_problem(ra, "1f07") is None
+            assert core.installer_devid_problem(r320, "1f06") is None
             c = d / "other.exe"
             c.write_bytes(b"MZ" + b"\x00" * 50)
             assert core.detect_installer_kind(c)["kind"] == "unknown"
             assert core.detect_installer_kind(d / "missing.exe")["exists"] is False
             bi = core.bundled_installer_info()
             assert bi["exists"] is True and bi["bundled"] is True, bi
-            assert bi["kind"] == "v3.1.5" and bi["devid_aware"] is True, bi
-            assert bi["size"] == core.BUNDLED_INSTALLERS["v315"]["size"], bi
-            assert bi["sha256"] == core.BUNDLED_INSTALLERS["v315"]["sha256"], bi
+            assert bi["kind"] == "v3.2.0" and bi["devid_aware"] is True and bi["display_aware"] is True, bi
+            assert bi["size"] == core.BUNDLED_INSTALLERS["v320"]["size"], bi
+            assert bi["sha256"] == core.BUNDLED_INSTALLERS["v320"]["sha256"], bi
             assert core.installer_devid_problem(bi, "1f07") is None
             return (
-                "installer v3.1.5 / v3.1.0 / legacy(old, no DEVID) / unknown / missing detected; "
-                "bundled v3.1.5 installer size/SHA256/devid_aware OK"
+                "installer v3.2.0 / v3.1.5 / v3.1.0 / legacy(old, no DEVID) / unknown / missing detected; "
+                "bundled v3.2.0 installer size/SHA256/devid+display aware OK"
             )
         finally:
             shutil.rmtree(d, ignore_errors=True)
@@ -367,19 +384,18 @@ def run_selftest(out_path: str | None = None) -> int:
         rep = core.gen3_report(include_esp=False)
         assert isinstance(rep["ok"], bool) and isinstance(rep["issues"], list)
         for key in (
-            "task_mode", "devid_cfg", "task", "candidate_links", "guard", "guard_mode",
-            "deployed_installer", "bundled_installer", "gen3_status",
+            "task_mode", "devid_cfg", "task", "links", "guard_mode",
+            "display_cfg", "rebar_cfg", "scheme", "power", "notes",
         ):
             assert key in rep, f"gen3_report missing {key}"
-        assert isinstance(rep["candidate_links"], list)
-        assert isinstance(rep["deployed_installer"].get("devid_aware"), bool)
-        assert rep["bundled_installer"].get("exists") is True and rep["bundled_installer"].get("kind") == "v3.1.5"
-        assert rep["gen3_status"].get("state") in ("missing", "success", "failed", "empty", "other", "error")
+        assert isinstance(rep["links"], list)
+        assert isinstance(rep["power"], dict)
+        assert rep["rebar_cfg"] in ("enabled", "disabled", "invalid", "missing", "")
+        assert rep["devid_cfg"] in ("enabled", "disabled", "invalid", "missing", "unknown")
         return (
             f"read-only gen3 report: ok={rep['ok']} issues={len(rep['issues'])} "
-            f"task_mode={rep['task_mode']} installer={rep['deployed_installer'].get('kind')} "
-            f"bundled={rep['bundled_installer'].get('kind')} "
-            f"gen3_status={rep['gen3_status'].get('state')}"
+            f"task_mode={rep['task_mode']} guard_mode={rep['guard_mode']} "
+            f"devid_cfg={rep['devid_cfg']} links={len(rep['links'])}"
         )
 
     def t_container_vbios():
@@ -463,23 +479,106 @@ def run_selftest(out_path: str | None = None) -> int:
             shutil.rmtree(d, ignore_errors=True)
 
     def t_default_choices():
-        """首次启动（无 config）必须默认选 allinone EFI，且默认不勾选强制连接 J5（v1.3.13）。"""
+        """首次启动（无 config）必须默认选 v3.2.0 官方 FULL EFI；高刷修复/续跑默认开；驱动路线默认 B。"""
         import app as app_mod
 
         assert app_mod.DEFAULT_FORCE_J5 is False
         assert app_mod.DEFAULT_GEN3_IN_ONECLICK is True
         assert app_mod.DEFAULT_POWER_PLAN is False
-        assert app_mod.DEFAULT_EFI_BUILTIN == "allinone"
-        assert core.bundled_efi_path("allinone") is not None
+        assert app_mod.DEFAULT_EFI_BUILTIN == "v320"
+        assert app_mod.DEFAULT_STRIPE_FIX is True
+        assert app_mod.DEFAULT_RESUME is True
+        assert app_mod.DEFAULT_DRIVER_ROUTE == "B"
+        assert core.bundled_efi_path("v320") is not None
         if not getattr(sys, "frozen", False):
             # PyInstaller 冻结后 __file__ 位于临时解包目录但没有 .py 源码，只做常量/资源断言。
             src = Path(app_mod.__file__).read_text(encoding="utf-8")
             assert "self.force_j5 = tk.BooleanVar(value=DEFAULT_FORCE_J5)" in src
             assert "self.gen3_in_oneclick = tk.BooleanVar(value=DEFAULT_GEN3_IN_ONECLICK)" in src
             assert "self.apply_power_plan = tk.BooleanVar(value=DEFAULT_POWER_PLAN)" in src
+            assert "self.stripe_fix = tk.BooleanVar(value=DEFAULT_STRIPE_FIX)" in src
+            assert "self.resume_after_reboot = tk.BooleanVar(value=DEFAULT_RESUME)" in src
+            assert "self.driver_route = tk.StringVar(value=DEFAULT_DRIVER_ROUTE)" in src
             assert "self.efi_path = tk.StringVar(value=str(_default_efi)" in src
             assert 'if "force_j5" in c:\n            self.force_j5.set(bool(c.get("force_j5")))' in src
-        return "default allinone EFI + gen3_in_oneclick=True + apply_power_plan=False (fresh/old config); saved v2 choices respected"
+        return (
+            "default v320 EFI + stripe_fix=True + resume=True + driver_route=B + "
+            "gen3_in_oneclick=True + apply_power_plan=False; old allinone/v315 config migrates to v320"
+        )
+
+    def t_stripe_fix():
+        """高刷显存恒频补丁：12 字节改写 + ROM[3] 校验和 + 哈希锁定 + 幂等 + 可逆 + 篡改拒绝。"""
+        import hashlib
+
+        v19p = core.bundled_v19_path()
+        if v19p is None:
+            raise AssertionError("bundled V19 vbios missing or SHA256 mismatch")
+        orig = v19p.read_bytes()
+        assert len(orig) == core.EXPECTED_V19_LEN, len(orig)
+        assert hashlib.sha256(orig).hexdigest() == core.BUNDLED_V19["sha256"]
+        fixed = core.stripe_fix_bytes(orig)
+        fix_sha = hashlib.sha256(fixed).hexdigest()
+        assert fix_sha == core.EXPECTED_V19_STRIPE_SHA256, fix_sha
+        assert core.stripe_fix_bytes(fixed) == fixed, "stripe_fix must be idempotent"
+        undone = core.stripe_undo_bytes(fixed)
+        assert undone == orig, "stripe undo must restore original V19 byte-for-byte"
+        assert core.stripe_undo_bytes(orig) == orig, "stripe undo on unpatched V19 must be idempotent"
+        tampered = bytearray(fixed)
+        tampered[core.STRIPE_PS0_OFF] ^= 0x01
+        try:
+            core.stripe_fix_bytes(bytes(tampered))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("tampered patched vbios should be rejected")
+        st_orig = core.vbios_state(orig)
+        st_fix = core.vbios_state(fixed)
+        assert st_orig["original"] and not st_orig["patched"], st_orig
+        assert st_fix["patched"] and not st_fix["original"], st_fix
+        return f"V19 stripe fix sha={fix_sha[:16]}…; undo restores dfe7ed94…; tamper rejected"
+
+    def t_dry_run_plan():
+        """一键计划 / 命令（纯函数）与只读预演（wrote=False，不写盘）。"""
+        plan_b = core.oneclick_plan({"route": "B"})
+        plan_a = core.oneclick_plan({"route": "A"})
+        cmds_b = core.oneclick_plan_commands({"route": "B"})
+        cmds_a = core.oneclick_plan_commands({"route": "A"})
+        assert isinstance(plan_b, list) and len(plan_b) >= 8, plan_b
+        assert isinstance(cmds_b, list) and len(cmds_b) >= 6, cmds_b
+        assert any("恒频" in s for s in plan_b), plan_b
+        assert any("-display-enable " in c for c in cmds_b), cmds_b
+        assert any("-display-enable-swap" in s for s in plan_a), plan_a
+        assert any("-display-enable-swap" in c for c in cmds_a), cmds_a
+        assert any("-devid-swap" in c for c in cmds_a) and any("-nodevid-swap" in c for c in cmds_b)
+        assert core._norm_opts({"route": "a"})["route"] == "A"
+        assert core._norm_opts({"route": "x"})["route"] == "B"
+        assert core._norm_opts(None)["stripe_fix"] is True
+        res = core.dry_run(opts={"route": "B"})
+        assert res.get("dry_run") is True and res.get("wrote") is False, res.keys()
+        assert isinstance(res.get("items"), list) and res["items"], res
+        assert res.get("status") in ("pass", "warn", "fail"), res.get("status")
+        for it in res["items"]:
+            assert set(("id", "title", "level", "detail")) <= set(it), it
+        return f"dry_run route=B status={res['status']} items={len(res['items'])} wrote=False; plan B/A + commands OK"
+
+    def t_verify_schema():
+        """verify_all 只读冒烟：schema / counts / items / lines 结构正确。"""
+        res = core.verify_all(route=None, pre_reboot=True, do_check=False)
+        assert res.get("schema") == "40hx-oneclick-verify/v1", res.get("schema")
+        assert res.get("status") in ("pass", "warn", "fail"), res.get("status")
+        for k in ("items", "lines", "checks", "counts", "failures", "warnings"):
+            assert k in res, f"verify_all missing {k}"
+        assert isinstance(res["lines"], list) and isinstance(res["items"], list)
+        for it in res["items"]:
+            assert set(("id", "title", "level", "detail")) <= set(it), it
+            assert it["level"] in ("ok", "warn", "fail", "skip"), it
+        js = core.verify_json(res)
+        assert js.lstrip().startswith("{") and '"schema"' in js
+        return (
+            f"verify_all schema OK: status={res['status']} "
+            f"ok={res['counts']['ok']} warn={res['counts']['warn']} "
+            f"fail={res['counts']['fail']} skip={res['counts']['skip']}"
+        )
 
     chk("bundled assets", t_assets)
     chk("app icon", t_icon)
@@ -496,7 +595,10 @@ def run_selftest(out_path: str | None = None) -> int:
     chk("Gen3 read-only report smoke", t_gen3_report_smoke)
     chk("verify summary parser", t_summary)
     chk("build guard", t_build_guard)
-    chk("default choices (allinone EFI + force J5)", t_default_choices)
+    chk("default choices (v3.2.0 EFI + stripe/resume/route defaults)", t_default_choices)
+    chk("V19 high-refresh stripe fix (12-byte + checksum, reversible)", t_stripe_fix)
+    chk("one-click plan / dry-run (read-only)", t_dry_run_plan)
+    chk("three-level verify_all schema", t_verify_schema)
     lines.append("SELFTEST RESULT: " + ("PASS" if ok else "FAIL"))
     _write_report(lines, out_path)
     return 0 if ok else 1
@@ -513,6 +615,12 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
         win.persist_unlock.set(True)
         win.installer_exe.set("")
         win._validate_installer_ui(quiet=True)
+        import core
+
+        if core.bundled_efi_path("v320") is not None:
+            win._efi_builtin = "v320"
+            win.efi_path.set(str(core.bundled_efi_path("v320")))
+            win._validate_efi_ui(quiet=True)
 
         if 0 < tab < win.nb.index("end"):
             win.after(350, lambda: win.nb.select(tab))
@@ -565,13 +673,35 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                 )
                 bundled_buttons_ok = bool(
                     hasattr(win, "btn_bundled_allinone")
-                    and hasattr(win, "btn_bundled_v300")
+                    and not hasattr(win, "btn_bundled_v300")
+                    and "v3.2.0" in win.btn_bundled_allinone.cget("text")
                     and "全功能" in win.btn_bundled_allinone.cget("text")
-                    and "v3.0.0" in win.btn_bundled_v300.cget("text")
+                    and win._efi_builtin == "v320"
                 )
                 inst_lbl = win.lbl_installer_kind.cget("text") if hasattr(win, "lbl_installer_kind") else ""
                 bundled_installer_ok = bool(
-                    "内置" in inst_lbl and "v3.1.5" in inst_lbl and (win._installer_info or {}).get("bundled") is True
+                    "内置" in inst_lbl
+                    and "v3.2.0" in inst_lbl
+                    and (win._installer_info or {}).get("bundled") is True
+                    and (win._installer_info or {}).get("kind") == "v3.2.0"
+                )
+                new_opts_ok = bool(
+                    hasattr(win, "stripe_fix")
+                    and hasattr(win, "resume_after_reboot")
+                    and hasattr(win, "driver_route")
+                    and hasattr(win, "driver_exe")
+                    and hasattr(win, "lbl_driver")
+                    and hasattr(win, "lbl_one_click")
+                    and hasattr(win, "btn_dry_run")
+                    and "预演" in win.btn_dry_run.cget("text")
+                    and win.driver_route.get() == "B"
+                )
+                verify_ok = bool(
+                    hasattr(win, "lbl_verify")
+                    and hasattr(win, "btn_export_verify")
+                    and "JSON" in win.btn_export_verify.cget("text")
+                    and hasattr(win, "lbl_devid")
+                    and "DEVID" in win.lbl_devid.cget("text")
                 )
                 author_links = getattr(win, "author_link_labels", {}) or {}
 
@@ -601,10 +731,12 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and oneclick_ok
                     and bundled_buttons_ok
                     and bundled_installer_ok
+                    and new_opts_ok
+                    and verify_ok
                     and author_ok
                 )
                 lines = [
-                    "GUI_OK" if all_ok else "GUI_FAIL one-click/Gen3/DEVID/retry/theme/popup/bundled check failed",
+                    "GUI_OK" if all_ok else "GUI_FAIL one-click/Gen3/DEVID/retry/theme/popup/bundled/opts check failed",
                     f"title={win.title()}",
                     f"tabs={win.nb.index('end')}",
                     f"env_items={len(win.env_items)}",
@@ -628,9 +760,15 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     f"popup_ok={popup_ok}" + (f" ({popup_err})" if popup_err else ""),
                     f"oneclick_visible={oneclick_ok} btn_x={bx0}-{bx1} win_x={wx0}-{wx1}",
                     f"allinone_button={win.btn_bundled_allinone.cget('text') if hasattr(win, 'btn_bundled_allinone') else 'missing'}",
-                    f"v300_button={win.btn_bundled_v300.cget('text') if hasattr(win, 'btn_bundled_v300') else 'missing'}",
+                    f"efi_builtin={win._efi_builtin or ''} has_old_v300_btn={hasattr(win, 'btn_bundled_v300')}",
                     f"installer_label={inst_lbl}",
                     f"bundled_installer_ok={bundled_installer_ok}",
+                    f"stripe_fix={win.stripe_fix.get()} resume_after_reboot={win.resume_after_reboot.get()} "
+                    f"driver_route={win.driver_route.get()}",
+                    f"dry_run_button={win.btn_dry_run.cget('text') if hasattr(win, 'btn_dry_run') else 'missing'}",
+                    f"export_verify_button={win.btn_export_verify.cget('text') if hasattr(win, 'btn_export_verify') else 'missing'}",
+                    f"driver_hint={win.lbl_driver.cget('text')[:120] if hasattr(win, 'lbl_driver') else 'missing'}",
+                    f"new_opts_ok={new_opts_ok} verify_ok={verify_ok}",
                     f"author_tab={author_ok} author_link={_author_link_text('author')}",
                     f"project_link={_author_link_text('project')}",
                     f"upstream_links=cat3399:{_author_link_text('cat3399')} cyridd:{_author_link_text('cyridd')}",
@@ -714,7 +852,7 @@ def run_patch_vbios(
 
 
 def run_gen3_report(out_path: str | None = None) -> int:
-    """只读检测 Windows 侧 PCIe Gen3 / 电源环境与 ESP 策略文件，写入报告。"""
+    """只读检测 v3.2.0 Gen3 / 电源保护 / 模式环境与 ESP 策略文件，写入报告。"""
     import core
 
     lines: list[str] = []
@@ -725,10 +863,11 @@ def run_gen3_report(out_path: str | None = None) -> int:
         lines.append(f"issues_count  : {len(rep['issues'])}")
         for issue in rep["issues"]:
             lines.append(f"  - {issue}")
-        lines.append(f"rm_link_speed : {rep['link']!r} (expect 5 / 0x5)")
-        links = rep.get("candidate_links") or []
+        for note in rep.get("notes") or []:
+            lines.append(f"  * note: {note}")
+        links = rep.get("links") or []
         if links:
-            lines.append("candidate_links (RMPcieLinkSpeed per CMP display class key):")
+            lines.append("candidate_links (RMPcieLinkSpeed per CMP display class key, expect 5 / 0x5):")
             for c in links:
                 lines.append(
                     f"  - key {c['index']} dev_{c.get('dev')}: {c.get('rm_link')!r} "
@@ -736,51 +875,35 @@ def run_gen3_report(out_path: str | None = None) -> int:
                 )
         else:
             lines.append("candidate_links: (none - no CMP 40HX display class key)")
-        guard = rep.get("guard")
-        if guard is not None:
-            lines.append(
-                f"linkspeed_guard: exists={guard.get('exists')} mode={rep.get('guard_mode')} "
-                f"execute={guard.get('execute')!r} args={guard.get('arguments')!r}"
-            )
-            lines.append("  (task '40HX RMPcieLinkSpeed Guard': rewrites RMPcieLinkSpeed=5 at logon when reset)")
-        scheme = rep["scheme"]
+        scheme = rep.get("scheme")
         lines.append(
-            f"power_plan    : {scheme} ({core.POWER_SCHEME_NAMES.get(str(scheme).lower(), '非高性能/未知')})"
+            f"power_scheme  : {scheme} ({core.POWER_SCHEME_NAMES.get(str(scheme).lower(), '非高性能/未知')})"
         )
-        lines.append(f"fast_startup  : {rep['fast_startup']} (expect False)")
-        lines.append(f"aspm          : {rep['aspm']} (expect ac=0, dc=0)")
-        t = rep["task"]
+        pw = rep.get("power") or {}
+        lines.append(
+            f"power_state   : active={pw.get('active_name')!r} standby_ac={pw.get('standby_ac')} "
+            f"standby_dc={pw.get('standby_dc')} aspm={pw.get('aspm_ac')}/{pw.get('aspm_dc')} "
+            f"hiberboot={pw.get('hiberboot')} hibernate={pw.get('hibernate')} "
+            "(expect standby 0/0, aspm 0/0, hiberboot 0, hibernate 0)"
+        )
+        t = rep.get("task") or {}
         lines.append(
             f"gen3_task     : exists={t.get('exists')} state={t.get('state')!r} "
             f"execute={t.get('execute')!r} args={t.get('arguments')!r}"
         )
         lines.append(f"gen3_task_mode: {rep.get('task_mode')} (official / retry / missing / broken)")
-        inst = rep.get("deployed_installer") or {}
+        lines.append(f"guard_mode    : {rep.get('guard_mode')} (installed / missing / broken / unknown)")
         lines.append(
-            f"installer     : exists={inst.get('exists')} kind={inst.get('kind')} "
-            f"devid_aware={inst.get('devid_aware')} sha256={str(inst.get('sha256') or '')[:16]} "
-            f"path={inst.get('path')!r}"
-        )
-        if inst.get("note"):
-            lines.append(f"  note: {inst['note']}")
-        binst = rep.get("bundled_installer") or {}
-        lines.append(
-            f"bundled_inst  : exists={binst.get('exists')} kind={binst.get('kind')} "
-            f"devid_aware={binst.get('devid_aware')} sha256={str(binst.get('sha256') or '')[:16]} "
-            f"size={binst.get('size')}"
-        )
-        g3s = rep.get("gen3_status") or {}
-        lines.append(
-            f"gen3_status   : state={g3s.get('state')} exists={g3s.get('exists')} "
-            f"last={g3s.get('last_line')!r}"
+            f"policy        : rebar_cfg={rep.get('rebar_cfg')} devid_cfg={rep.get('devid_cfg')} "
+            f"display_cfg={rep.get('display_cfg')} (v3.2.0 无 GEN3.CFG)"
         )
         esp = rep.get("esp")
         if esp:
-            lines.append(f"gen3_cfg      : {esp['gen3_cfg']['state']} (expect enabled)")
-            lines.append(f"rebar_cfg     : {esp['rebar_cfg']['state']}")
             lines.append(
-                f"devid_cfg     : {esp.get('devid_cfg', {}).get('state', 'unknown')} "
-                "(enabled=2070/2060S mode, disabled=1F0B)"
+                f"esp_raw       : rebar={esp.get('rebar_cfg', {}).get('state')} "
+                f"devid={esp.get('devid_cfg', {}).get('state')} "
+                f"display={esp.get('display_cfg', {}).get('state')} "
+                f"legacy_gen3_cfg={esp.get('legacy_gen3_cfg', {}).get('exists')}"
             )
         else:
             lines.append("esp_policy    : not checked (非管理员或读取失败)")
@@ -789,6 +912,56 @@ def run_gen3_report(out_path: str | None = None) -> int:
         lines.append(f"GEN3_REPORT: ERROR -> {type(exc).__name__}: {exc}")
     _write_report(lines, out_path)
     return rc
+
+
+def run_dry_run(route: str = "B", out_path: str | None = None) -> int:
+    """命令行预演（只读）：输出检查项、将执行的官方命令与计划，不修改系统。"""
+    import core
+
+    lines: list[str] = []
+
+    def _log(msg: str, level: str = "info") -> None:
+        lines.append(f"[{level}] {msg}")
+
+    try:
+        res = core.dry_run(log=_log, opts={"route": route})
+        head = f"DRY_RUN: {'OK' if res.get('status') != 'fail' else 'ISSUES'} (route={res['route']}, status={res['status']}, wrote={res['wrote']})"
+        lines.append(head)
+        lines.append("---- 检查项 ----")
+        for it in res["items"]:
+            lines.append(f"  [{it['level']}] {it['title']}：{it['detail']}")
+        lines.append("---- 将执行的命令 ----")
+        for c in res["commands"]:
+            lines.append("  $ " + c)
+        lines.append("---- 计划 ----")
+        for s in res["plan"]:
+            lines.append("  - " + s)
+        summary = [head]
+        _write_report(summary + [""] + lines, out_path)
+        return 0 if res["status"] != "fail" else 2
+    except Exception as exc:
+        _write_report([f"DRY_RUN: ERROR -> {type(exc).__name__}: {exc}"], out_path)
+        return 1
+
+
+def run_resume(out_path: str | None = None) -> int:
+    """命令行续跑入口（由登录任务 40HX OneClick Resume 调用，也可手动运行）。"""
+    import core
+
+    lines: list[str] = []
+
+    def _log(msg: str, level: str = "info") -> None:
+        lines.append(f"[{level}] {msg}")
+
+    try:
+        res = core.oneclick_resume(log=_log)
+        ok = bool(res.get("ok", True))
+        head = f"RESUME: {'OK' if ok else 'FAILED'} skipped={res.get('skipped')} message={res.get('message') or ''}"
+        _write_report([head, ""] + lines, out_path)
+        return 0 if ok else 1
+    except Exception as exc:
+        _write_report([f"RESUME: ERROR -> {type(exc).__name__}: {exc}", ""] + lines, out_path)
+        return 1
 
 
 def _instance_mutex_handle():
@@ -835,6 +1008,25 @@ def main() -> int:
     if argv and argv[0] == "--gen3-report":
         out = argv[1] if len(argv) > 1 else None
         return run_gen3_report(out)
+    if argv and argv[0] == "--dry-run":
+        rest = argv[1:]
+        route = "B"
+        out = None
+        i = 0
+        while i < len(rest):
+            a = rest[i]
+            if a == "--route" and i + 1 < len(rest):
+                route = rest[i + 1].upper()
+                i += 2
+                continue
+            if a.upper() in ("A", "B"):
+                route = a.upper()
+            elif a.lower().endswith(".json") or a.lower().endswith(".txt"):
+                out = a
+            i += 1
+        return run_dry_run(route, out)
+    if argv and argv[0] == "--resume":
+        return run_resume(argv[1] if len(argv) > 1 else None)
     if argv and argv[0] == "--gui-selftest":
         hold = float(argv[1]) if len(argv) > 1 else 1.5
         out = argv[2] if len(argv) > 2 else None

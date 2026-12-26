@@ -1,36 +1,7 @@
 #!/usr/bin/env python3
-"""
-PoC: Patch stock ASUS CMP 40HX (CG161P REV. 2.00, PCI 10DE:1F0B) VBIOS -> V19 / V17 / V16
-for pure-software VBIOS override (ZERO physical SPI flashing!).
-
-Profiles:
-  - v19 (default): Dual-port unlock — J5 Single-Link HDMI 2.0b (4K@60Hz / 2K@120Hz)
-                   + J1 Native DisplayPort 1.4a (TU106 BIT 'd' DP SOR_PLL0/4, PADCTL TX_PU,
-                   and calibrated 120-byte DP voltage-swing / pre-emphasis LEVELS table)
-  - v17          : J5 Single-Link HDMI 2.0b + TU106 TMDS SOR_PLL/IED[0] (pre-DP-fix baseline)
-  - v16          : J5 Pure Single-Link DVI-D (HDMI=0) control baseline
-
-What this script restores in ROM[0], ROM[2], and ROM[3] (preserving all
-internal script pointers, fan/power/memory/voltage tables):
-  1. BIT display root pointers (BIT 'd' DP Info, BIT 'U' IED, Display Scripting)
-  2. GPIO v4.1 HPD entries (GPIO[14]=HPD_A for J5 DVI-D, GPIO[17]=HPD_D for J1 DP, GPIO[18/27])
-  3. DCB 4.1 + Connector table:
-     - DCB[0]/Conn[0]: J1 Pure Native DP on IFP_D (AUX3 / GPIO[17], bypassing DP++ false-positives)
-     - DCB[3]/Conn[3]: J5 Single-Link HDMI-A (0x1361, HDMI=1) on IFP_A (I2C3 / GPIO[14])
-  4. PMU-safe HUBCLK & DISPCLK Clock Domain / Clock Prog / P-State 3.5 curves
-     (eliminating Code 43 and PMU Xid 62)
-  5. Stock-gutted BIT 'U' TMDS SOR_PLL0/2/4, subA (0x61c138), IED[0] IFPA drive
-     current / pre-emphasis / PADCTL, and SOR_SEQ_INST[0..15] values aligned to TU106
-  6. (v19) Stock-gutted DisplayPort BIT 'd' before_lt SOR_PLL0/4 & 0x61c138, ENT[3] (IFP_D)
-     before_spd PADCTL TX_PU, and DP_INFO header[11] + 120-byte LEVELS table aligned to TU106
-
-Safety:
-  - Strictly validates every expected stock byte BEFORE patching (refuses to patch
-    mismatched ROM layouts).
-  - Recomputes and verifies sum8 == 0x00 across all 5 ROM segments.
-  - Output is intended ONLY for OS software VBIOS override (`vbios` REG_BINARY on
-    Windows, or `NvBios=` on Linux nouveau) — DO NOT flash to physical SPI EEPROM.
-"""
+# SPDX-License-Identifier: MIT
+# Adapted from cat3399/cmp40hx-display-unlock 4312b98. See LICENSE.
+"""Prepare a software VBIOS override for ASUS CG161P REV. 2.00. Never flash this image."""
 
 import argparse
 import hashlib
@@ -38,10 +9,17 @@ import struct
 import sys
 from pathlib import Path
 
+FULL_DUMP_LEN = 0xFFA00
 EXPECTED_LEN = 0x4FE00  # 327,168 bytes
 EXPECTED_STOCK_SHA256 = "980b52f4220b63acab1f8d34ef018157c16a293402711a6a98cebf215ea9a7b4"
 EXPECTED_V17_SHA256 = "6cf7c283cc58fcd564076a9f3056d0814d0e6f75c3431ab71ff6cd76ff32643a"
 EXPECTED_V19_SHA256 = "dfe7ed94af32ba160c79ca43cbbfd66d9cb77dbb5741d1772b27299b0f838e84"
+
+OUTPUT_DIGESTS = {
+    "v19": EXPECTED_V19_SHA256,
+    "v17": EXPECTED_V17_SHA256,
+    "v16": "15c774977fb433c501ce1b4a8f67ad6fba7c8b03d62c25fcf1b2afdc123968c3",
+}
 
 ROM_SEGMENTS = [
     ("ROM[0]", 0x00000, 0x0F400),
@@ -69,9 +47,8 @@ TU106_DP_LEVELS_HEX = (
 
 
 def encode_ps6(nom_mhz: int, min_mhz: int, max_mhz: int) -> bytes:
-    assert 0 <= nom_mhz <= 0x3FFF
-    assert 0 <= min_mhz <= 0x3FFF
-    assert 0 <= max_mhz <= 0x3FFF
+    if not all(0 <= value <= 0x3FFF for value in (nom_mhz, min_mhz, max_mhz)):
+        raise ValueError("Clock value out of range")
     packed = (min_mhz & 0x3FFF) | ((max_mhz & 0x3FFF) << 14)
     return struct.pack("<HI", nom_mhz, packed)
 
@@ -79,7 +56,6 @@ def encode_ps6(nom_mhz: int, min_mhz: int, max_mhz: int) -> bytes:
 def fix_sum8(raw: bytearray, start: int, end: int) -> None:
     s = sum(raw[start : end - 1]) & 0xFF
     raw[end - 1] = (256 - s) & 0xFF
-    assert (sum(raw[start:end]) & 0xFF) == 0
 
 
 def patch_bytes(raw: bytearray, edits: list[tuple[int, int, int]], label: str) -> None:
@@ -94,7 +70,8 @@ def patch_bytes(raw: bytearray, edits: list[tuple[int, int, int]], label: str) -
 def patch_block(raw: bytearray, off: int, old_hex: str, new_hex: str, label: str) -> None:
     old_b = bytes.fromhex(old_hex)
     new_b = bytes.fromhex(new_hex)
-    assert len(old_b) == len(new_b)
+    if len(old_b) != len(new_b):
+        raise ValueError(f"[{label}] Block size mismatch")
     if bytes(raw[off : off + len(old_b)]) != old_b:
         raise ValueError(
             f"[{label}] Mismatch at 0x{off:05x}: got {raw[off:off+len(old_b)].hex()}, expected {old_hex}"
@@ -102,13 +79,23 @@ def patch_block(raw: bytearray, off: int, old_hex: str, new_hex: str, label: str
     raw[off : off + len(new_b)] = new_b
 
 
+def stock_image(data: bytes) -> bytes:
+    # The full dump layout contains two identical, sector-aligned Option ROMs.
+    if len(data) == FULL_DUMP_LEN:
+        primary = data[0x28600 : 0x28600 + EXPECTED_LEN]
+        if primary != data[0xA1600 : 0xA1600 + EXPECTED_LEN]:
+            raise ValueError("The two Option ROM copies differ")
+        data = primary
+    if len(data) != EXPECTED_LEN or hashlib.sha256(data).hexdigest() != EXPECTED_STOCK_SHA256:
+        raise ValueError("Expected the reference stock ASUS CMP 40HX VBIOS (327168 bytes) or its full dump")
+    return data
+
+
 def patch_vbios(stock_bytes: bytes, profile: str = "v19") -> bytearray:
     if profile not in ("v16", "v17", "v19"):
         raise ValueError(f"Unsupported profile: {profile}")
 
-    raw = bytearray(stock_bytes)
-    if len(raw) != EXPECTED_LEN:
-        raise ValueError(f"Unexpected VBIOS size {len(raw)} (expected {EXPECTED_LEN} / 0x{EXPECTED_LEN:x})")
+    raw = bytearray(stock_image(stock_bytes))
     if raw[0:2] != b"\x55\xaa":
         raise ValueError("Missing 0x55AA Option ROM signature")
     pcir = struct.unpack_from("<H", raw, 0x18)[0]
@@ -121,9 +108,12 @@ def patch_vbios(stock_bytes: bytes, profile: str = "v19") -> bytearray:
     # -------------------------------------------------------------------------
     # 1. BIT Display Script Root Pointers (ROM[0])
     # -------------------------------------------------------------------------
-    assert raw[0x5231:0x5234] == b"\x20\x0d\x04", "BIT 'd' DP Info signature mismatch"
-    assert raw[0x4F35:0x4F38] == b"\x22\x05\x02", "BIT 'U' IED signature mismatch"
-    assert raw[0x6819:0x681C] == b"\x42\x0d\x02", "Display scripting signature mismatch"
+    if raw[0x5231:0x5234] != b"\x20\x0d\x04":
+        raise ValueError("BIT 'd' DP Info signature mismatch")
+    if raw[0x4F35:0x4F38] != b"\x22\x05\x02":
+        raise ValueError("BIT 'U' IED signature mismatch")
+    if raw[0x6819:0x681C] != b"\x42\x0d\x02":
+        raise ValueError("Display scripting signature mismatch")
     struct.pack_into("<H", raw, 0x03CC, 0x5231)
     raw[0x03CE:0x03D3] = bytes([0x35, 0x4F, 0x00, 0x00, 0x00])
     struct.pack_into("<H", raw, 0x03E1, 0x6819)
@@ -253,8 +243,10 @@ def patch_vbios(stock_bytes: bytes, profile: str = "v19") -> bytearray:
     # 6. PMU-Safe HUBCLK & DISPCLK Curves (ROM[0], ROM[2], ROM[3])
     #    Eliminates 27 MHz stock lock (Code 43) & duplicate-slot PMU Xid 62
     # -------------------------------------------------------------------------
-    assert bytes(raw[0x75B5:0x75C0]) == bytes.fromhex("000b0f1b0000007100ffff"), "Clock Domain HUBCLK mismatch"
-    assert bytes(raw[0x75D6:0x75E1]) == bytes.fromhex("0000041b0000008000ffff"), "Clock Domain DISPCLK mismatch"
+    if bytes(raw[0x75B5:0x75C0]) != bytes.fromhex("000b0f1b0000007100ffff"):
+        raise ValueError("Clock Domain HUBCLK mismatch")
+    if bytes(raw[0x75D6:0x75E1]) != bytes.fromhex("0000041b0000008000ffff"):
+        raise ValueError("Clock Domain DISPCLK mismatch")
     raw[0x75B5:0x75C0] = bytes.fromhex("020c0f170200007100ffff")
     raw[0x75D6:0x75E1] = bytes.fromhex("010104000000008000ffff")
 
@@ -297,6 +289,8 @@ def patch_vbios(stock_bytes: bytes, profile: str = "v19") -> bytearray:
         if c != 0:
             raise RuntimeError(f"{name} checksum verification failed (sum8=0x{c:02x})")
 
+    if hashlib.sha256(raw).hexdigest() != OUTPUT_DIGESTS[profile]:
+        raise ValueError(f"Unexpected {profile} digest, refusing to write output")
     return raw
 
 
@@ -320,28 +314,16 @@ def main() -> int:
     args = ap.parse_args()
 
     profile = "v16" if args.pure_dvid else args.profile
-    stock = args.input.read_bytes()
-    stock_sha = hashlib.sha256(stock).hexdigest()
-    print(f"Input  : {args.input} ({len(stock)} bytes, SHA256={stock_sha})")
-    if stock_sha != EXPECTED_STOCK_SHA256:
-        print("WARNING: Input SHA256 differs from reference ASUS CMP 40HX dump; strict byte assertions will still run.")
-
-    patched = patch_vbios(stock, profile=profile)
-    out_sha = hashlib.sha256(patched).hexdigest()
-    args.output.write_bytes(patched)
-
-    diff_cnt = sum(1 for a, b in zip(stock, patched) if a != b)
-    labels = {
-        "v19": "V19 (J5 HDMI 2.0b + J1 Native DP 1.4a)",
-        "v17": "V17 (J5 HDMI 2.0b)",
-        "v16": "V16 (J5 Pure DVI-D)",
-    }
-    print(f"Output : {args.output} ({len(patched)} bytes, {diff_cnt} bytes patched, {labels[profile]})")
-    print(f"SHA256 : {out_sha}")
-    if profile == "v19" and out_sha == EXPECTED_V19_SHA256:
-        print("VERIFIED: Exact byte-for-byte match with reference proven V19 digest!")
-    elif profile == "v17" and out_sha == EXPECTED_V17_SHA256:
-        print("VERIFIED: Exact byte-for-byte match with reference proven V17 digest!")
+    try:
+        with args.input.open("rb") as file:
+            stock = file.read(FULL_DUMP_LEN + 1)
+        patched = patch_vbios(stock, profile)
+        with args.output.open("xb") as file:
+            file.write(patched)
+    except (OSError, ValueError, RuntimeError) as exc:
+        ap.error(str(exc))
+    print(f"{profile.upper()} software override, {len(patched)} bytes, SHA256={OUTPUT_DIGESTS[profile]}")
+    print("Never flash this image to SPI.")
     return 0
 
 

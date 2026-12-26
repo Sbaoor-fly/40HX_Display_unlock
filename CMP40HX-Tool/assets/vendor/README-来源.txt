@@ -1,139 +1,104 @@
-本目录中的脚本取自以下开源仓库（MIT License 分发），仅做了以下工具化修改：
-1) apply_registry_overrides.ps1、rollback_registry_overrides.ps1（v1.3.0 重写为多设备自适应）：
-     Get-ChildItem -Path $classRoot -ErrorAction Stop
-   改为 -ErrorAction SilentlyContinue，以跳过显示类键下受 ACL 保护、枚举会抛
-   PermissionDenied 的 Properties 子键；并进一步：
-   - apply_registry_overrides.ps1：
-       * 新增 -DevId 'auto'：扫描 VEN_10DE&DEV_(1F0B|1F07|1F06) 显示类键，结合
-         Get-PnpDevice -PresentOnly 在位设备优先选中当前卡；1F06/1F07 仅在带
-         SUBSYS_88041043 或 DriverDesc 含 CMP 40HX 时才视为本卡，避免误伤真 RTX 2070/2060S；
-       * 写入 vbios（校验 0x4FE00 / 55AA / V19 SHA256）与 17 个 RM DWORD
-         （含 RMPcieLinkSpeed=5、EnableGpuFirmware=0 等），删除 RmDisableGsp /
-         RmDisableDisplay / EdidLock 风险键；-ForceConnectJ5 写 DevicesConnected=0x100；
-       * 写入前由 Python 侧导出全部候选键 .reg 备份；脚本回读 vbios SHA 与关键值。
-   - rollback_registry_overrides.ps1：
-       * 目标匹配 1F0B，或 1F06/1F07 且带 SUBSYS_88041043 / CMP 40HX 描述；
-         v1.3.10：真机切到 1F07 后显示类键的 PNPDeviceID 可能为空，单靠描述会漏目标；
-         增加 Enum\PCI 的实机 SUBSYS + Driver→显示类键索引 discovery（等同 core._live_cmp_device_map）；
-       * 删除键列表追加 RMPcieLinkSpeed、EnableGpuFirmware；恢复 AdapterType=1 / EnableMsHybrid=1。
-2) uefi_boot_helper.py：
-   - --cancel-next 在 BootNext 本就不存在时不再报错（直接提示已无 BootNext）；
-   - 新增 --remove-daily：从 BootOrder 移除并删除本工具创建的 40HX 解锁启动项
-     （按 desc='40HX Display Unlock Test' 或路径含 40hx-diag 识别），供“回滚全部改动”使用；
-   - --install-daily 不再写 BootNext（上游原逻辑在写入 BootOrder 后还执行
-     write_var("BootNext", slot)）：部分主板固件会在 BootNext 链式启动后把 Windows
-     Boot Manager 重置回 BootOrder 第一，导致“设为日常后第二次重启仍黑屏”。现仅写
-     BootOrder[0]=解锁槽位并回读校验，同时清除指向本槽位的残留 BootNext（例如之前
-     --arm-oneshot 留下的）。
-3) 新增本地脚本（v1.3.0，均带语法校验，不修改上游脚本）：
-   - linkspeed_guard_run.ps1（v1.3.5）：SYSTEM 登录守护实际脚本；扫描匹配 CMP 40HX 的显示类键
-     （VEN_10DE&DEV_1F0B，或 1F07 / 1F06 且带 SUBSYS_88041043 / DriverDesc 含 CMP 40HX），
-     把缺失或被重置的 RMPcieLinkSpeed 写回 5（DWORD），日志
-     C:\ProgramData\CMP40HX-Unlock\logs\linkspeed_guard.log；不改 vbios / GEN3.CFG / DEVID.CFG。
-   - linkspeed_guard_install.ps1（v1.3.5）：注册/移除计划任务 “40HX RMPcieLinkSpeed Guard”
-     （AtLogOn + 5 秒延迟，SYSTEM，最高权限，动作 powershell.exe -File linkspeed_guard_run.ps1）。
-     v1.3.8 修复注册失败：param 的 [ValidateSet(...)][string]$Action 与局部
-     $action = New-ScheduledTaskAction 在 PowerShell 中大小写不敏感同名，赋值 CIM 对象时抛出
-     “MSFT_TaskExecAction 不是变量 Action 的有效值”；局部变量已改用 $taskAction。
-   - register_gen3_task.ps1：以 PowerShell 直接注册/重写 SYSTEM 登录任务
-     “40HX PCIe Gen3 Bring-up”（AtLogOn + 延迟 15 秒，动作 “40HXInstaller.exe -gen3 -silent”），
-     避免依赖安装器 CLI（v3.1.5 安装器无 -task；v3.1.0 可回退 -task -y）。
-   - gen3_retry_run.ps1：改写自整合包 gen3-retry-run.ps1 的“成功即停”重试包装：
-     每 ~5 秒调用 40HXInstaller.exe -gen3 -silent，最多 20 分钟；
-     检测 C:\ProgramData\40HXUnlock\gen3_status.txt 的 SUCCESS: 或候选安装器日志中的
-     cur=Gen3 / already running at Gen3 / SUCCESS: 即停止；日志写
-     C:\ProgramData\CMP40HX-Unlock\logs\gen3_retry.log。
-     v1.3.5 起每轮先调用内联 Sync-CmpLinkSpeed 把缺失/被重置的 RMPcieLinkSpeed=5 写回全部 CMP 候选键。
-   - gen3_retry_install.ps1：改写自整合包 gen3-retry-install.ps1 的安装/还原器：
-     -Action Install 保留原触发器/账户，仅把任务动作换为 powershell.exe -File gen3_retry_run.ps1；
-     -Action Restore 还原为 “40HXInstaller.exe -gen3 -silent”；均回读校验。
-4) 内置 EFI 与参考补丁（v1.3.0 引入，v1.3.4 起只保留本工具自己构建的三个 EFI，
-   与 release 目录三个 .efi 为同一份）：
-   - efi/40HXUNLK-v3.1.5-allinone-silent-display.efi：477,184 字节，
-     SHA256 7b33f33992cd7671bd578275375cfc810e845e35eb6e9f3087114e7f8ea2e8c9；
-     本地融合构建（v3.1.5 + 7-Gate 合并版 gen3.rs + J5 交权 + 默认静默 + TPC +2 SM + DEVID）。
-   - efi/40HXUNLK-v3.1.0-silent-display.efi：469,504 字节，
-     SHA256 9001e272ed6527b245bb00f7ab9f6eab06a060c3265d4b2333080e11b2ee784f；
-     本机以 Rust 1.100.1 对上游 v3.1.0 + 0001/0002/0003 补丁构建的静默 7-Gate 版本。
-   - efi/40HXUNLK-v3.0.0-7gate-display.efi：480,256 字节，
-     SHA256 769e5665d5f5d4fd923fd36a363c922491a42e64978f29c6ac5f71acc2f8b77b；
-     本机自编译 v3.0.0 + 7-Gate 旧版（带控制台状态码输出，对照 / 排障用）。
-   - cmpunlocker-v3.1.5-display-swapfix.patch：第三方整合包参考差异补丁（80,189 字节），
-     仅供阅读对照，不自动用于构建。
-   第三方整合包原版 EFI（485,376 字节，SHA256 147bcb03…）不再内置；
-   本工具也不附带整合包的 40HXCheck.exe / 40HXUninstaller.exe 等 exe 与 VBIOS/驱动二进制；
-   v1.3.7 起仅内置同款官方 40HXInstaller.exe v3.1.5（见第 6 条），用于部署固定运行组件与
-   注册 Gen3 登录任务（不混用其 “40HX Unlock” 启动项流程）。
-5) v1.3.3 全功能静默版 EFI（全部都能用）：
-   来源：上游 Cyridd/cmpunlocker v3.1.5（MIT）源码 + 第三方整合包 7-Gate 合并版
-   core/src/gen3.rs（SHA256 0b76c0c9…）；本地修改 app/src/gen3.rs 追加 J5 交权
-   4 写（0x0000_d740=0x10e、sp0=d97c、d97c=sp0&!1、d970=0xe3a1、d074=3），
-   app/src/console.rs 将 DISABLED 初值设为 true（默认静默，文件日志不变）并用
-   #[used] 保留 CMPUNLOCKER-GEN3 / REBAR / DEVID: POLICY file= 三个探测标记。
-   产物：assets/vendor/efi/40HXUNLK-v3.1.5-allinone-silent-display.efi（477,184 B，
-   SHA256 7b33f33992cd7671bd578275375cfc810e845e35eb6e9f3087114e7f8ea2e8c9；同时拷贝
-   release/cmp40-unlock-full-v3.1.5-allinone-silent-display.efi）。
-   其余保持上游原样。
+本目录中的脚本与二进制来自以下开源仓库/上游发行包（MIT License 或原作者条款）。
+v1.4.0 起工具同步上游官方 v3.2.0 工具链；旧的自编译 EFI 与旧 PowerShell 覆盖脚本已移除。
 
-  仓库：https://github.com/cat3399/cmp40hx-display-unlock
-  同步提交：4312b98（2026-12-24，"docs+poc: sync J1 native DisplayPort 1.4a breakthrough
-                    (V19, Boot 40-41, high-refresh WIP)"）
-  许可证全文：LICENSE-upstream-cat3399.txt
+===============================================================================
+1) 上游官方 v3.2.0 组件（v1.4.0 内置，目录 v320/）
+===============================================================================
+来源：上游 CMP40HX-Windows-v3.2.0（官方 40HXInstaller / 40HXCheck / 40HXUninstaller 与
+      官方 v3.2.0 FULL EFI、V19 VBIOS、显示工具），参考社区整合包
+      40HX-oneclick-v3.2.0-v3 的打包方式整理为 v320/ 子目录；版权归原作者所有。
 
-文件对应关系：
-  patch_vbios.py                        <- poc/vbios/patch_vbios.py
-    （上游由 patch_vbios_j5_hdmi20.py 更名并升级：默认 V19 = J5 HDMI 2.0b + J1 原生 DP 1.4a；
-      支持 --profile v19 / v17 / v16。本工具按 profile 调用，原样打包未改）
-  apply_registry_overrides.ps1          <- poc/windows/apply_registry_overrides.ps1
-  rollback_registry_overrides.ps1       <- poc/windows/rollback_registry_overrides.ps1
-  verify_display_state.py               <- poc/windows/verify_display_state.py
-    （上游新增 OUTPUT_TECH_NAMES：HDMI=5 / DVI=4 / DP_EXT=10 / DP_EMB=11 等接口标识输出）
-  uefi_boot_helper.py                   <- poc/uefi-boot/uefi_boot_helper.py
-  cmpunlocker-v3.0.0-pdisp-7gate.patch  <- poc/uefi/cmpunlocker-v3.0.0-pdisp-7gate.patch
-    （该补丁作用于上游 https://github.com/Cyridd/cmpunlocker v3.0.0 / 00051c8，
-      仅在用户主动点击“打补丁并构建 EFI”且源码为 v3.0.0 时使用）
+  v320/40HXInstaller.exe
+    8,244,736 字节
+    SHA256 333d8259caf204b75ada3459468eeb107f8e7082cbec4b2626d03e4030122707
+    官方 v3.2.0 安装器：-y -silent -lang zh（部署 FULL EFI 到 \EFI\40HX\40HXUNLK.EFI 与
+    \EFI\Boot\bootx64.efi，原文件备份 bootx64.efi.40hx.bak，注册启动项 “40HX Unlock”）；
+    -gen3-enable / -gen3 / -rebar；-devid-swap / -nodevid-swap；
+    -display-enable / -display-enable-swap <V19> / -display-disable / -display-status。
+  v320/40HXCheck.exe
+    4,067,328 字节
+    SHA256 c36291f5b21e721b63058f23d8427afc0dcd0aa557e0f8b3528d57a6f640b62d
+    只读状态检查器（工具在 verify_all 中按需调用 -json）。
+  v320/40HXUninstaller.exe
+    3,788,288 字节
+    SHA256 50c8dc3f847e57b470105a7ea04bd057d81d6711bed7fcd8c290c31def173e76
+    官方卸载器（-y -silent）：移除部署的 EFI、启动项并恢复 bootx64.efi 备份。
+  v320/efi/40HXUNLK-v3.2.0-full.efi
+    513,024 字节
+    SHA256 f2fb02a6e8f8683e5709b4c92725b58cfda77d0dbf41825b89f59fe0c2e31c2f
+    上游官方 v3.2.0 FULL EFI（算力 / RT / PCIe Gen3 / ASUS 显示解锁 / DEVID 切换）；
+    取代 v1.3.x 自编译的 v3.1.5 / v3.1.0 / v3.0.0 EFI，是 v1.4.0 唯一内置并用于部署的 EFI。
+  v320/v19/cmp40hx_v19.bin
+    327,168 字节
+    SHA256 dfe7ed94af32ba160c79ca43cbbfd66d9cb77dbb5741d1772b27299b0f838e84
+    上游 V19 原版 VBIOS 镜像（J5 HDMI 2.0b + J1 原生 DP 1.4a）；由官方 -display-enable 写入，
+    工具可再就地打“高刷显存恒频补丁”（12 字节 + ROM[3] 校验和，打完后 SHA256
+    3f9435842bc75e8aaa243b75a7258d61c7b392f77d865c9c9bddd2842aa83a7a；幂等、可逆）。
+  v320/display/patch_vbios.py
+    15,911 字节
+    SHA256 08fbdcd6d41a84c68caff2ae55969987596fbdcafa34603f94b6755a598283f8
+    上游显示工具：由原始 VBIOS 生成 V19（v19/v17/v16 档位）。
+  v320/display/verify_display_state.py
+    15,429 字节
+    SHA256 963ca0a14bdbf662e07162eab54fc3cbae3122f14230c29bb587940be5627daf
+    上游显示状态验证脚本（只读）。
+  v320/display/LICENSE
+    1,102 字节
+    SHA256 574d5e4120de24bd5c1ad08354152072955500c7ca1ecbef163b821de18624dd
+    上游显示工具许可文本。
+  v320/README-upstream-v320.md
+    21,726 字节
+    SHA256 38ac70a3b688c668589e888a68bfa0037a1fc6f352809190c54cd468a86c87ea
+    上游 v3.2.0 使用说明（整合包原版，仅作参考，与 assets/docs/09 同源）。
+  v320/修复指南-upstream-v320.md
+    38,932 字节
+    SHA256 b07c1f7387347269db16380cd450c1fb1490a33d28eed06eba155e429f92540f
+    上游 v3.2.0 修复指南（整合包原版，与 assets/docs/08 同源）。
 
-  register_gen3_task.ps1 / gen3_retry_run.ps1 / gen3_retry_install.ps1
-  linkspeed_guard_run.ps1 / linkspeed_guard_install.ps1
-    （v1.3.0 / v1.3.5 本地实现或改写自第三方整合包脚本，见上文第 3 条）
-  efi/40HXUNLK-v3.1.5-allinone-silent-display.efi
-    （全功能静默版，见上文第 4、5 条）
-  efi/40HXUNLK-v3.1.0-silent-display.efi、efi/40HXUNLK-v3.0.0-7gate-display.efi
-    （v3.1.0 静默版 / v3.0.0 旧版，见上文第 4 条）
-  cmpunlocker-v3.1.5-display-swapfix.patch
-    （整合包参考补丁，不自动构建使用）
-  40HXInstaller-v3.1.5.exe
-    （内置官方安装器 v3.1.5，见上文第 6 条）
+  说明：v1.4.0 不再内置旧的 40HXInstaller-v3.1.5.exe、旧 efi/ 目录（三个自编译 EFI）以及
+  旧的 patch_vbios.py / verify_display_state.py 顶层副本；全部改由 v320/ 提供。
+  工具不会自动下载 NVIDIA 官方驱动（方案 A 需要 621.40 或 621.47），由用户手动放入
+  C:\ProgramData\40HXUnlock\driver\ 或程序目录 drivers\。
 
-  以下三个补丁来自社区包 40HX-Silent-Boot-v3.1.0 的 source/ 目录
-  （作用于上游 Cyridd/cmpunlocker v3.1.0，上游为 MIT；仅随附补丁文本，
-    未附带该社区包的任何 exe / EFI / VBIOS 二进制）：
-  cmpunlocker-v3.1.0-0001-asset-staging.patch
-    上游 v3.1.0 在 Windows 受限令牌下 prepare_assets.py 的 tempfile 私有 DACL
-    可能导致暂存失败；改为在 OUT_DIR 下建普通暂存目录并用 os.replace 原子发布，
-    不改变任何输入或参与哈希的字节。
-  cmpunlocker-v3.1.0-0002-silent-console.patch
-    给 app 增加 cargo feature `silent-console`：console::DISABLED 静态初值为 true，
-    不依赖固件传入 --quiet/--no-console 即全程无 UEFI 控制台输出；同时保留官方
-    40HXInstaller.exe -rebar / -gen3-enable 探测用的两个 #[used] 策略标记字节
-    （CMPUNLOCKER-GEN3 / CMPUNLOCKER-REBAR），文件日志 \EFI\40HX\LOGS 不变。
-    本工具构建 v3.1.0 时在 build_installer_efi.sh 基础上追加
-    `--features unlock,silent-console`（生成临时脚本，不改上游脚本）。
-   cmpunlocker-v3.1.0-0003-display-7gate.patch
-    新版 7-Gate 显示解锁（PDISP / DispPLL / 66-write UPHY / SW_SYS_CAP）并新增
-    J5 显示交权 4 行：GPIO[14]→AUX0 路由、AUX0 hybrid pad 上电 MODE=I2C、
-    释放 I2C3_OVR（app/src/gen3.rs，使纯显示镜像同时覆盖 J5 与 J1）。
-6) 内置官方 40HXInstaller.exe v3.1.5（v1.3.7）：
-   来源：第三方整合包 40hx解锁整合(2070,DP,官驱)测试版v2 同款官方 40HXInstaller.exe
-   （基于官方 40HX-Windows-v3.1.5 r2 / Cyridd/cmpunlocker v3.1.5 Windows 工具源码，
-   MIT License，Copyright (c) 2026 Cyridd；整合包增加了显示解锁与 DEVID 切换支持）。
-   文件：40HXInstaller-v3.1.5.exe，7,675,392 字节，
-   SHA256 78e9b034c134d99f434c4f802e3ff82f6e76d6a451a4985995ce90ac52fe6295；
-   特征：含 -gen3-enable / -devid-swap / DEVID.CFG（可识别 1F0B / 1F07 / 1F06）。
-   用途：仅复制到固定目录注册 Gen3 登录任务（-gen3）；工具启动时校验大小 / SHA256 / 版本，
-   校验失败则不使用。release/40HXInstaller.exe 为同一文件的独立副本。
+===============================================================================
+2) 上游 PoC 脚本与补丁（沿用自 v1.3.x）
+===============================================================================
+来源：https://github.com/cat3399/cmp40hx-display-unlock （MIT）
+      同步提交 4312b98（2026-12-24，V19 / J1 原生 DP 1.4a 与高刷 WIP）
+      许可证全文：LICENSE-upstream-cat3399.txt
+      上游项目：https://github.com/Cyridd/cmpunlocker （MIT；v3.0.0 / v3.1.0 源码）
 
-assets/docs/ 下的 01–07 文档同步自上游 docs/ 目录（原样，仅作阅读参考）。
+  uefi_boot_helper.py（本地增强）：
+    - --cancel-next 在 BootNext 不存在时不报错；
+    - 新增 --remove-daily：从 BootOrder 移除并删除 40HX 解锁启动项；
+    - --install-daily 不再写 BootNext（只写 BootOrder[0] 并回读），避免部分主板重置；
+    - v1.4.0 起工具的一键流程改用官方 40HXInstaller 注册 “40HX Unlock” 启动项，
+      uefi_boot_helper.py 仅保留给旧启动项清理/兼容路径使用。
+  cmpunlocker-v3.0.0-pdisp-7gate.patch / cmpunlocker-v3.1.0-0001..0003 /
+  cmpunlocker-v3.1.5-display-swapfix.patch：
+    源码构建参考补丁（v1.4.0 起不用于部署，仅保留供“从源码构建 EFI”高级入口与对照阅读）。
 
-除内置官方 40HXInstaller.exe v3.1.5 外，本工具不包含任何 NVIDIA / ASUS 专有二进制文件
-（VBIOS、微码、驱动等）。
+===============================================================================
+3) 本地脚本（PowerShell，位于本目录）
+===============================================================================
+  register_resume_task.ps1（v1.4.0 新增）：
+    注册/移除登录任务 “40HX OneClick Resume”（AtLogOn + 25 秒延迟，调用当前程序
+    --resume）；局部变量使用 $taskAction，避免与 Action 参数同名冲突。
+  register_gen3_task.ps1：
+    以 PowerShell 直接注册/重写 SYSTEM 登录任务 “40HX PCIe Gen3 Bring-up”
+    （AtLogOn + 15 秒，动作 “40HXInstaller.exe -gen3 -silent”）。
+  gen3_retry_run.ps1 / gen3_retry_install.ps1：
+    “成功即停”重试包装：每 ~5 秒调用 -gen3 -silent，最多 20 分钟；每轮先写回缺失/被重置的
+    RMPcieLinkSpeed=5；日志 C:\ProgramData\CMP40HX-Unlock\logs\gen3_retry.log。
+  linkspeed_guard_run.ps1 / linkspeed_guard_install.ps1：
+    RMPcieLinkSpeed 登录守护（AtLogOn + 5 秒，SYSTEM），日志
+    C:\ProgramData\CMP40HX-Unlock\logs\linkspeed_guard.log。
+
+===============================================================================
+4) 文档（assets/docs/）
+===============================================================================
+  01–07：同步自上游 docs/ 的说明与取证文档（原样，仅作阅读参考）；
+  08-上游v3.2.0-修复指南.md、09-上游v3.2.0-说明.md：上游 v3.2.0 整合包文档副本。
+
+除上述上游官方 v3.2.0 组件外，本工具不包含任何 NVIDIA / ASUS 专有驱动文件；
+VBIOS/驱动二进制不随仓库分发，请使用自己显卡导出的文件与 NVIDIA 官方驱动安装包。

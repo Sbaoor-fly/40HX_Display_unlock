@@ -1,7 +1,8 @@
 # CMP40HX 显示输出解锁工具
 
 面向 **ASUS CMP 40HX**（TU106，`10DE:1F0B`，J5 DVI-D + J1 原生 DisplayPort）的纯软件显示输出解锁与 Gen3 调优工具集：
-不刷写显卡 SPI、不改驱动文件，通过 VBIOS 软件覆盖、注册表覆盖、UEFI 解锁 EFI 与一次性/日常启动项完成解锁出图。
+不刷写显卡 SPI、不改驱动文件，使用上游官方 **v3.2.0** 工具链（官方 FULL EFI + `40HXInstaller.exe` 显示栈 + V19）
+完成解锁出图，并可选高刷显存恒频修复、电源保护、三级校验与一键续跑/自动回滚。当前版本 **v1.4.0**。
 
 > 详细原理、使用步骤、命令行参数与完整变更记录见 **[CMP40HX-Tool/README.md](CMP40HX-Tool/README.md)**；
 > 面向最终用户的图文式说明见 [`CMP40HX-Tool/assets/使用说明.txt`](CMP40HX-Tool/assets/使用说明.txt)。
@@ -11,7 +12,7 @@
 | 路径 | 说明 |
 | --- | --- |
 | `CMP40HX-Tool/src/` | 工具源码：`core.py` 核心逻辑、`app.py` Tkinter 界面、`main.py` 入口/命令行/自检 |
-| `CMP40HX-Tool/assets/` | 内置 EFI 镜像、官方 `40HXInstaller.exe`、上游补丁与脚本、取证文档、图标与使用说明 |
+| `CMP40HX-Tool/assets/` | 内置上游官方 v3.2.0 组件（`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe`、官方 FULL EFI、V19 VBIOS、显示工具）、本地脚本、取证文档、图标与使用说明 |
 | `CMP40HX-Tool/build.py` | 打包单文件 `CMP40HX_DisplayUnlock_Tool.exe`（PyInstaller） |
 | `CMP40HX-Reset-All.py` + `一键还原所有设定.cmd` | 独立的一键还原脚本（回滚注册表 / ESP / 启动项 / Gen3 调优） |
 | `CMP40HX-Tool/build_reset.py` | 把一键还原脚本打包为独立 `CMP40HX_Reset_All.exe` |
@@ -24,11 +25,16 @@
 1. 从 GitHub **Releases** 下载 `CMP40HX_DisplayUnlock_Tool.exe`（或按下方步骤自行构建），右键 **以管理员身份运行**。
 2. 在“**1 · 准备**”页：
    - 选择 GPU-Z 导出的本卡原始 VBIOS（327,168 字节 `.rom`/`.bin`；也支持带 IFR 头的整卡转储）；
-   - 生成补丁 VBIOS（V19 双口 / V17 J5 HDMI / V16 纯 DVI-D）；
-   - 选择内置 EFI（默认 v3.1.5 全功能静默版）或自备 `.efi`。
-3. 在“**2 · 写入并试跑**”页执行“**一键执行**”，按提示重启并验证出图；
-   确认稳定后可在“**3 · 验证与文档**”页运行显示状态验证。
-4. 需要完全恢复时使用“**回滚全部改动**”，或使用独立的一键还原工具。
+   - ③ 卡点“**v3.2.0 全功能（官方 FULL，推荐）**”选用内置上游官方 FULL EFI（唯一内置版本，v1.4.0 起不再使用自编译 EFI）。
+3. 在“**2 · 写入并试跑**”页的一键卡片选择驱动路线（**方案 B** 保留现有魔改驱动 1F0B；**方案 A** 切官方驱动 1F07/1F06），
+   按需勾选“高刷闪屏修复（显存恒频）”与“重启后自动续跑”；
+   可先点“**预演（只读，不写入）**”查看将执行的步骤（命令行 `--dry-run B`）；
+   再点“**▶ 一键执行（含永久解锁）**”，按提示重启并在登录后等待续跑完成。
+   > 方案 A 需要 NVIDIA 官方 621.40 / 621.47 驱动安装包；本工具**不会自动下载**，请手动放到
+   > `C://ProgramData//40HXUnlock//driver//` 或程序目录的 `drivers\`。
+4. 在“**3 · 验证与文档**”页运行“**显示状态验证 · 三级校验**”，可“**导出 JSON**”
+   （默认保存 `C://ProgramData//40HXUnlock//oneclick//last-verify.json`）。
+5. 需要完全恢复时使用“**回滚全部改动**”，或使用独立的一键还原工具。
 
 > ⚠ 解锁基于 UEFI 启动期的易失性状态，首次操作前请备份 ESP，并准备核显 / 远程桌面 / Windows 恢复 U 盘；
 > 详细风险提示见程序启动时的“风险提示 · 操作前必读”弹窗。
@@ -50,6 +56,7 @@ python CMP40HX-Tool/build_reset.py
 ```bash
 python CMP40HX-Tool/src/main.py --selftest
 python CMP40HX-Tool/src/main.py --gui-selftest 2.5
+python CMP40HX-Tool/src/main.py --dry-run B dry-b.txt
 ```
 
 ## 发布新版本（GitHub Actions）
@@ -57,8 +64,8 @@ python CMP40HX-Tool/src/main.py --gui-selftest 2.5
 推送到 `main` 不会触发构建；**推送任意 tag 会自动构建并发布 Release**（[`.github/workflows/release.yml`](.github/workflows/release.yml)）：
 
 ```bash
-git tag -a v1.3.16 -m "v1.3.16"
-git push origin v1.3.16
+git tag -a v1.4.0 -m "v1.4.0"
+git push origin v1.4.0
 ```
 
 工作流在 `windows-latest` 上执行：源码编译检查 → 源码自检 → 打包 `CMP40HX_DisplayUnlock_Tool.exe` → 打包 `CMP40HX_Reset_All.exe` → 成品 exe 自检 → 生成 `SHA256SUMS.txt` → 发布到该 tag 对应的 GitHub Release（附带产物 Artifact，也可在 Actions 里手动 `workflow_dispatch` 只构建不发布）。
@@ -68,5 +75,7 @@ git push origin v1.3.16
 - 解锁脚本与 UEFI 补丁思路来自 [cat3399/cmp40hx-display-unlock](https://github.com/cat3399/cmp40hx-display-unlock)（MIT）
   与 [Cyridd/cmpunlocker](https://github.com/Cyridd/cmpunlocker)（MIT），
   随附脚本的许可文本见 `CMP40HX-Tool/assets/vendor/LICENSE-upstream-cat3399.txt`。
-- 内置的官方 `40HXInstaller.exe` 与 EFI 镜像仅用于本工具的一键流程，版权归其原作者所有。
-- 本仓库中的原始 VBIOS 转储与个人备份不随仓库分发，请使用自己显卡导出的文件。
+- 上游官方 v3.2.0 组件（`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe`、官方 FULL EFI、
+  V19 VBIOS 镜像与显示工具）仅用于本工具的一键流程，版权归其原作者所有；来源与 SHA256 见
+  `CMP40HX-Tool/assets/vendor/README-来源.txt`。社区整合包参考：`40HX-oneclick-v3.2.0-v3`。
+- 本仓库中的原始 VBIOS 转储、驱动安装包与个人备份不随仓库分发，请使用自己显卡导出的文件。
