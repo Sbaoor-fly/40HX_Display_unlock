@@ -52,6 +52,17 @@ python CMP40HX-Tool/src/main.py --selftest
 python CMP40HX-Tool/src/main.py --gui-selftest 2.5
 ```
 
+## 发布新版本（GitHub Actions）
+
+推送到 `main` 不会触发构建；**推送任意 tag 会自动构建并发布 Release**（[`.github/workflows/release.yml`](.github/workflows/release.yml)）：
+
+```bash
+git tag -a v1.3.16 -m "v1.3.16"
+git push origin v1.3.16
+```
+
+工作流在 `windows-latest` 上执行：源码编译检查 → 源码自检 → 打包 `CMP40HX_DisplayUnlock_Tool.exe` → 打包 `CMP40HX_Reset_All.exe` → 成品 exe 自检 → 生成 `SHA256SUMS.txt` → 发布到该 tag 对应的 GitHub Release（附带产物 Artifact，也可在 Actions 里手动 `workflow_dispatch` 只构建不发布）。
+
 ## 致谢与许可
 
 - 解锁脚本与 UEFI 补丁思路来自 [cat3399/cmp40hx-display-unlock](https://github.com/cat3399/cmp40hx-display-unlock)（MIT）
