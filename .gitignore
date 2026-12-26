@@ -1,0 +1,43 @@
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# PyInstaller build outputs
+dist/
+build/
+CMP40HX-Tool/dist/
+CMP40HX-Tool/build/
+CMP40HX-Tool/release/
+CMP40HX_Reset_All.exe
+CMP40HX_DisplayUnlock_Tool.exe
+
+# Local / personal data (upstream clones, backups, registry exports, logs)
+.workbuddy/
+_src/
+reset-backups/
+2026-12-24-19-28-04/
+*.log
+config.json
+last-apply.json
+reset-result.json
+
+# Proprietary VBIOS dump (use your own GPU-Z dump with the tool)
+*.rom
+TU106(40hx).rom
+
+# Design / editor side files
+*.miora
+卡通显卡显示器图标设计-1024x1024.png
+
+# Local-only diagnostic helper scripts (reference `.workbuddy/` scratch files)
+diag_check.cmd
+诊断-启动项只读检查.cmd
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/

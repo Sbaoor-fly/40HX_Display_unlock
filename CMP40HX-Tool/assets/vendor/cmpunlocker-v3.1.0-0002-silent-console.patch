@@ -1,0 +1,42 @@
+--- a/windows/efi-rust/app/Cargo.toml
++++ b/windows/efi-rust/app/Cargo.toml
+@@ -10,6 +10,10 @@
+ [features]
+ unlock = ["dep:uefi-raw"]
+ gen2-experiment = ["unlock"]
++# Product-build option: start with firmware console output disabled, without
++# depending on firmware passing --quiet/--no-console to the image. File logs
++# and all hardware/unlock behavior are unchanged.
++silent-console = []
+ 
+ [dependencies]
+ cmp40-efi-core = { path = "../core" }
+--- a/windows/efi-rust/app/src/console.rs
++++ b/windows/efi-rust/app/src/console.rs
+@@ -9,7 +9,26 @@
+ use core::sync::atomic::{AtomicBool, Ordering};
+ use uefi::{proto::console::text::Output, table};
+ 
++// The silent product build starts disabled so that even an early message
++// cannot reach firmware stdout before load options are inspected. Normal
++// builds keep the upstream opt-in --quiet / --no-console behavior.
++#[cfg(feature = "silent-console")]
++static DISABLED: AtomicBool = AtomicBool::new(true);
++#[cfg(not(feature = "silent-console"))]
+ static DISABLED: AtomicBool = AtomicBool::new(false);
++
++// The upstream installer probes EFI images for these two ASCII markers to
++// confirm that the ESP GEN3.CFG / REBAR.CFG readers are present. With the
++// silent feature the optimizer removes the console-only format calls (and
++// their literals) because they can never execute. Keep the marker bytes as
++// non-executed metadata so the silent image stays compatible with the
++// unmodified 40HXInstaller.exe -rebar / -gen3-enable verification.
++#[cfg(feature = "silent-console")]
++#[used]
++static GEN3_POLICY_MARKER: [u8; 30] = *b"CMPUNLOCKER-GEN3: POLICY file=";
++#[cfg(feature = "silent-console")]
++#[used]
++static REBAR_POLICY_MARKER: [u8; 31] = *b"CMPUNLOCKER-REBAR: POLICY file=";
+ 
+ /// Disable all UEFI console writes for the rest of this image execution
+ /// (for example when `--quiet` / `--no-console` is passed on headless hosts).

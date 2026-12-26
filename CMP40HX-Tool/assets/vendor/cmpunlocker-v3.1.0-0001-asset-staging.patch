@@ -1,0 +1,28 @@
+--- a/windows/efi-rust/app/prepare_assets.py
++++ b/windows/efi-rust/app/prepare_assets.py
+@@ -52,13 +52,18 @@
+     manifest["booter_runtime"] = {"bytes": len(patched), "sha256": hashlib.sha256(patched).hexdigest()}
+     output.mkdir(parents=True, exist_ok=True)
+     # Validate every input and derived control before publishing any asset.
+-    with tempfile.TemporaryDirectory(prefix="assets-", dir=output) as temporary:
+-        staging = Path(temporary)
+-        for name, blob in blobs.items():
+-            (staging / name).write_bytes(blob)
+-        (staging / "assets.json").write_text(json.dumps(manifest, indent=2) + "\n")
+-        for name in [*blobs, "assets.json"]:
+-            os.replace(staging / name, output / name)
++    # Build on Windows under a restricted token: tempfile.mkdtemp's private
++    # DACL can deny file creation. A normal staging directory in OUT_DIR has
++    # the same atomic os.replace publication without changing the inputs or
++    # any bytes that are hashed into the EFI image.
++    staging = output / f"assets-staging-{os.getpid()}"
++    staging.mkdir(exist_ok=True)
++    for name, blob in blobs.items():
++        (staging / name).write_bytes(blob)
++    (staging / "assets.json").write_text(json.dumps(manifest, indent=2) + "\n")
++    for name in [*blobs, "assets.json"]:
++        os.replace(staging / name, output / name)
++    staging.rmdir()
+     return manifest
+ 
+ 
