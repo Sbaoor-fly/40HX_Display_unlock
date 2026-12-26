@@ -1,0 +1,106 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Windows EXEs
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (with tkinter)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+
+      - name: Install PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller
+
+      - name: Syntax check
+        shell: pwsh
+        run: python -m py_compile src/core.py src/app.py src/main.py
+        working-directory: CMP40HX-Tool
+
+      - name: Self-test (source)
+        shell: pwsh
+        run: python src/main.py --selftest
+        working-directory: CMP40HX-Tool
+
+      - name: Build main tool (CMP40HX_DisplayUnlock_Tool.exe)
+        shell: pwsh
+        run: python build.py
+        working-directory: CMP40HX-Tool
+
+      - name: Build reset tool (CMP40HX_Reset_All.exe)
+        shell: pwsh
+        run: python CMP40HX-Tool/build_reset.py
+
+      - name: Self-test (built exe)
+        shell: pwsh
+        run: |
+          & "CMP40HX-Tool/release/CMP40HX_DisplayUnlock_Tool.exe" --selftest "$env:RUNNER_TEMP\selftest.txt"
+          $code = $LASTEXITCODE
+          Get-Content -LiteralPath "$env:RUNNER_TEMP\selftest.txt"
+          if ($code -ne 0) { throw "built exe selftest failed (exit $code)" }
+
+      - name: Collect release assets and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = "release-assets"
+          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          Copy-Item -LiteralPath "CMP40HX-Tool/release/CMP40HX_DisplayUnlock_Tool.exe" -Destination $dist
+          Copy-Item -LiteralPath "CMP40HX-Tool/release/使用说明.txt" -Destination $dist
+          Copy-Item -LiteralPath "CMP40HX_Reset_All.exe" -Destination $dist
+          Copy-Item -LiteralPath "一键还原使用说明.md" -Destination $dist
+
+          $enc = New-Object System.Text.UTF8Encoding($false)
+          $lines = Get-ChildItem -LiteralPath $dist -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower()
+            "{0}  {1}" -f $hash, $_.Name
+          }
+          [System.IO.File]::WriteAllLines((Join-Path (Get-Location) "$dist/SHA256SUMS.txt"), $lines, $enc)
+
+          Get-ChildItem -LiteralPath $dist | Format-Table Name, Length -AutoSize
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cmp40hx-release-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "CMP 40HX 显示解锁工具 ${{ github.ref_name }}"
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/CMP40HX_DisplayUnlock_Tool.exe
+            release-assets/使用说明.txt
+            release-assets/CMP40HX_Reset_All.exe
+            release-assets/一键还原使用说明.md
+            release-assets/SHA256SUMS.txt
