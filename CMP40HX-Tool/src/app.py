@@ -69,12 +69,16 @@ DEFAULT_FORCE_J5 = False
 # v1.3.15：Gen3 与“电源计划”拆开：Gen3 优化默认勾选；切换高性能电源计划单独一项且默认不勾选。
 DEFAULT_GEN3_IN_ONECLICK = True
 DEFAULT_POWER_PLAN = False
-# v1.4.0 一键流程默认项：高刷恒频修复默认开；重启后自动续跑默认开；驱动路线默认 B（保留现有魔改驱动）。
+# v1.4.0 一键流程默认项：高刷恒频修复默认开；重启后自动续跑默认开。
 DEFAULT_STRIPE_FIX = True
-DEFAULT_DRIVER_ROUTE = "B"
 DEFAULT_RESUME = True
-# 配置迁移版本：<2 的旧 config.json 按新默认处理 Gen3 / 电源计划；<3 的旧配置里 efi_builtin=allinone 迁移为 v320。
-CFG_VERSION = 3
+# v1.4.4 一键流程默认项：默认勾选“2070 / 2060S 模式”（方案 A + DEVID.CFG=1，官方驱动）；
+# 驱动包缺失时启动 / 切换 / 执行一键都会弹窗提醒。
+DEFAULT_DRIVER_ROUTE = "A"
+DEFAULT_DEVID_SWAP = True
+# 配置迁移版本：<2 的旧 config.json 按新默认处理 Gen3 / 电源计划；<3 的旧配置里 efi_builtin=allinone 迁移为 v320；
+# <4 的旧配置默认切到 2070 / 2060S 模式（方案 A + DEVID 开）。
+CFG_VERSION = 4
 
 DEV_SHORT_LABELS = {
     "1f0b": "1F0B（原生）",
@@ -125,6 +129,7 @@ class App(tk.Tk):
         super().__init__()
         self._startup_popup = bool(startup_popup)
         self._risk_win = None
+        self._driver_reminder_shown = False
         self._installer_info: dict | None = None
         self._devid_state: str | None = None
         self.font = self._pick_font()
@@ -167,7 +172,7 @@ class App(tk.Tk):
         self.gen3_in_oneclick = tk.BooleanVar(value=DEFAULT_GEN3_IN_ONECLICK)
         self.apply_power_plan = tk.BooleanVar(value=DEFAULT_POWER_PLAN)
         self.enable_rebar = tk.BooleanVar(value=False)
-        self.devid_swap = tk.BooleanVar(value=False)
+        self.devid_swap = tk.BooleanVar(value=DEFAULT_DEVID_SWAP)
         self.stripe_fix = tk.BooleanVar(value=DEFAULT_STRIPE_FIX)
         self.resume_after_reboot = tk.BooleanVar(value=DEFAULT_RESUME)
         self.driver_route = tk.StringVar(value=DEFAULT_DRIVER_ROUTE)
@@ -243,15 +248,21 @@ class App(tk.Tk):
         # （Gen3 勾选、电源计划不勾选），避免旧 config 的 gen3_in_oneclick=false 误关 Gen3。
         if "enable_rebar" in c:
             self.enable_rebar.set(bool(c.get("enable_rebar")))
-        if c.get("devid_swap"):
-            self.devid_swap.set(True)
-        # v1.4.0 新选项：旧配置没有这些键时保持默认（高刷修复开 / 续跑开 / 驱动路线 B）
+        # v1.4.0 新选项：旧配置没有这些键时保持默认（高刷修复开 / 续跑开）
         if "stripe_fix" in c:
             self.stripe_fix.set(bool(c.get("stripe_fix")))
         if "resume_after_reboot" in c:
             self.resume_after_reboot.set(bool(c.get("resume_after_reboot")))
-        if str(c.get("driver_route") or "").upper() in ("A", "B"):
-            self.driver_route.set(str(c.get("driver_route")).upper())
+        # v1.4.4：默认勾选“2070 / 2060S 模式”（方案 A + DEVID.CFG=1）；<4 的旧配置统一迁移到新默认，
+        # 之后用户手动改过并保存（cfg_version=4）则按保存值。
+        if cfg_ver >= CFG_VERSION:
+            if "devid_swap" in c:
+                self.devid_swap.set(bool(c.get("devid_swap")))
+            if str(c.get("driver_route") or "").upper() in ("A", "B"):
+                self.driver_route.set(str(c.get("driver_route")).upper())
+        else:
+            self.devid_swap.set(DEFAULT_DEVID_SWAP)
+            self.driver_route.set(DEFAULT_DRIVER_ROUTE)
         if c.get("driver_exe"):
             self.driver_exe.set(c["driver_exe"])
         if c.get("installer_exe") and Path(c["installer_exe"]).is_file():
@@ -1268,6 +1279,8 @@ class App(tk.Tk):
     def _on_devid_toggle(self) -> None:
         self._refresh_devid_hint()
         self._save_cfg()
+        if self.devid_swap.get():
+            self.after(60, self._remind_driver_if_missing)
 
     def _pick_installer(self) -> None:
         p = filedialog.askopenfilename(
@@ -1376,13 +1389,19 @@ class App(tk.Tk):
             self._save_cfg()
 
     def _on_driver_route_change(self) -> None:
+        route = (self.driver_route.get() or DEFAULT_DRIVER_ROUTE).upper()
+        # 驱动路线与“2070 / 2060S 模式”保持一致：方案 A ⇔ DEVID 开，方案 B ⇔ 原生 1F0B。
+        self.devid_swap.set(route == "A")
         self._refresh_driver_hint()
+        self._refresh_devid_hint()
         self._save_cfg()
+        if route == "A":
+            self.after(60, self._remind_driver_if_missing)
 
     def _refresh_driver_hint(self, log: bool = False) -> None:
         if not hasattr(self, "lbl_driver"):
             return
-        route = (self.driver_route.get() or "B").upper()
+        route = (self.driver_route.get() or DEFAULT_DRIVER_ROUTE).upper()
         if route == "A":
             raw = self.driver_exe.get().strip()
             drv = None
@@ -1417,6 +1436,67 @@ class App(tk.Tk):
                 text="方案 B：保留当前已安装的 1F0B 魔改驱动（如 RainCandy），无需驱动包，也不会重装驱动。",
                 fg="#1e40af",
             )
+
+    def _driver_package(self):
+        """当前可用的官方驱动安装包（显式路径或约定目录）；没有返回 None。"""
+        try:
+            return core.find_driver_package(self.driver_exe.get().strip() or None)
+        except Exception:
+            return None
+
+    def _official_driver_already_bound(self) -> bool:
+        """1F07 / 1F06 是否已由 NVIDIA 官方驱动接管（此时不再强制要求本地驱动包）。"""
+        try:
+            bound = core._official_driver_bound()
+            devs = [g.get("dev") for g in core.live_cmp_device_map()]
+            return bound is not None and any(d in ("1f07", "1f06") for d in devs)
+        except Exception:
+            return False
+
+    def _2070_driver_missing(self) -> bool:
+        if self._driver_package() is not None:
+            return False
+        return not self._official_driver_already_bound()
+
+    def _driver_missing_message(self) -> tuple[str, str]:
+        raw = self.driver_exe.get().strip()
+        title = "缺少 NVIDIA 官方驱动安装包"
+        lines = [
+            "当前已勾选“2070 / 2060S 模式”，需要 NVIDIA 官方未修改驱动（621.40 或 621.47）。",
+            "",
+        ]
+        if raw:
+            lines.append(f"当前“驱动包”路径没有找到可用的驱动安装包：{raw}")
+        else:
+            lines.append("尚未放入 NVIDIA 官方驱动安装包。")
+        lines.extend(
+            [
+                "",
+                core.driver_manual_hint(),
+                "",
+                "放好后可重新打开工具，或在“驱动包”栏点“选择…”指定文件。",
+            ]
+        )
+        return title, "\n".join(lines)
+
+    def _remind_driver_if_missing(self) -> bool:
+        """2070 / 2060S 模式下没有驱动包时弹窗提醒；返回是否弹了窗。"""
+        route = (self.driver_route.get() or DEFAULT_DRIVER_ROUTE).upper()
+        if not (self.devid_swap.get() or route == "A"):
+            return False
+        if not self._2070_driver_missing():
+            return False
+        self._refresh_driver_hint()
+        title, msg = self._driver_missing_message()
+        self._driver_reminder_shown = True
+        messagebox.showwarning(title, msg, parent=self)
+        return True
+
+    def _startup_driver_reminder(self) -> None:
+        if self._driver_reminder_shown:
+            return
+        self._remind_driver_if_missing()
+        self._driver_reminder_shown = True
 
     # ------------------------------------------------------------------ #
     # Tab 1 · 写入并试跑
@@ -2767,7 +2847,7 @@ class App(tk.Tk):
         )
 
     def _collect_oneclick_opts(self) -> dict:
-        route = (self.driver_route.get() or "B").upper()
+        route = (self.driver_route.get() or DEFAULT_DRIVER_ROUTE).upper()
         if route not in ("A", "B"):
             route = "B"
         return {
@@ -2810,27 +2890,10 @@ class App(tk.Tk):
         opts = self._collect_oneclick_opts()
         route = opts["route"]
         if route == "A":
-            drv = None
-            try:
-                drv = core.find_driver_package(opts.get("driver_exe") or None)
-            except Exception:
-                drv = None
-            need_drv = True
-            try:
-                bound = core._official_driver_bound()
-                devs = [g.get("dev") for g in (core.detect_env().get("live_cmp") or [])]
-                if bound is not None and any(d in ("1f07", "1f06") for d in devs):
-                    need_drv = False
-            except Exception:
-                pass
-            if need_drv and drv is None:
-                hint = core.driver_manual_hint()
-                messagebox.showwarning(
-                    "缺少 NVIDIA 官方驱动安装包",
-                    "方案 A（切 RTX 2070 / 2060 SUPER 官方驱动）需要本地已有官方驱动安装包（621.40 或 621.47）。\n\n"
-                    + hint,
-                    parent=self,
-                )
+            drv = self._driver_package()
+            if drv is None and not self._official_driver_already_bound():
+                title, msg = self._driver_missing_message()
+                messagebox.showwarning(title, msg, parent=self)
                 self._refresh_driver_hint(log=True)
                 return
             if drv is not None:
@@ -2861,7 +2924,7 @@ class App(tk.Tk):
         )
 
     def _after_one_click(self, res: dict) -> None:
-        route = res.get("route") or (getattr(self, "_oneclick_opts", None) or {}).get("route") or "B"
+        route = res.get("route") or (getattr(self, "_oneclick_opts", None) or {}).get("route") or DEFAULT_DRIVER_ROUTE
         needs = bool(res.get("needs_reboot"))
         deferred = bool(res.get("deferred"))
         stage = res.get("stage") or ""
@@ -3062,6 +3125,11 @@ class App(tk.Tk):
                 pass
             try:
                 win.destroy()
+            except Exception:
+                pass
+        if self._startup_popup:
+            try:
+                self.after(150, self._startup_driver_reminder)
             except Exception:
                 pass
 

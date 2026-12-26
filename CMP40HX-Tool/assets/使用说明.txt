@@ -1,5 +1,5 @@
 ================================================================================
-  CMP 40HX 显示输出解锁一键工具   v1.4.3   使用说明
+  CMP 40HX 显示输出解锁一键工具   v1.4.4   使用说明
 ================================================================================
 适用显卡：ASUS CMP 40HX（TU106-100-A1，PCI 10DE:1F0B，SUBSYS 88041043，
           CG161P REV. 2.00 —— J5 DVI-D + J1 原生 DisplayPort）
@@ -11,6 +11,10 @@
 上游项目：https://github.com/Cyridd/cmpunlocker （MIT）
 流程参考：社区整合包 40HX-oneclick-v3.2.0-v3（A/B 路线、续跑、电源保护、三级校验、恒频补丁）
 
+v1.4.4 更新：默认勾选“2070 / 2060S 模式”（方案 A + DEVID.CFG=1，使用 NVIDIA 官方驱动）；
+  若“驱动包”路径 / 默认目录未放入 621.40 或 621.47 官方驱动安装包，启动（风险弹窗关闭后）、
+  勾选 2070 模式或点一键执行时会弹窗提醒，告知放入 C:\ProgramData\40HXUnlock\driver\
+  （或程序目录 drivers\）。已有 1F07 / 1F06 官方驱动接管时不误报；旧配置自动迁移到新默认。
 v1.4.3 更新：界面精简为 3 页——移除“1 · 准备 EFI / VBIOS”整页（不再需要选择 EFI、
   导出 VBIOS 或源码构建 EFI）；一键流程 / 部署固定使用内置官方 v3.2.0 FULL EFI 与
   内置原版 V19。标签页改为：1 · 写入并试跑 / 2 · 验证与文档 / 3 · 关于作者。
@@ -45,8 +49,9 @@ v1.4.0 重要变更：
     电源方案、ASPM=0、睡眠“从不”、powercfg /h off、关闭快速启动；回滚可还原。
   * 一键安装 / 修复：全局互斥锁 + state.json + 失败自动回滚；支持“重启后自动续跑”
     （登录任务 40HX OneClick Resume，AtLogOn + 25 秒，调用 --resume）；新增“预演（只读，不写入）”。
-  * 两条驱动路线：方案 B 保留现有魔改驱动（1F0B，默认）；方案 A 切官方驱动（1F07 → RTX 2070 /
-    1F06 → RTX 2060 SUPER，使用 NVIDIA 官方 621.40 / 621.47，静默 -s -noreboot）。
+  * 两条驱动路线：方案 A 为默认（2070 / 2060S 模式，切官方驱动 1F07 → RTX 2070 /
+    1F06 → RTX 2060 SUPER，使用 NVIDIA 官方 621.40 / 621.47，静默 -s -noreboot）；
+    方案 B 保留现有魔改驱动（1F0B）。
     本工具不会自动下载驱动：缺失时只提示手动放入 C:\ProgramData\40HXUnlock\driver\ 或
     程序目录 drivers\。
   * 三级校验：verify_all() 返回 pass / warn / fail 与逐项条目，默认写
@@ -412,10 +417,11 @@ Layer 4  物理出图（两个口二选一，均为原生信号）：
 步骤 4  “1 · 写入并试跑”页（推荐直接一键）
   一键卡片：
     - 勾选“高刷闪屏修复（显存恒频）”（默认开）、“重启后自动续跑”（默认开）；
-    - 驱动路线单选：方案 B · 保留现有魔改驱动（1F0B，默认）/ 方案 A · 切官方驱动（2070 / 2060S）；
-      选方案 A 时点“选择…”指定 NVIDIA 官方 621.40 / 621.47 安装包，或手动放入
-      C:\ProgramData\40HXUnlock\driver\（或程序目录 drivers\）；找不到时界面黄字提示，
-      点一键执行会弹窗告知并中止（本工具不会自动下载驱动）。
+    - “2070 / 2060S 模式”默认已勾选；驱动路线默认 方案 A · 切官方驱动（2070 / 2060S），
+      也可改为 方案 B · 保留现有魔改驱动（1F0B）；
+      方案 A 请点“选择…”指定 NVIDIA 官方 621.40 / 621.47 安装包，或手动放入
+      C:\ProgramData\40HXUnlock\driver\（或程序目录 drivers\）；未放入时启动（风险弹窗关闭后）、
+      勾选 2070 模式或点一键执行都会弹窗提醒（本工具不会自动下载驱动）。
     - 可先点“预演（只读，不写入）”：检查项 + 将执行命令 + 计划，不写任何内容。
   点“▶ 一键执行（含永久解锁）”并确认（弹窗列出完整计划）后，流程依次：
     1) 备份电源快照（.pow + /q + 睡眠 / ASPM / 快速启动 / 休眠原值）；失败自动回滚
@@ -477,10 +483,11 @@ Layer 4  物理出图（两个口二选一，均为原生信号）：
                          电源保护 + 续跑任务 + 预检；失败自动回滚
   ☑ 高刷闪屏修复（显存恒频）   默认开：V19 12 字节恒频补丁（可 Undo 逐字节还原原版 V19）
   ☑ 重启后自动续跑             默认开：注册 40HX OneClick Resume（登录后 25 秒，--resume）
-  驱动路线 ○ 方案 B（默认，保留现有魔改驱动 1F0B）
-           ○ 方案 A（切官方驱动 1F07 / 1F06，需 NVIDIA 621.40 / 621.47）
-  [选择…] + 驱动包路径         方案 A 的官方驱动安装包；本工具不会自动下载
-  预演（只读，不写入）         等价 --dry-run B：检查项 + 将执行命令 + 计划，wrote=False
+  ☑ 2070 / 2060S 模式          默认开：写 DEVID.CFG=1（需官方驱动 621.40 / 621.47；不勾选=1F0B）
+  驱动路线 ○ 方案 A（默认，切官方驱动 1F07 / 1F06，需 NVIDIA 621.40 / 621.47）
+           ○ 方案 B（保留现有魔改驱动 1F0B）
+  [选择…] + 驱动包路径         方案 A 的官方驱动安装包；本工具不会自动下载；未放入时启动/切换/一键均弹窗提醒
+  预演（只读，不写入）         等价 --dry-run（当前方案）：检查项 + 将执行命令 + 计划，wrote=False
   回滚全部改动                 -display-disable → -nodevid-swap → 卸载 / 还原 EFI → 电源快照 → 清理任务
   ④ 注册表覆盖（官方显示配置 -display-enable）
                          16 键 / CMP40HXDisplayBackupV1 备份 / 冲突清理 / 恒频补丁；由官方安装器写入
@@ -780,7 +787,7 @@ Q21 整合包 40hx解锁整合(2070,DP,官驱)测试版v2 的流程和本工具�
 【8】日志、配置、备份与卸载
 --------------------------------------------------------------------------------
 数据目录：
-  C://ProgramData//40HXUnlock//            一键流程的固定运行目录（v1.4.0）
+  C:\ProgramData\40HXUnlock//            一键流程的固定运行目录（v1.4.0）
     install\bin\40HXInstaller.exe / 40HXCheck.exe / 40HXUninstaller.exe   （v3.2.0，SHA256 已校验）
     install\data\files\40HXUNLK.EFI     官方 v3.2.0 FULL EFI 运行时副本
     install\data\v19\cmp40hx_v19.bin      V19 原版 VBIOS 镜像副本
@@ -792,7 +799,7 @@ Q21 整合包 40hx解锁整合(2070,DP,官驱)测试版v2 的流程和本工具�
     backups\                             gen3-env-*.json（电源/Gen3/策略原值）、*.pow 电源快照等
     config.json                          界面选择（efi_builtin=v320、stripe_fix、resume_after_reboot、
                                          driver_route、driver_exe、cfg_version=3 等）
-  C://ProgramData//CMP40HX-Unlock//Agent//   本地脚本副本（register/retry/guard 运行时）
+  C:\ProgramData\CMP40HX-Unlock//Agent//   本地脚本副本（register/retry/guard 运行时）
     logs\gen3_retry.log / linkspeed_guard.log
 ESP 策略与日志：
   \EFI\40HX\40HXUNLK.EFI                 官方 FULL EFI（启动项名称 “40HX Unlock”）
@@ -810,8 +817,8 @@ ESP 策略与日志：
      显卡驱动不在自动回滚范围内（方案 A 装过的官方驱动需自行卸载 / 重装）。
   2) 确认任务 “40HX OneClick Resume” 已移除（或运行一次回滚）；
      可手工卸载：Unregister-ScheduledTask -TaskName '40HX OneClick Resume' -Confirm:$false。
-  3) 删除本工具 exe、说明文件、%LOCALAPPDATA%\CMP40HX-Unlock、C://ProgramData//40HXUnlock
-     与 C://ProgramData//CMP40HX-Unlock。
+  3) 删除本工具 exe、说明文件、%LOCALAPPDATA%\CMP40HX-Unlock、C:\ProgramData\40HXUnlock
+     与 C:\ProgramData\CMP40HX-Unlock。
   4) 如需连 \EFI\40HX\LOGS 日志一并清除，请管理员挂载 ESP 删除该目录。
   5) 也可使用独立的一键还原工具（CMP40HX_Reset_All.exe / 一键还原所有设定.cmd）。
 
@@ -845,7 +852,7 @@ ESP 策略与日志：
 --------------------------------------------------------------------------------
 【9】版本、来源与免责声明
 --------------------------------------------------------------------------------
-工具版本：v1.4.3（2026-12-27；同步上游官方 v3.2.0 工具链：官方 FULL EFI、
+工具版本：v1.4.4（2026-12-27；默认 2070 / 2060S 模式 + 驱动包缺失弹窗提醒；同步上游官方 v3.2.0 工具链：官方 FULL EFI、
   官方显示栈 -display-enable / -display-disable、高刷显存恒频补丁、电源保护、三级校验、
   一键续跑 / 自动回滚、A/B 驱动路线、只读预演）
 上游官方组件来源：CMP40HX-Windows-v3.2.0（40HXInstaller.exe / 40HXCheck.exe / 40HXUninstaller.exe /
@@ -888,9 +895,9 @@ ESP 策略与日志：
 2. 直接进入“1 · 写入并试跑”页（v1.4.3 起无“准备 EFI / VBIOS”页：一键流程固定使用内置官方
    v3.2.0 FULL EFI 与原版 V19，无需手动选择 EFI 或导出 VBIOS）。
 3. “1 · 写入并试跑”页一键卡片：
-   - 驱动路线选 方案 B（默认，保留现有魔改驱动 1F0B）或 方案 A（切官方驱动 1F07 / 1F06，
-     需先把 NVIDIA 官方 621.40 / 621.47 安装包放入 C:\ProgramData\40HXUnlock\driver\ 或
-     程序目录 drivers\，本工具不会自动下载）；
+   - 默认已选“2070 / 2060S 模式”与方案 A（切官方驱动 1F07 / 1F06；也可改为方案 B）；
+     请先把 NVIDIA 官方 621.40 / 621.47 安装包放入 C:\ProgramData\40HXUnlock\driver\ 或
+     程序目录 drivers\（本工具不会自动下载；未放入时启动 / 切换 / 一键执行都会弹窗提醒）；
    - 保持“高刷闪屏修复（显存恒频）”与“重启后自动续跑”勾选；
    - 可先点“预演（只读，不写入）”确认步骤，再点“▶ 一键执行（含永久解锁）”→ 确认。
 4. 按提示重启（shutdown /r /t 15）；重启后固件运行 “40HX Unlock” 解锁 EFI，登录后约 25 秒

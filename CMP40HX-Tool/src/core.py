@@ -2932,7 +2932,7 @@ def shutdown_restart(delay_seconds: int = 5) -> None:
 # 说明：以下定义在运行时覆盖本文件前部的旧版同名实现，保留旧常量与旧解析器
 #       以兼容自检；新逻辑全部使用官方 40HXInstaller v3.2.0。
 # =========================================================================== #
-APP_VERSION = "1.4.3"
+APP_VERSION = "1.4.4"
 
 V320_DIR_REL = "assets/vendor/v320"
 ESP_EFI_PATH = r"\EFI\40HX\40HXUNLK.EFI"

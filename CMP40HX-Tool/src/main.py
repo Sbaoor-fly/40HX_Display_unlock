@@ -479,7 +479,7 @@ def run_selftest(out_path: str | None = None) -> int:
             shutil.rmtree(d, ignore_errors=True)
 
     def t_default_choices():
-        """首次启动（无 config）必须默认选 v3.2.0 官方 FULL EFI；高刷修复/续跑默认开；驱动路线默认 B。"""
+        """首次启动（无 config）必须默认选 v3.2.0 官方 FULL EFI；高刷修复/续跑默认开；默认 2070 模式（方案 A + DEVID）。"""
         import app as app_mod
 
         assert app_mod.DEFAULT_FORCE_J5 is False
@@ -487,7 +487,9 @@ def run_selftest(out_path: str | None = None) -> int:
         assert app_mod.DEFAULT_POWER_PLAN is False
         assert app_mod.DEFAULT_STRIPE_FIX is True
         assert app_mod.DEFAULT_RESUME is True
-        assert app_mod.DEFAULT_DRIVER_ROUTE == "B"
+        assert app_mod.DEFAULT_DRIVER_ROUTE == "A"
+        assert app_mod.DEFAULT_DEVID_SWAP is True
+        assert app_mod.CFG_VERSION >= 4
         assert core.bundled_efi_path("v320") is not None
         if not getattr(sys, "frozen", False):
             # PyInstaller 冻结后 __file__ 位于临时解包目录但没有 .py 源码，只做常量/资源断言。
@@ -498,12 +500,15 @@ def run_selftest(out_path: str | None = None) -> int:
             assert "self.stripe_fix = tk.BooleanVar(value=DEFAULT_STRIPE_FIX)" in src
             assert "self.resume_after_reboot = tk.BooleanVar(value=DEFAULT_RESUME)" in src
             assert "self.driver_route = tk.StringVar(value=DEFAULT_DRIVER_ROUTE)" in src
+            assert "self.devid_swap = tk.BooleanVar(value=DEFAULT_DEVID_SWAP)" in src
+            assert "def _remind_driver_if_missing" in src
+            assert "_startup_driver_reminder" in src
             assert "tab_prepare" not in src and "_build_tab_prepare" not in src
             assert "efi_path = tk.StringVar" not in src
             assert 'if "force_j5" in c:\n            self.force_j5.set(bool(c.get("force_j5")))' in src
         return (
-            "default v320 EFI (bundled, no prepare tab) + stripe_fix=True + resume=True + driver_route=B + "
-            "gen3_in_oneclick=True + apply_power_plan=False"
+            "default v320 EFI (bundled, no prepare tab) + stripe_fix=True + resume=True + driver_route=A + "
+            "devid_swap=True (2070/2060S default, missing-driver popup) + gen3_in_oneclick=True + apply_power_plan=False"
         )
 
     def t_stripe_fix():

@@ -2,9 +2,19 @@
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
 图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程并打包为单文件 exe。
-当前工具版本 **`v1.4.3`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
+当前工具版本 **`v1.4.4`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
 `40HXUninstaller.exe`、官方 FULL EFI `40HXUNLK-v3.2.0-full.efi`、`cmp40hx_v19.bin`），
 并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
+
+**v1.4.4 变更（默认 2070 / 2060S 模式 + 驱动缺失弹窗提醒）**
+- `src/app.py`：
+  - 默认勾选“2070 / 2060S 模式”（新增 `DEFAULT_DEVID_SWAP = True`），驱动路线默认改为方案 A（`DEFAULT_DRIVER_ROUTE = "A"`）；
+  - 新增 `_remind_driver_if_missing()`：当前为 2070 / 2060S 模式且未找到 NVIDIA 官方驱动安装包（621.40 / 621.47）时弹窗提醒，
+    告知默认驱动目录 `C:\ProgramData\40HXUnlock\driver\`（或程序目录 `drivers\`）与手动放置说明；
+    启动时在风险弹窗关闭后提醒一次，切换勾选 2070 模式 / 选择方案 A / 点击一键执行时若仍缺失也会提醒；
+  - 单次启动只弹一次启动提醒；已有 1F07 / 1F06 官方驱动接管时不再误报；
+  - `CFG_VERSION` 升至 4：旧版（`cfg_version < 4`）配置迁移到新默认（方案 A + DEVID 开），之后按用户手动保存值。
+- 工具版本升至 **v1.4.4**。
 
 **v1.4.3 变更（界面精简：移除“1 · 准备 EFI / VBIOS”页）**
 - `src/app.py`：
@@ -65,12 +75,12 @@
   `state.json`（`C:\ProgramData\40HXUnlock\oneclick\`）、登录任务 `40HX OneClick Resume`
   （AtLogOn + 25 秒，`--resume`）、`shutdown /r /t 15`、失败自动回滚（`rollback_all`）；
   CLI 新增 `--dry-run [B|A] [out]`（只读预演）与 `--resume [out]`。
-- **两条驱动路线**：方案 B 保留现有魔改驱动（1F0B，默认）；方案 A 切 1F07（RTX 2070）/ 1F06
-  （RTX 2060 SUPER）并使用 NVIDIA 官方 621.40 / 621.47 驱动（静默 `setup.exe -s -noreboot`，
-  必要时 `-s -clean -noreboot`）。**本工具不会自动下载驱动**，缺失时只提示手动放入
+- **两条驱动路线**：方案 A 为默认（2070 / 2060S 模式）：切 1F07（RTX 2070）/ 1F06（RTX 2060 SUPER），
+  使用 NVIDIA 官方 621.40 / 621.47 驱动（静默 `setup.exe -s -noreboot`，必要时 `-s -clean -noreboot`）；
+  方案 B 保留现有魔改驱动（1F0B）。**本工具不会自动下载驱动**，缺失时弹窗提醒手动放入
   `C:\ProgramData\40HXUnlock\driver\` 或程序目录的 `drivers\`。
-- 移除旧 `GEN3.CFG`（残留会被清理）；`config.json` 升至 `cfg_version: 3`，旧配置中的
-  `efi_builtin`（`v315` / `allinone` / `full`）自动迁移到 `v320`。
+- 移除旧 `GEN3.CFG`（残留会被清理）；`config.json` 升至 `cfg_version: 4`（默认 2070 模式 / 方案 A，
+  旧配置自动迁移；旧配置中的 `efi_builtin`（`v315` / `allinone` / `full`）迁移到 `v320`）。
 
 **历史版本（v1.3.x）要点：**
 v3.1.0 源码自动打 0001/0002/0003 补丁并构建**默认静默**的显示解锁 EFI、Windows 侧 PCIe Gen3 / 电源优化
@@ -188,7 +198,7 @@ CMP40HX-Tool/
 ## 界面功能
 
 > 顶部标题栏含“关于作者”快捷按钮；3 个标签页：**1 · 写入并试跑 / 2 · 验证与文档 / 3 · 关于作者**；
-> 状态栏显示 `v1.4.3 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.0 FULL EFI`。
+> 状态栏显示 `v1.4.4 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.0 FULL EFI`。
 
 1. **启动风险弹窗（每次启动）**：提示操作风险（注册表 / ESP / UEFI 启动项 / 电源与 PCIe 设置；
    需备份 ESP、准备核显/远程桌面/恢复 U 盘、关闭 Secure Boot）与接口点不亮原因（氧化锈死、积灰、
@@ -199,12 +209,12 @@ CMP40HX-Tool/
    - **▶ 一键安装 / 修复（社区整合 v3.2.0 流程 · 推荐）**卡片：
      - 勾选 **“高刷闪屏修复（显存恒频）”**（`stripe_fix`，默认开）、**“重启后自动续跑”**
        （`resume_after_reboot`，默认开）；
-     - 单选 **驱动路线**（`driver_route`）：**方案 B · 保留现有魔改驱动（1F0B）**（默认） /
-       **方案 A · 切官方驱动（2070 / 2060S）**；方案 A 可填驱动安装包路径（“选择…”→`_pick_driver`），
+     - **2070 / 2060S 模式**（`devid_swap`）默认勾选；单选 **驱动路线**（`driver_route`）：**方案 A · 切官方驱动（2070 / 2060S）**（默认） /
+       **方案 B · 保留现有魔改驱动（1F0B）**；方案 A 可填驱动安装包路径（“选择…”→`_pick_driver`），
        `lbl_driver` 实时提示：找到时“方案 A 驱动包已就绪：…”，找不到时黄色提示
        “方案 A 需要 NVIDIA 官方驱动安装包（621.40 或 621.47）：本工具不会自动下载。”+ 手动放入路径；
      - 右侧按钮：`▶ 一键执行（含永久解锁）`、`预演（只读，不写入）`（`btn_dry_run`）、`回滚全部改动`；
-     - 一键执行时方案 A 若缺驱动包会弹窗警告并中止；确认弹窗列出 `oneclick_plan()` 全部步骤；
+     - 启动（风险弹窗关闭后）、勾选 2070 模式、选方案 A、一键执行时若缺驱动包都会弹窗提醒；确认弹窗列出 `oneclick_plan()` 全部步骤；
        完成后按 `needs_reboot` 询问是否 `shutdown /r /t 15` 重启（`state.resume_task_registered` 时由
        `40HX OneClick Resume` 自动续跑）。
    - 一键流程（`core.oneclick_run`，返回 `ok/route/needs_reboot/stage/deferred/installer/state/result/display_enabled`）：
@@ -293,7 +303,7 @@ v1.4.0 自检项（共 19 项）：`t_assets`（v320 共 13 个资产 + 旧 efis
 `t_efi_validation`（v3.2.0 FULL 官方特征、拒绝 ZERO/ARM64/非 EFI）、`t_installer_kind`（v3.2.0 识别与
 内置安装器哈希）、`t_stripe_fix`（恒频补丁 SHA `3f943584…`、幂等、Undo 逐字节还原、篡改拒绝）、
 `t_dry_run_plan`（B/A 计划与命令、`_norm_opts`、`wrote=False`）、`t_verify_schema`（三级校验 schema /
-items / lines / counts）、`t_default_choices`（默认 v320 / 恒频 / 续跑 / 方案 B）等。
+items / lines / counts）、`t_default_choices`（默认 v320 / 恒频 / 续跑 / 2070 模式方案 A）等。
 
 只读检查 / 命令行打补丁（同样支持 NVGI(IFR) 整卡转储自动提取）：
 
