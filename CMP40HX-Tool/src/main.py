@@ -694,7 +694,10 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and hasattr(win, "lbl_one_click")
                     and hasattr(win, "btn_dry_run")
                     and "预演" in win.btn_dry_run.cget("text")
-                    and win.driver_route.get() == "B"
+                    # 驱动路线会随用户 config.json 持久化（本机实测可能已是 A），自检只校验取值合法
+                    and win.driver_route.get() in ("A", "B")
+                    and win.stripe_fix.get() in (True, False)
+                    and win.resume_after_reboot.get() in (True, False)
                 )
                 verify_ok = bool(
                     hasattr(win, "lbl_verify")

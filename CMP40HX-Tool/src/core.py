@@ -2932,7 +2932,7 @@ def shutdown_restart(delay_seconds: int = 5) -> None:
 # 说明：以下定义在运行时覆盖本文件前部的旧版同名实现，保留旧常量与旧解析器
 #       以兼容自检；新逻辑全部使用官方 40HXInstaller v3.2.0。
 # =========================================================================== #
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 
 V320_DIR_REL = "assets/vendor/v320"
 ESP_EFI_PATH = r"\EFI\40HX\40HXUNLK.EFI"
@@ -4976,6 +4976,7 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
     except Exception as exc:
         items.append(_vitem("esp", "EFI 系统分区", "fail", f"无法挂载 ESP：{exc}",
                             "请确认 UEFI 启动；若开启 BitLocker，请先暂停保护后再试。"))
+    efi_log_info = None
     if esp_letter:
         items.append(_vitem("esp", "EFI 系统分区", "ok", f"已挂载到 {esp_letter}: 并读取"))
         try:
@@ -5009,6 +5010,8 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                 r_raw = Path(f"{letter}:{ESP_REBAR_CFG}").read_bytes() if Path(f"{letter}:{ESP_REBAR_CFG}").is_file() else None
                 disp_p = Path(f"{letter}:{ESP_DISPLAY_CFG}")
                 disp_raw = disp_p.read_bytes() if disp_p.is_file() else None
+                # 必须在挂载上下文内读取 EFI 日志：退出 with 后临时挂载会卸载，之后再读会误判为“没有日志”。
+                efi_log_info = _latest_efi_log(letter)
             exp_dev_raw = DEVID_CFG_ENABLE if route == "A" else DEVID_CFG_DISABLE
             if d_raw == exp_dev_raw:
                 items.append(_vitem("cfg_devid", "DEVID 切换策略 (DEVID.CFG)", "ok",
@@ -5101,7 +5104,7 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                 items.append(_vitem("task_gen3", "Gen3 登录任务", "fail",
                                     f"任务动作异常：{ti.get('execute')} {ti.get('arguments')}", "运行“一键安装 / 修复”重建任务。"))
         if not pre_reboot:
-            lf = _latest_efi_log(esp_letter)
+            lf = efi_log_info
             if lf is None:
                 items.append(_vitem("efi_log", "EFI 运行日志", "fail",
                                     "ESP 上没有 EFI 日志（可能本次没有经过 40HX Unlock 启动）",

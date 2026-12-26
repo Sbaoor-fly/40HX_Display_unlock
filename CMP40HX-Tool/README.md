@@ -2,9 +2,16 @@
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
 图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程并打包为单文件 exe。
-当前工具版本 **`v1.4.0`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
+当前工具版本 **`v1.4.1`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
 `40HXUninstaller.exe`、官方 FULL EFI `40HXUNLK-v3.2.0-full.efi`、`cmp40hx_v19.bin`），
 并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
+
+**v1.4.1 修复（三级校验误报“没有 EFI 日志”）**
+- `verify_all()` 的 `efi_log` 项此前在退出 `_esp_mounted` 上下文（临时挂载已卸载）后才调用
+  `_latest_efi_log(esp_letter)`，读不到 `\EFI\40HX\LOGS\L*.LOG`，误报
+  “ESP 上没有 EFI 日志（可能本次没有经过 40HX Unlock 启动）”；现改为在 ESP 挂载期间读取
+  （`efi_log_info`）。ESP 上确实有 `L0000001.LOG` / `L0000002.LOG`，解析结果正常时该项为通过，
+  实测 A 方案校验由 18 通过 / 0 提醒 / 1 未通过 恢复为 19 通过 / 0 / 0。
 
 **v1.4.0 主要变更**
 - **EFI 全部改用上游官方 v3.2.0 FULL 原版**：`assets/vendor/v320/efi/40HXUNLK-v3.2.0-full.efi`
