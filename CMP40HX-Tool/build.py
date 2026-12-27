@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""重新打包 CMP40HX 显示解锁一键工具（PyInstaller 单文件 exe）。
+"""重新打包 CMP40HX 显示解锁一键工具（PyInstaller exe + 外置 assets）。
 
-用法（在已安装 PyInstaller、带 tkinter 的 Windows Python 下）：
+v1.4.5 起 assets 不再打进 exe，而是与 exe 同目录发布：避免上游 40HXInstaller.exe
+每次启动都被解压到 %TEMP%\\_MEI* 触发 Defender 误报（Wacatac.B!ml）隔离，也便于
+用户把固定目录一次性加入排除项。发布物同时打包成 zip（解压后运行）。
     python build.py
 
 产物：
     release/CMP40HX_DisplayUnlock_Tool.exe
+    release/assets/                       （必须与 exe 同级）
     release/使用说明.txt
+    release/CMP40HX_DisplayUnlock_Tool.zip
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -89,8 +94,6 @@ def main() -> int:
         str(icon),
         "--hidden-import",
         "ctypes.wintypes",
-        "--add-data",
-        f"{ASSETS};assets",
         "--distpath",
         str(DIST),
         "--workpath",
@@ -112,12 +115,35 @@ def main() -> int:
     restore_medium_integrity(exe)
 
     RELEASE.mkdir(exist_ok=True)
-    shutil.copyfile(exe, RELEASE / exe.name)
+    rel_exe = RELEASE / exe.name
+    shutil.copyfile(exe, rel_exe)
+    restore_medium_integrity(rel_exe)
+
+    # v1.4.5：assets 外置到 exe 同级目录，不打进 exe —— 避免 40HXInstaller.exe
+    # 每次启动都被解压到 %TEMP%\_MEI*，触发 Defender 误报（Wacatac.B!ml）隔离。
+    rel_assets = RELEASE / "assets"
+    if rel_assets.exists():
+        shutil.rmtree(rel_assets, ignore_errors=True)
+    shutil.copytree(ASSETS, rel_assets)
     shutil.copyfile(ASSETS / "使用说明.txt", RELEASE / "使用说明.txt")
-    restore_medium_integrity(RELEASE / exe.name)
+
+    # 发布 zip：解压后得到独立目录；exe 与 assets 必须一起保留
+    zip_path = RELEASE / f"{EXE_NAME}.zip"
+    if zip_path.exists():
+        zip_path.unlink()
+    top = EXE_NAME
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.write(rel_exe, f"{top}/{rel_exe.name}")
+        zf.write(RELEASE / "使用说明.txt", f"{top}/使用说明.txt")
+        for f in sorted(rel_assets.rglob("*")):
+            if f.is_file():
+                zf.write(f, f"{top}/{f.relative_to(RELEASE).as_posix()}")
+
     print("已输出：")
-    print("  ", RELEASE / exe.name, f"({(RELEASE / exe.name).stat().st_size / 1024 / 1024:.2f} MB)")
+    print("  ", rel_exe, f"({rel_exe.stat().st_size / 1024 / 1024:.2f} MB)")
+    print("  ", rel_assets, "（外部资产目录，必须与 exe 同级）")
     print("  ", RELEASE / "使用说明.txt")
+    print("  ", zip_path, f"({zip_path.stat().st_size / 1024 / 1024:.2f} MB)")
     return 0
 
 

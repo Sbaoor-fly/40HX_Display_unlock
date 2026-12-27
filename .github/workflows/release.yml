@@ -81,7 +81,13 @@ jobs:
           if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-          Copy-Item -LiteralPath "CMP40HX-Tool/release/CMP40HX_DisplayUnlock_Tool.exe" -Destination $dist
+          if (-not (Test-Path "CMP40HX-Tool/release/assets/vendor/v320/40HXInstaller.exe")) {
+            throw "external assets missing: CMP40HX-Tool/release/assets/vendor/v320/40HXInstaller.exe"
+          }
+          if (-not (Test-Path "CMP40HX-Tool/release/CMP40HX_DisplayUnlock_Tool.zip")) {
+            throw "release zip missing: CMP40HX-Tool/release/CMP40HX_DisplayUnlock_Tool.zip"
+          }
+          Copy-Item -LiteralPath "CMP40HX-Tool/release/CMP40HX_DisplayUnlock_Tool.zip" -Destination $dist
           Copy-Item -LiteralPath "CMP40HX-Tool/release/使用说明.txt" -Destination $dist
           Copy-Item -LiteralPath "CMP40HX_Reset_All.exe" -Destination $dist
           Copy-Item -LiteralPath "一键还原使用说明.md" -Destination $dist
@@ -111,7 +117,7 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release-assets/CMP40HX_DisplayUnlock_Tool.exe
+            release-assets/CMP40HX_DisplayUnlock_Tool.zip
             release-assets/使用说明.txt
             release-assets/CMP40HX_Reset_All.exe
             release-assets/一键还原使用说明.md

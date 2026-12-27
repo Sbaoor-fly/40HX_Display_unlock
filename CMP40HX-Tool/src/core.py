@@ -158,15 +158,29 @@ BACKUP_DIR = WORK_DIR / "backups"
 # 路径与日志工具
 # --------------------------------------------------------------------------- #
 def resource_path(rel: str) -> Path:
-    """返回打包后（_MEIPASS）或源码运行时的资源绝对路径。"""
-    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        return Path(sys._MEIPASS) / rel
+    """返回资源绝对路径。
+
+    v1.4.5 起 resources 不再打进 PyInstaller 单文件，冻结后优先使用 exe 同级的
+    外部 assets 目录（避免上游 40HXInstaller.exe 每次被解压到 %TEMP%\\_MEI*
+    触发 Defender 误报隔离，也避免每次启动产生新副本）；外部 assets 不存在时
+    回退 _MEIPASS（兼容旧单文件包），源码运行支持 src/ 或 CMP40HX-Tool/ 下的 assets。
+    """
+    rel_path = Path(rel)
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        # 以顶层目录（assets）判断是否存在外部资产目录；存在即完全走外部，
+        # 缺失单个文件时不再回退内嵌（让完整性检查能发现被隔离）。
+        if (exe_dir / rel_path.parts[0]).exists():
+            return exe_dir / rel_path
+        if hasattr(sys, "_MEIPASS"):
+            return Path(sys._MEIPASS) / rel_path
+        return exe_dir / rel_path
     here = Path(__file__).resolve().parent
     for base in (here, here.parent):
-        cand = base / rel
+        cand = base / rel_path
         if cand.exists():
             return cand
-    return here.parent / rel
+    return here.parent / rel_path
 
 
 def vendor_dir() -> Path:
@@ -2932,7 +2946,7 @@ def shutdown_restart(delay_seconds: int = 5) -> None:
 # 说明：以下定义在运行时覆盖本文件前部的旧版同名实现，保留旧常量与旧解析器
 #       以兼容自检；新逻辑全部使用官方 40HXInstaller v3.2.0。
 # =========================================================================== #
-APP_VERSION = "1.4.4"
+APP_VERSION = "1.4.5"
 
 V320_DIR_REL = "assets/vendor/v320"
 ESP_EFI_PATH = r"\EFI\40HX\40HXUNLK.EFI"
@@ -3108,6 +3122,98 @@ def bundled_installer_info() -> dict:
     info = detect_installer_kind(p)
     info.update({"path": str(p), "bundled": True, "label": meta["label"]})
     return info
+
+
+# 启动完整性检查项（v1.4.5）：这些文件缺失/哈希不符时，启动兜底会提示用户
+# 关闭杀毒软件 / 加排除 / 重新解压完整发布包。
+STARTUP_REQUIRED_SCRIPTS = (
+    ("assets/vendor/v320/display/verify_display_state.py", "显示状态验证脚本 verify_display_state.py"),
+)
+
+
+def startup_integrity_report() -> dict:
+    """启动前只读检查关键组件是否齐全且 SHA256 匹配。
+
+    典型失败场景：
+    - 杀毒软件把 40HXInstaller.exe 误报为 Trojan:Script/Wacatac.B!ml 并隔离；
+    - 用户只复制了 exe、漏掉同级的 assets 文件夹（v1.4.5 起资产外置）。
+    """
+    items: list[dict] = []
+    specs = (
+        ("installer", "官方安装器 40HXInstaller.exe（v3.2.0）", BUNDLED_INSTALLERS["v320"]),
+        ("check", "官方状态检查器 40HXCheck.exe", BUNDLED_CHECK),
+        ("uninstaller", "官方卸载器 40HXUninstaller.exe", BUNDLED_UNINSTALLER),
+        ("efi", "官方 FULL EFI 40HXUNLK-v3.2.0-full.efi", BUNDLED_EFIS["v320"]),
+        ("v19", "官方原版 V19 镜像 cmp40hx_v19.bin", BUNDLED_V19),
+    )
+    for key, label, meta in specs:
+        p = resource_path(meta["file"])
+        it = {
+            "id": key,
+            "label": label,
+            "rel": meta["file"],
+            "path": str(p),
+            "sha256": meta.get("sha256", ""),
+            "size": meta.get("size"),
+            "state": "ok",
+            "detail": "",
+        }
+        try:
+            if not p.is_file():
+                it["state"] = "missing"
+                it["detail"] = "文件不存在（可能被杀毒软件隔离/删除，或发布包未完整解压）"
+            else:
+                st = p.stat()
+                if meta.get("size") is not None and st.st_size != meta["size"]:
+                    it["state"] = "size"
+                    it["detail"] = f"大小不符：{st.st_size} 字节（应为 {meta['size']} 字节）"
+                else:
+                    got = hashlib.sha256(p.read_bytes()).hexdigest()
+                    if got != meta["sha256"]:
+                        it["state"] = "hash"
+                        it["detail"] = f"SHA256 不符：{got[:16]}…（应为 {meta['sha256'][:16]}…）"
+        except OSError as exc:
+            it["state"] = "error"
+            it["detail"] = f"读取失败：{exc}"
+        items.append(it)
+    for rel, label in STARTUP_REQUIRED_SCRIPTS:
+        p = resource_path(rel)
+        ok = p.is_file()
+        items.append(
+            {
+                "id": rel,
+                "label": label,
+                "rel": rel,
+                "path": str(p),
+                "sha256": "",
+                "size": p.stat().st_size if ok else None,
+                "state": "ok" if ok else "missing",
+                "detail": "" if ok else "文件不存在（可能被杀毒软件隔离/删除，或发布包未完整解压）",
+            }
+        )
+    bad = [it for it in items if it["state"] != "ok"]
+    assets_dir = resource_path("assets")
+    return {
+        "ok": not bad,
+        "items": items,
+        "bad": bad,
+        "assets_dir": str(assets_dir),
+        "assets_exists": assets_dir.is_dir(),
+    }
+
+
+def startup_integrity_log_text(report: dict) -> str:
+    """把启动完整性报告格式化为可写入日志的文本。"""
+    lines = [
+        f"time={time.strftime('%Y-%m-%d %H:%M:%S')}",
+        f"version={APP_VERSION}",
+        f"ok={report.get('ok')}",
+        f"assets_dir={report.get('assets_dir')} exists={report.get('assets_exists')}",
+    ]
+    for it in report.get("items") or []:
+        detail = f"  detail={it['detail']}" if it.get("detail") else ""
+        lines.append(f"[{it['state']}] {it['rel']} -> {it['path']}{detail}")
+    return "\n".join(lines) + "\n"
 
 
 def detect_installer_kind(path) -> dict:

@@ -1,10 +1,37 @@
 # CMP40HX 显示解锁一键工具（源码与构建说明）
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
-图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程并打包为单文件 exe。
-当前工具版本 **`v1.4.4`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
+图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程，发布形态为 exe + 同级的 `assets/` 目录（打包成 zip 分发）。
+当前工具版本 **`v1.4.5`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
 `40HXUninstaller.exe`、官方 FULL EFI `40HXUNLK-v3.2.0-full.efi`、`cmp40hx_v19.bin`），
 并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
+
+**v1.4.5 变更（assets 外置 + Defender 误报 / 启动失败兜底）**
+- 背景：上游官方 `40HXInstaller.exe`（SHA256 `333d8259…`）被 Windows Defender 的 ML 启发式误报为
+  `Trojan:Script/Wacatac.B!ml`；此前 PyInstaller onefile 每次启动都会把它解压到 `%TEMP%\_MEI*`，
+  Defender 每次都会拦截 / 隔离，导致杀软开启时启动报错或运行中组件缺失。
+- `build.py`：不再 `--add-data assets;assets`；`assets/` 外置到 exe 同级目录，并生成
+  `release/CMP40HX_DisplayUnlock_Tool.zip`（zip 根目录 `CMP40HX_DisplayUnlock_Tool/`，含 exe、`assets/`、使用说明）。
+  主 exe 约 10.6 MB（原约 19.6 MB 含资产），启动不再向 `%TEMP%` 解包上游组件。
+- `src/core.py`：
+  - `resource_path()` 冻结后优先 exe 同级的外部 `assets/`（以 `assets` 顶层目录是否存在为准），
+    外部 assets 存在但单文件缺失时不回退内嵌；外部 assets 不存在才回退 `_MEIPASS`（兼容旧单文件包）。
+  - 新增 `startup_integrity_report()` / `startup_integrity_log_text()`：只读校验 5 个带 SHA256 的组件
+    （`40HXInstaller.exe`、`40HXCheck.exe`、`40HXUninstaller.exe`、官方 FULL EFI、V19 镜像）与
+    `verify_display_state.py`，缺失 / 大小不符 / 哈希不符都会列出；报告写入
+    `%LOCALAPPDATA%\CMP40HX-Unlock\logs\startup-integrity.log`。
+- `src/main.py`：
+  - 新增 `startup_integrity_gate()`：普通 GUI 启动前先做完整性检查；失败时弹出错误框（标题
+    “CMP40HX 显示解锁工具 · 启动失败”），列出缺失组件与日志路径，并给出兜底指引：
+    关闭杀毒软件 / 将程序目录、`C:\ProgramData\40HXUnlock`、`C:\ProgramData\CMP40HX-Unlock` 加入排除；
+    重新解压完整 zip（必须保留同级 `assets`）；从 Defender“保护历史记录”还原 / 允许；向微软提交误报；
+    确认后进程以退出码 2 退出。环境变量 `CMP40HX_INTEGRITY_NO_DIALOG=1` 可禁用弹窗（自动化测试用）。
+  - CLI 模式（`--selftest` / `--dry-run` / `--resume` 等）不经过该门；`--selftest` 新增 2 项
+    （共 21 项）：`startup integrity (external assets)`、`resource_path external-first`。
+- `.github/workflows/release.yml`：Release 主资产由 `CMP40HX_DisplayUnlock_Tool.exe` 改为
+  `CMP40HX_DisplayUnlock_Tool.zip`，并在收集资产前断言 `release/assets/vendor/v320/40HXInstaller.exe`
+  与 zip 存在；`SHA256SUMS.txt` 随之记录 zip 哈希。
+- 工具版本升至 **v1.4.5**。
 
 **v1.4.4 变更（默认 2070 / 2060S 模式 + 驱动缺失弹窗提醒）**
 - `src/app.py`：
@@ -166,10 +193,12 @@ v1.3.12 修复“开启 2070 / 2060 SUPER 模式（DEVID 切换）后不认卡�
 
 ```
 CMP40HX-Tool/
-├─ build.py                    一键重新打包（PyInstaller → release/）
+├─ build.py                    一键重新打包（PyInstaller → release/，exe + 外置 assets + zip）
 ├─ build_reset.py              打包独立一键还原 exe（CMP40HX_Reset_All.exe）
 ├─ release/                    构建产物（不入库）
-│   ├─ CMP40HX_DisplayUnlock_Tool.exe   单文件主程序（内置官方 v3.2.0 组件 + 官方 FULL EFI）
+│   ├─ CMP40HX_DisplayUnlock_Tool.exe   主程序（不再内嵌 assets，同目录必须有 assets/）
+│   ├─ assets/                 外置资产（官方 v3.2.0 组件 + 官方 FULL EFI + 文档等，必须与 exe 同级）
+│   ├─ CMP40HX_DisplayUnlock_Tool.zip   发布压缩包（解压后运行）
 │   └─ 使用说明.txt
 ├─ src/
 │   ├─ main.py                 入口：GUI / --selftest / --gui-selftest / --gen3-report /
@@ -179,7 +208,7 @@ CMP40HX-Tool/
 │   │                          （1F0B/1F07/1F06）、VBIOS 补丁（V19/V17/V16）
 │   └─ app.py                  Tkinter 界面（浅色扁平主题 + 启动风险弹窗 + 3 个标签页）
 └─ assets/
-    ├─ 使用说明.txt             随 exe 打包的说明文档
+    ├─ 使用说明.txt             使用说明（随 zip 一起发布）
     ├─ icon.ico / icon.png      软件图标
     ├─ vendor/
     │   ├─ v320/                上游官方 v3.2.0 组件（来源与哈希见 README-来源.txt）
@@ -198,7 +227,7 @@ CMP40HX-Tool/
 ## 界面功能
 
 > 顶部标题栏含“关于作者”快捷按钮；3 个标签页：**1 · 写入并试跑 / 2 · 验证与文档 / 3 · 关于作者**；
-> 状态栏显示 `v1.4.4 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.0 FULL EFI`。
+> 状态栏显示 `v1.4.5 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.0 FULL EFI`。
 
 1. **启动风险弹窗（每次启动）**：提示操作风险（注册表 / ESP / UEFI 启动项 / 电源与 PCIe 设置；
    需备份 ESP、准备核显/远程桌面/恢复 U 盘、关闭 Secure Boot）与接口点不亮原因（氧化锈死、积灰、
@@ -248,6 +277,23 @@ CMP40HX-Tool/
 5. **3 · 关于作者**：作者 sbaoor 的 GitHub / 项目仓库 / Releases / Issues / Actions 链接，引用项目
    致谢（cat3399、Cyridd、官方 v3.2.0 组件与社区整合包），展望与免责声明。
 
+## 杀毒软件误报（Defender）
+
+上游官方 `40HXInstaller.exe`（SHA256 `333d8259caf204b75ada3459468eeb107f8e7082cbec4b2626d03e4030122707`）
+可能被 Windows Defender 的机器学习启发式误报为 `Trojan:Script/Wacatac.B!ml` 并隔离，表现为：
+- 旧版（≤ v1.4.4）onefile 启动时解压到 `%TEMP%\_MEI*\assets\vendor\v320\40HXInstaller.exe` 被拦，
+  杀软开启时启动报错；
+- 新版（v1.4.5+）外部 `assets\vendor\v320\40HXInstaller.exe` 被隔离，启动自检弹窗提示“启动失败”并列出缺失文件。
+
+处理方式：
+1. 暂时关闭杀毒软件，或把以下目录加入 Defender 排除项：程序所在目录、`C:\ProgramData\40HXUnlock`、
+   `C:\ProgramData\CMP40HX-Unlock`（管理员命令行：`Add-MpPreference -ExclusionPath "<目录>"`）；
+2. 重新解压完整的 `CMP40HX_DisplayUnlock_Tool.zip`（保留 exe 同级的 `assets\`）；
+3. 若已被隔离：Windows 安全中心 → 病毒和威胁防护 → 保护历史记录 → 还原 / 允许在设备上运行；
+4. 向微软提交误报：<https://www.microsoft.com/en-us/wdsi/filesubmission>（附文件与 SHA256），
+   并建议同时反馈上游 `Cyridd/cmpunlocker`。
+本工具不会修改 / 加壳上游二进制（会破坏 SHA256 校验），也不修改杀毒软件设置。
+
 ## 构建
 
 要求：Windows x64，Python 3.10+（带 tkinter，建议 3.14），已安装 PyInstaller。
@@ -256,19 +302,23 @@ CMP40HX-Tool/
 python build.py
 ```
 
-等价命令：
+等价命令（不再 `--add-data` 打包 assets，assets 作为同级外部目录随发布包分发）：
 
 ```bat
 python -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --name CMP40HX_DisplayUnlock_Tool ^
   --icon "<绝对路径>\assets\icon.ico" ^
   --hidden-import ctypes.wintypes ^
-  --add-data "<绝对路径>\assets;assets" ^
   --distpath dist --workpath build\work --specpath build ^
   src\main.py
 ```
 
 `--hidden-import ctypes.wintypes` 必须保留（vendor 脚本是运行时动态导入的）。
+
+`build.py` 完成后会：复制 exe 到 `release/`（设为 Medium 完整性级别）→ 复制整个 `assets/` 到
+`release/assets/` → 复制 `使用说明.txt` → 生成 `release/CMP40HX_DisplayUnlock_Tool.zip`
+（zip 根目录 `CMP40HX_DisplayUnlock_Tool/`）。**分发或移动程序时必须连同 `assets/` 目录一起**，
+只保留 exe 会在启动时被完整性检查拦截并提示重新解压完整 zip。
 
 ### 独立还原 exe（CMP40HX_Reset_All.exe）
 
@@ -299,11 +349,13 @@ release\CMP40HX_DisplayUnlock_Tool.exe --gui-selftest 3 st.txt :: 打包后界�
 
 `--gui-selftest <秒> <输出文件> [标签页索引0-3]`。
 
-v1.4.0 自检项（共 19 项）：`t_assets`（v320 共 13 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
+v1.4.5 自检项（共 21 项）：`t_assets`（v320 共 13 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
 `t_efi_validation`（v3.2.0 FULL 官方特征、拒绝 ZERO/ARM64/非 EFI）、`t_installer_kind`（v3.2.0 识别与
 内置安装器哈希）、`t_stripe_fix`（恒频补丁 SHA `3f943584…`、幂等、Undo 逐字节还原、篡改拒绝）、
 `t_dry_run_plan`（B/A 计划与命令、`_norm_opts`、`wrote=False`）、`t_verify_schema`（三级校验 schema /
-items / lines / counts）、`t_default_choices`（默认 v320 / 恒频 / 续跑 / 2070 模式方案 A）等。
+items / lines / counts）、`t_default_choices`（默认 v320 / 恒频 / 续跑 / 2070 模式方案 A）、
+`t_startup_integrity`（外置 assets 5 组件 + 验证脚本 ok）、`t_resource_path_external`（外部 assets 优先 /
+单文件缺失不回退 / 外部 assets 不存在回退 `_MEIPASS`）。
 
 只读检查 / 命令行打补丁（同样支持 NVGI(IFR) 整卡转储自动提取）：
 

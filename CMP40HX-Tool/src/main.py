@@ -9,6 +9,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 if not getattr(sys, "frozen", False):
@@ -585,6 +586,57 @@ def run_selftest(out_path: str | None = None) -> int:
             f"fail={res['counts']['fail']} skip={res['counts']['skip']}"
         )
 
+    def t_startup_integrity():
+        """关键组件完整性报告：5 个哈希组件 + 验证脚本全部 ok。"""
+        rep = core.startup_integrity_report()
+        assert rep["ok"], rep["bad"]
+        assert len(rep["items"]) >= 6, len(rep["items"])
+        assert all(it["state"] == "ok" for it in rep["items"])
+        assert Path(rep["assets_dir"]).is_dir()
+        return f"{len(rep['items'])} assets ok; assets_dir={rep['assets_dir']}"
+
+    def t_resource_path_external():
+        """冻结模式下优先 exe 同级外部 assets；外部 assets 不存在才回退 _MEIPASS。"""
+        orig_frozen = getattr(sys, "frozen", None)
+        orig_exe = sys.executable
+        had_meipass = hasattr(sys, "_MEIPASS")
+        orig_meipass = getattr(sys, "_MEIPASS", None)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            (base / "assets").mkdir()
+            (base / "assets" / "probe.txt").write_text("external", encoding="utf-8")
+            fake_exe = base / "Tool.exe"
+            fake_exe.write_bytes(b"")
+            try:
+                sys.frozen = True
+                sys.executable = str(fake_exe)
+                sys._MEIPASS = str(base / "meipass")
+                p = core.resource_path("assets/probe.txt")
+                assert p.resolve() == (base / "assets" / "probe.txt").resolve(), p
+                # 外部 assets 存在但单个文件缺失 → 仍指向外部（不回退内嵌，便于发现隔离）
+                p_missing = core.resource_path("assets/missing.bin")
+                assert p_missing.resolve() == (base / "assets" / "missing.bin").resolve(), p_missing
+                # 外部 assets 目录完全不存在 → 回退 _MEIPASS
+                p2 = core.resource_path("other/probe.txt")
+                assert str(p2).startswith(str(base / "meipass")), p2
+            finally:
+                if orig_frozen is None:
+                    try:
+                        del sys.frozen
+                    except Exception:
+                        pass
+                else:
+                    sys.frozen = orig_frozen
+                sys.executable = orig_exe
+                if had_meipass:
+                    sys._MEIPASS = orig_meipass
+                else:
+                    try:
+                        del sys._MEIPASS
+                    except Exception:
+                        pass
+        return "external assets preferred; missing single file stays external; fallback _MEIPASS"
+
     chk("bundled assets", t_assets)
     chk("app icon", t_icon)
     chk("vendor imports", t_imports)
@@ -604,6 +656,8 @@ def run_selftest(out_path: str | None = None) -> int:
     chk("V19 high-refresh stripe fix (12-byte + checksum, reversible)", t_stripe_fix)
     chk("one-click plan / dry-run (read-only)", t_dry_run_plan)
     chk("three-level verify_all schema", t_verify_schema)
+    chk("startup integrity (external assets)", t_startup_integrity)
+    chk("resource_path external-first", t_resource_path_external)
     lines.append("SELFTEST RESULT: " + ("PASS" if ok else "FAIL"))
     _write_report(lines, out_path)
     return 0 if ok else 1
@@ -983,6 +1037,74 @@ def _instance_mutex_handle():
         return True, None
 
 
+def startup_integrity_gate() -> bool:
+    """正常 GUI 启动前检查外部 assets 关键组件；缺失时弹窗提示关闭杀毒软件/加排除。
+
+    仅用于双击 GUI 启动（命令行自检 / dry-run / resume 不走此门），可通过环境变量
+    CMP40HX_INTEGRITY_NO_DIALOG=1 禁止弹窗（自动化测试用），只打印报告并返回 False。
+    """
+    import core
+
+    rep = core.startup_integrity_report()
+    log_path: Path | None = None
+    try:
+        log_dir = core.WORK_DIR / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "startup-integrity.log"
+        log_path.write_text(core.startup_integrity_log_text(rep), encoding="utf-8")
+    except Exception:
+        log_path = None
+    if rep.get("ok"):
+        return True
+
+    exe_dir = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent.parent
+    )
+    lines = [
+        "启动失败：工具关键组件缺失或不完整，无法继续。",
+        "",
+        "常见原因：",
+        "  • 杀毒软件（例如 Windows Defender）把上游官方组件 40HXInstaller.exe",
+        "    误报为 Trojan:Script/Wacatac.B!ml 并隔离/删除；",
+        "  • 或未完整解压发布包（v1.4.5 起 exe 需要同级的 assets 文件夹）。",
+        "",
+        "缺失或异常的文件：",
+    ]
+    for it in rep.get("bad", [])[:8]:
+        detail = f"（{it['detail']}）" if it.get("detail") else ""
+        lines.append(f"  • {it['rel']}{detail}")
+    lines += [
+        "",
+        "处理办法：",
+        "  1. 先暂时关闭杀毒软件（或把下面目录加入白名单 / 排除项）：",
+        f"     - 本工具目录：{exe_dir}",
+        r"     - C:\ProgramData\40HXUnlock",
+        r"     - C:\ProgramData\CMP40HX-Unlock",
+        "  2. 重新解压完整的发布 zip 包（必须保留与 exe 同级的 assets 文件夹，不能只保留 exe）。",
+        "  3. 若文件已被隔离：打开 Windows 安全中心 → 病毒和威胁防护 → 保护历史记录，",
+        "     找到 Trojan:Script/Wacatac.B!ml 相关条目，选择“还原”或“允许在设备上运行”。",
+        "  4. 也可向微软提交误报：https://www.microsoft.com/en-us/wdsi/filesubmission",
+        "",
+        "关闭杀毒软件或加好排除后，重新运行本工具。",
+    ]
+    body = "\n".join(lines)
+    if log_path:
+        body += f"\n\n（详细记录：{log_path}）"
+    try:
+        if os.environ.get("CMP40HX_INTEGRITY_NO_DIALOG") == "1":
+            try:
+                print(body)
+            except Exception:
+                pass
+        else:
+            ctypes.windll.user32.MessageBoxW(0, body, "CMP40HX 显示解锁工具 · 启动失败", 0x10)
+    except Exception:
+        pass
+    return False
+
+
 def main() -> int:
     argv = sys.argv[1:]
     if argv and argv[0] == "--selftest":
@@ -1031,6 +1153,8 @@ def main() -> int:
         out = argv[2] if len(argv) > 2 else None
         tab = int(argv[3]) if len(argv) > 3 else 0
         return run_gui_selftest(hold, out, tab)
+    if not startup_integrity_gate():
+        return 2
     import app as app_mod
 
     _maybe_elevate()

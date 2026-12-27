@@ -1,5 +1,5 @@
 ================================================================================
-  CMP 40HX 显示输出解锁一键工具   v1.4.4   使用说明
+  CMP 40HX 显示输出解锁一键工具   v1.4.5   使用说明
 ================================================================================
 适用显卡：ASUS CMP 40HX（TU106-100-A1，PCI 10DE:1F0B，SUBSYS 88041043，
           CG161P REV. 2.00 —— J5 DVI-D + J1 原生 DisplayPort）
@@ -11,6 +11,15 @@
 上游项目：https://github.com/Cyridd/cmpunlocker （MIT）
 流程参考：社区整合包 40HX-oneclick-v3.2.0-v3（A/B 路线、续跑、电源保护、三级校验、恒频补丁）
 
+v1.4.5 更新：资产外置 + 启动兜底（应对 Windows Defender 误报）——
+  * 发布包改为 zip（CMP40HX_DisplayUnlock_Tool.zip）：解压后 exe 与 assets 文件夹必须保持同级；
+    不再把 assets 打进 exe，启动时不再向 %TEMP% 解包 40HXInstaller.exe。
+  * Windows Defender 会把上游官方 40HXInstaller.exe 误报为 Trojan:Script/Wacatac.B!ml
+    （官方 SHA256 333d8259caf204b75ada3459468eeb107f8e7082cbec4b2626d03e4030122707）并隔离；
+    启动前程序会校验 5 个关键组件，缺失/哈希不符时弹窗明确提示：关闭杀毒软件或加排除
+    → 重新解压完整 zip → 还原被隔离文件；详细记录写入
+    %LOCALAPPDATA%\CMP40HX-Unlock\logs\startup-integrity.log。
+  * 建议排除：程序目录、C:\ProgramData\40HXUnlock、C:\ProgramData\CMP40HX-Unlock。
 v1.4.4 更新：默认勾选“2070 / 2060S 模式”（方案 A + DEVID.CFG=1，使用 NVIDIA 官方驱动）；
   若“驱动包”路径 / 默认目录未放入 621.40 或 621.47 官方驱动安装包，启动（风险弹窗关闭后）、
   勾选 2070 模式或点一键执行时会弹窗提醒，告知放入 C:\ProgramData\40HXUnlock\driver\
@@ -393,11 +402,24 @@ Layer 4  物理出图（两个口二选一，均为原生信号）：
 【4】详细操作步骤
 --------------------------------------------------------------------------------
 步骤 1  放置程序与目录
-  把 CMP40HX_DisplayUnlock_Tool.exe 放在任意固定目录（例如 D:\CMP40HX\）。
+  把发布包 CMP40HX_DisplayUnlock_Tool.zip 解压到任意固定目录（例如 D:\CMP40HX\）。
+  ★ v1.4.5 起 assets 文件夹外置，必须与 CMP40HX_DisplayUnlock_Tool.exe 保持同级，
+    不能只拷贝 exe；程序启动时会先校验关键组件，缺失会弹窗提示重新解压。
   双击会自动弹 UAC 请求管理员权限（点“是”）；单实例保护，勿同时开两个。
   一键安装会把运行文件复制到 C:\ProgramData\40HXUnlock\install，之后本工具可移动 / 删除。
   数据目录：C:\ProgramData\40HXUnlock\（install\ 运行文件、driver\ 驱动包、oneclick\ 状态与校验）；
   用户备份 / 日志 / 配置在 %LOCALAPPDATA%\CMP40HX-Unlock\（logs\、backups\、config.json）。
+
+  ⚠ 杀毒软件误报（Windows Defender）：
+  Windows Defender 可能把上游官方 40HXInstaller.exe 误报为
+  Trojan:Script/Wacatac.B!ml 并隔离。处理：
+    1) 暂时关闭杀毒软件，或把整个程序目录、C:\ProgramData\40HXUnlock、
+       C:\ProgramData\CMP40HX-Unlock 加入白名单 / 排除项；
+    2) 重新解压完整的 CMP40HX_DisplayUnlock_Tool.zip（保留同级 assets 文件夹）；
+    3) 若文件已被隔离：Windows 安全中心 → 病毒和威胁防护 → 保护历史记录 →
+       找到 Trojan:Script/Wacatac.B!ml 条目 → 还原 / 允许在设备上运行；
+    4) 可向微软提交误报：https://www.microsoft.com/en-us/wdsi/filesubmission
+       本工具不修改、不加壳上游二进制（官方 SHA256 333d8259…）。
 
 步骤 2  准备原版 VBIOS（可选，仅命令行）
   工具内置官方 V19 原版镜像（v320\v19\cmp40hx_v19.bin，327,168 B，SHA256 dfe7ed94…），
@@ -852,7 +874,7 @@ ESP 策略与日志：
 --------------------------------------------------------------------------------
 【9】版本、来源与免责声明
 --------------------------------------------------------------------------------
-工具版本：v1.4.4（2026-12-27；默认 2070 / 2060S 模式 + 驱动包缺失弹窗提醒；同步上游官方 v3.2.0 工具链：官方 FULL EFI、
+工具版本：v1.4.5（2026-12-27；assets 外置 + Defender 误报启动兜底；默认 2070 / 2060S 模式 + 驱动包缺失弹窗提醒；同步上游官方 v3.2.0 工具链：官方 FULL EFI、
   官方显示栈 -display-enable / -display-disable、高刷显存恒频补丁、电源保护、三级校验、
   一键续跑 / 自动回滚、A/B 驱动路线、只读预演）
 上游官方组件来源：CMP40HX-Windows-v3.2.0（40HXInstaller.exe / 40HXCheck.exe / 40HXUninstaller.exe /
@@ -890,7 +912,9 @@ ESP 策略与日志：
 --------------------------------------------------------------------------------
 【10】一页版快速流程
 --------------------------------------------------------------------------------
-1. 管理员运行 CMP40HX_DisplayUnlock_Tool.exe（双击会自动弹 UAC；单实例保护，勿开两个）。
+1. 把 CMP40HX_DisplayUnlock_Tool.zip 解压到固定目录（exe 与 assets 文件夹同级，不能只留 exe），
+   管理员运行 CMP40HX_DisplayUnlock_Tool.exe（双击会自动弹 UAC；单实例保护，勿开两个）。
+   若启动弹窗提示关键组件缺失：先关闭杀毒软件或加排除（见步骤 1 的 Defender 说明），再重新解压。
    启动后先阅读风险提示弹窗（接口锈死 / 氧化 / 积灰 / 接触不良等点不亮原因），点“我已知晓，继续”。
 2. 直接进入“1 · 写入并试跑”页（v1.4.3 起无“准备 EFI / VBIOS”页：一键流程固定使用内置官方
    v3.2.0 FULL EFI 与原版 V19，无需手动选择 EFI 或导出 VBIOS）。
