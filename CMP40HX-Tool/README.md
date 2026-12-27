@@ -1,12 +1,69 @@
 # CMP40HX 显示解锁一键工具（源码与构建说明）
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
-图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程，发布形态为 exe + 同级的 `assets/` 目录（打包成 zip 分发）。
-当前工具版本 **`v1.4.5`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
+图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程，发布形态为**单文件 exe**（assets 内嵌，启动时自动解压释放到临时目录）。
+当前工具版本 **`v1.4.7`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
 `40HXUninstaller.exe`、官方 FULL EFI `40HXUNLK-v3.2.0-full.efi`、`cmp40hx_v19.bin`），
 并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
 
-**v1.4.5 变更（assets 外置 + Defender 误报 / 启动失败兜底）**
+**v1.4.7 变更（启动模式选择 + NVIDIA 官方驱动自动下载 + 顶栏按钮精简）**
+- `src/app.py`：
+  - 顶栏删除“↑ 回到顶部”与“关于作者”快捷按钮（`btn_top` / `btn_header_author` 一并移除）；顶栏只留标题、
+    设备徽标与“风险说明”（`btn_risk`）。“3 · 关于作者”标签页仍在。
+  - 启动流程（风险弹窗关闭后）：若没有可用的官方驱动包，先弹“选择运行模式”窗口
+    （`_startup_mode_dialog`）：**2070 / 2060S 模式（方案 A）** 或 **保持原生 1F0B（方案 B）**；
+    选方案 A 后用 `messagebox.askyesno` 询问是否**自动下载 NVIDIA 官方驱动**，选“是”打开下载窗口
+    （`_start_driver_download` / `_poll_driver_download` / `_update_download_view`）：
+    `ttk.Progressbar` + “已下载 xx / xx MB（xx%） · 速度 xx MB/s · 剩余 xx”实时刷新，支持“取消下载”
+    （`_cancel_driver_download` 设置 `threading.Event`，后台线程清理 `.part`）。
+  - `_remind_driver_if_missing` / `_driver_missing_message` / `_refresh_driver_hint` 文案同步为
+    “启动时可自动下载，也可手动放入”。
+- `src/core.py`（`APP_VERSION` → `1.4.7`）：
+  - 新增 `OFFICIAL_DRIVER_MIRRORS` / `driver_download_mirrors()`：621.40 与 621.47 的美国站 / 国际站 / 国内镜像，
+    按序自动切换；
+  - 新增 `user_downloads_dir()`（`SHGetKnownFolderPath(FOLDERID_Downloads)` 解析系统“下载”文件夹，
+    可用环境变量 `CMP40HX_DOWNLOADS_DIR` 覆盖）、`driver_download_dir()`（直接返回系统“下载”文件夹）、
+    `format_speed()`、`format_eta()`、`DriverDownloadCancelled`；下载完成后 `driver_exe` 自动填入路径；
+    `find_driver_package()` 会扫描“下载”文件夹，但只认 `621.4x` 官方驱动（避免误认其它版本）；
+  - 新增 `download_driver_package(progress, cancel_event, urls, dest_dir, min_bytes)`：256 KB 分块流式下载到 `.part`，
+    约 1 秒滑动窗口测速（再做 0.6/0.4 平滑），每 0.2 秒回调 `{phase, url, file, downloaded, total, speed, percent, eta}`；
+    完成后校验大小与 `MZ` 头再 `os.replace` 落盘；目标目录已有完整包则直接复用；取消或失败自动清理 `.part`。
+- `src/main.py`：`--selftest` 新增第 22 项 `t_driver_download`（本地 HTTP 服务模拟 1 MB 驱动包：校验镜像列表、
+  进度/速度回调、完成事件、复用、取消抛 `DriverDownloadCancelled` 并清理 `.part`、全部镜像失败报
+  `RuntimeError`）与第 23 项 `t_driver_download_dir`（下载目录为系统“下载”文件夹；Downloads 只认 `621.4x`、
+  忽略其它版本；复用逻辑）；`t_default_choices` 增加 `btn_top`/`btn_header_author` 不存在、`_startup_mode_dialog`、
+  `_start_driver_download` 存在断言；`--gui-selftest` 的 `layout_ok` 改为断言顶栏无这两个按钮且 `btn_risk` 正常。
+
+**v1.4.6 变更（恢复单文件 exe + 界面精简 + 使用说明精简为快速版 + 独立 CHANGELOG）**
+- 发布形态：恢复单文件 `CMP40HX_DisplayUnlock_Tool.exe`（约 18 MB，`--add-data assets;assets` 内嵌全部组件，
+  启动时由 PyInstaller 引导器解压到 `%TEMP%\_MEI*`，退出自动清理）；撤销 v1.4.5 的外置 `assets/` 与发布 zip；
+  Release 直接提供 exe，下载即可运行。
+- `src/core.py`：`resource_path()` 冻结后一律读 `sys._MEIPASS`（不再读取 exe 同级 `assets/`）；
+  `startup_integrity_report()` 文档改为“解压后被杀软隔离 / 临时目录被清”场景；`APP_VERSION` 升至 `1.4.6`。
+- `src/main.py`：`startup_integrity_gate()` 文案改为单文件场景（关闭杀软 / 加排除 / 从保护历史记录还原 /
+  重新下载核对 SHA256）；`--selftest` 改名并重写 `t_resource_path_embedded`（验证只读 `_MEIPASS`、不回退 exe 同级）。
+- `build.py`：恢复 `--add-data {ASSETS};assets`，移除外置 assets 复制与 zip 生成；`release.yml` 恢复发布 exe
+  并在收集资产前断言 exe 存在且 ≥ 15 MB（确认资源已内嵌）。
+- `src/app.py`：
+  - 顶栏删除标题下的副标题行（“纯软件方案 · 不刷 SPI · 不烧熔丝 · 不改驱动文件 · 官方 v3.2.0 FULL EFI + 高刷恒频修复”）；
+  - 删除顶部整条“⚠ 硬门槛：ASUS CMP 40HX · 以管理员身份运行 · UEFI 启动（关闭 Secure Boot）”警告条
+    （`_build_warning()` 与 `_build_ui()` 中的调用一并移除），顶栏高度 88 → 58；
+  - “风险说明”按钮从警告条右侧移到顶部标题栏右侧（`self.btn_risk`，位于“关于作者”与设备徽标之间）；
+  - “↑ 回到顶部”按钮从标题栏右侧移到左侧（`self.btn_top`，标题右边）；
+  - 第一页“一键安装 / 修复”卡片与 ④ 注册表卡片之间新增“手 动 安 装”分隔标题与浅黄提示条
+    （`self.lbl_manual_sep`）：“⚠ 无特殊情况不需要手动安装：一键执行已包含下面全部步骤；仅在排查 / 修复时再分步手动操作。”
+- `src/core.py`：`APP_VERSION` 升至 `1.4.6`。
+- `src/main.py`：
+  - `--selftest` 的 `default choices` 新增源码断言：不再含 `纯软件方案` / `硬门槛` / `_build_warning`，
+    且含 `无特殊情况不需要手动安装`；
+  - `--gui-selftest` 新增 `layout_ok`（`btn_top` / `btn_risk` / `lbl_manual_sep` 文本检查）并纳入 `GUI_OK`。
+- 文档：
+  - `assets/使用说明.txt` 只保留一页“快速流程”（原【10】）+ 注意事项 + 更多信息入口，删除其余章节；
+  - 新增仓库根 `CHANGELOG.md`（v1.4.6 → v1.4.0 与 v1.3.x 要点），`build.py` / `release.yml`
+    将其复制到 `release/` 与 Release 资产；
+  - `README.md` 同步更新。
+
+**v1.4.5 变更（assets 外置 + Defender 误报 / 启动失败兜底；单文件方案已于 v1.4.6 恢复，此处留作记录）**
 - 背景：上游官方 `40HXInstaller.exe`（SHA256 `333d8259…`）被 Windows Defender 的 ML 启发式误报为
   `Trojan:Script/Wacatac.B!ml`；此前 PyInstaller onefile 每次启动都会把它解压到 `%TEMP%\_MEI*`，
   Defender 每次都会拦截 / 隔离，导致杀软开启时启动报错或运行中组件缺失。
@@ -104,8 +161,9 @@
   CLI 新增 `--dry-run [B|A] [out]`（只读预演）与 `--resume [out]`。
 - **两条驱动路线**：方案 A 为默认（2070 / 2060S 模式）：切 1F07（RTX 2070）/ 1F06（RTX 2060 SUPER），
   使用 NVIDIA 官方 621.40 / 621.47 驱动（静默 `setup.exe -s -noreboot`，必要时 `-s -clean -noreboot`）；
-  方案 B 保留现有魔改驱动（1F0B）。**本工具不会自动下载驱动**，缺失时弹窗提醒手动放入
-  `C:\ProgramData\40HXUnlock\driver\` 或程序目录的 `drivers\`。
+  方案 B 保留现有魔改驱动（1F0B）。**启动时若未找到驱动包**，会先弹窗让你选择运行模式（2070 / 2060S 模式 或
+  原生 1F0B）；选 2070 / 2060S 模式后可选择**自动下载 NVIDIA 官方驱动**（实时显示下载速度 / 进度 / 剩余时间），
+  也可手动放入系统“下载”文件夹、`C:\ProgramData\40HXUnlock\driver\` 或程序目录的 `drivers\`。
 - 移除旧 `GEN3.CFG`（残留会被清理）；`config.json` 升至 `cfg_version: 4`（默认 2070 模式 / 方案 A，
   旧配置自动迁移；旧配置中的 `efi_builtin`（`v315` / `allinone` / `full`）迁移到 `v320`）。
 
@@ -193,13 +251,12 @@ v1.3.12 修复“开启 2070 / 2060 SUPER 模式（DEVID 切换）后不认卡�
 
 ```
 CMP40HX-Tool/
-├─ build.py                    一键重新打包（PyInstaller → release/，exe + 外置 assets + zip）
+├─ build.py                    一键重新打包（PyInstaller onefile → release/，内嵌 assets）
 ├─ build_reset.py              打包独立一键还原 exe（CMP40HX_Reset_All.exe）
 ├─ release/                    构建产物（不入库）
-│   ├─ CMP40HX_DisplayUnlock_Tool.exe   主程序（不再内嵌 assets，同目录必须有 assets/）
-│   ├─ assets/                 外置资产（官方 v3.2.0 组件 + 官方 FULL EFI + 文档等，必须与 exe 同级）
-│   ├─ CMP40HX_DisplayUnlock_Tool.zip   发布压缩包（解压后运行）
-│   └─ 使用说明.txt
+│   ├─ CMP40HX_DisplayUnlock_Tool.exe   主程序（单文件，内嵌 assets，约 18 MB）
+│   ├─ 使用说明.txt             快速版使用说明（随 Release 发布）
+│   └─ CHANGELOG.md            版本更新日志（来自仓库根 CHANGELOG.md）
 ├─ src/
 │   ├─ main.py                 入口：GUI / --selftest / --gui-selftest / --gen3-report /
 │   │                          --dry-run / --resume / --check-vbios / --patch-vbios
@@ -208,7 +265,7 @@ CMP40HX-Tool/
 │   │                          （1F0B/1F07/1F06）、VBIOS 补丁（V19/V17/V16）
 │   └─ app.py                  Tkinter 界面（浅色扁平主题 + 启动风险弹窗 + 3 个标签页）
 └─ assets/
-    ├─ 使用说明.txt             使用说明（随 zip 一起发布）
+    ├─ 使用说明.txt             快速版使用说明（一页快速流程，随 exe 一起发布）
     ├─ icon.ico / icon.png      软件图标
     ├─ vendor/
     │   ├─ v320/                上游官方 v3.2.0 组件（来源与哈希见 README-来源.txt）
@@ -226,22 +283,30 @@ CMP40HX-Tool/
 
 ## 界面功能
 
-> 顶部标题栏含“关于作者”快捷按钮；3 个标签页：**1 · 写入并试跑 / 2 · 验证与文档 / 3 · 关于作者**；
-> 状态栏显示 `v1.4.5 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.0 FULL EFI`。
+> 顶部标题栏（深色）：左侧为标题，右侧为设备徽标与“风险说明”（`btn_risk`）；“↑ 回到顶部”“关于作者”快捷按钮已于 v1.4.7 删除；
+> 3 个标签页：**1 · 写入并试跑 / 2 · 验证与文档 / 3 · 关于作者**；
+> 状态栏显示 `v1.4.7 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.0 FULL EFI`。
 
 1. **启动风险弹窗（每次启动）**：提示操作风险（注册表 / ESP / UEFI 启动项 / 电源与 PCIe 设置；
    需备份 ESP、准备核显/远程桌面/恢复 U 盘、关闭 Secure Boot）与接口点不亮原因（氧化锈死、积灰、
    接触不良、线材/转接头、EDID、睡眠 S3 等），点“我已知晓，继续”进入。
+   - **启动模式选择（v1.4.7）**：风险弹窗关闭后，若没有可用的官方驱动包，弹出“选择本次运行模式”窗口
+     （`_startup_mode_dialog`）：`2070 / 2060S 模式（方案 A）` / `保持原生 1F0B（方案 B）` / `稍后再说`。
+     选方案 A 且仍无驱动包时，`messagebox.askyesno` 询问是否自动下载 NVIDIA 官方驱动（621.40，约 1.0 GB）；
+     选“是”弹出下载窗口（`_start_driver_download`）：进度条 + “已下载 xx / xx MB（xx%） · 速度 xx MB/s · 剩余 xx”，
+     支持随时“取消下载”（清理 `.part`）；下载完成自动识别驱动包并写入日志。
 2. **浅色扁平界面 + 环境检测（只读）**：管理员 / 固件 / Secure Boot / 设备 `1F0B` `1F07` `1F06`
    在位与驱动绑定 / 显示类键 / 电源与 ASPM / Gen3 登录任务等；`--gui-selftest` 校验控件与默认值。
 3. **1 · 写入并试跑**：
+   - 顶部为自动“一键安装 / 修复”卡片；其下以“手 动 安 装”分隔标题 + 浅黄提示条（`lbl_manual_sep`：
+     “无特殊情况不需要手动安装”）与 ④⑤⑥ 手动操作区隔开。
    - **▶ 一键安装 / 修复（社区整合 v3.2.0 流程 · 推荐）**卡片：
      - 勾选 **“高刷闪屏修复（显存恒频）”**（`stripe_fix`，默认开）、**“重启后自动续跑”**
        （`resume_after_reboot`，默认开）；
      - **2070 / 2060S 模式**（`devid_swap`）默认勾选；单选 **驱动路线**（`driver_route`）：**方案 A · 切官方驱动（2070 / 2060S）**（默认） /
        **方案 B · 保留现有魔改驱动（1F0B）**；方案 A 可填驱动安装包路径（“选择…”→`_pick_driver`），
        `lbl_driver` 实时提示：找到时“方案 A 驱动包已就绪：…”，找不到时黄色提示
-       “方案 A 需要 NVIDIA 官方驱动安装包（621.40 或 621.47）：本工具不会自动下载。”+ 手动放入路径；
+       “方案 A 需要 NVIDIA 官方驱动安装包（621.40 或 621.47）：启动时会询问是否自动下载，也可手动放入。”+ 路径；
      - 右侧按钮：`▶ 一键执行（含永久解锁）`、`预演（只读，不写入）`（`btn_dry_run`）、`回滚全部改动`；
      - 启动（风险弹窗关闭后）、勾选 2070 模式、选方案 A、一键执行时若缺驱动包都会弹窗提醒；确认弹窗列出 `oneclick_plan()` 全部步骤；
        完成后按 `needs_reboot` 询问是否 `shutdown /r /t 15` 重启（`state.resume_task_registered` 时由
@@ -281,15 +346,17 @@ CMP40HX-Tool/
 
 上游官方 `40HXInstaller.exe`（SHA256 `333d8259caf204b75ada3459468eeb107f8e7082cbec4b2626d03e4030122707`）
 可能被 Windows Defender 的机器学习启发式误报为 `Trojan:Script/Wacatac.B!ml` 并隔离，表现为：
-- 旧版（≤ v1.4.4）onefile 启动时解压到 `%TEMP%\_MEI*\assets\vendor\v320\40HXInstaller.exe` 被拦，
-  杀软开启时启动报错；
-- 新版（v1.4.5+）外部 `assets\vendor\v320\40HXInstaller.exe` 被隔离，启动自检弹窗提示“启动失败”并列出缺失文件。
+- 单文件 exe 启动时把内嵌组件解压到 `%TEMP%\_MEI*\assets\vendor\v320\40HXInstaller.exe`，被拦截 / 隔离；
+  杀软开启时可能启动报错，或运行中提示组件缺失。
+- 启动前完整性检查（`startup_integrity_gate`）会校验 5 个组件 + `verify_display_state.py`，
+  被隔离 / 解压残缺时弹窗“启动失败”并列出缺失文件与处理步骤，不再直接静默报错。
+- 说明：v1.4.5 曾短暂改为外置 `assets/` + zip 分发，v1.4.6 起按用户要求恢复单文件 exe。
 
 处理方式：
 1. 暂时关闭杀毒软件，或把以下目录加入 Defender 排除项：程序所在目录、`C:\ProgramData\40HXUnlock`、
    `C:\ProgramData\CMP40HX-Unlock`（管理员命令行：`Add-MpPreference -ExclusionPath "<目录>"`）；
-2. 重新解压完整的 `CMP40HX_DisplayUnlock_Tool.zip`（保留 exe 同级的 `assets\`）；
-3. 若已被隔离：Windows 安全中心 → 病毒和威胁防护 → 保护历史记录 → 还原 / 允许在设备上运行；
+2. 若已被隔离：Windows 安全中心 → 病毒和威胁防护 → 保护历史记录 → 还原 / 允许在设备上运行，然后重新运行 exe；
+3. 仍失败时重新下载 release 的单文件 exe 并核对 `SHA256SUMS.txt`；
 4. 向微软提交误报：<https://www.microsoft.com/en-us/wdsi/filesubmission>（附文件与 SHA256），
    并建议同时反馈上游 `Cyridd/cmpunlocker`。
 本工具不会修改 / 加壳上游二进制（会破坏 SHA256 校验），也不修改杀毒软件设置。
@@ -302,12 +369,13 @@ CMP40HX-Tool/
 python build.py
 ```
 
-等价命令（不再 `--add-data` 打包 assets，assets 作为同级外部目录随发布包分发）：
+等价命令（`--add-data` 把 assets 内嵌进单文件 exe，启动时自动解压到临时目录）：
 
 ```bat
 python -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --name CMP40HX_DisplayUnlock_Tool ^
   --icon "<绝对路径>\assets\icon.ico" ^
+  --add-data "<绝对路径>\assets;assets" ^
   --hidden-import ctypes.wintypes ^
   --distpath dist --workpath build\work --specpath build ^
   src\main.py
@@ -315,10 +383,9 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed ^
 
 `--hidden-import ctypes.wintypes` 必须保留（vendor 脚本是运行时动态导入的）。
 
-`build.py` 完成后会：复制 exe 到 `release/`（设为 Medium 完整性级别）→ 复制整个 `assets/` 到
-`release/assets/` → 复制 `使用说明.txt` → 生成 `release/CMP40HX_DisplayUnlock_Tool.zip`
-（zip 根目录 `CMP40HX_DisplayUnlock_Tool/`）。**分发或移动程序时必须连同 `assets/` 目录一起**，
-只保留 exe 会在启动时被完整性检查拦截并提示重新解压完整 zip。
+`build.py` 完成后会：复制 exe 到 `release/`（设为 Medium 完整性级别）→ 复制 `使用说明.txt` 与
+`CHANGELOG.md`（同时清理旧版遗留的 `release/assets/` 与旧 zip）。**单个 exe 即可运行**，
+分发时不需要附带任何其他文件。
 
 ### 独立还原 exe（CMP40HX_Reset_All.exe）
 
@@ -349,13 +416,15 @@ release\CMP40HX_DisplayUnlock_Tool.exe --gui-selftest 3 st.txt :: 打包后界�
 
 `--gui-selftest <秒> <输出文件> [标签页索引0-3]`。
 
-v1.4.5 自检项（共 21 项）：`t_assets`（v320 共 13 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
+v1.4.7 自检项（共 23 项）：`t_assets`（v320 共 13 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
 `t_efi_validation`（v3.2.0 FULL 官方特征、拒绝 ZERO/ARM64/非 EFI）、`t_installer_kind`（v3.2.0 识别与
 内置安装器哈希）、`t_stripe_fix`（恒频补丁 SHA `3f943584…`、幂等、Undo 逐字节还原、篡改拒绝）、
 `t_dry_run_plan`（B/A 计划与命令、`_norm_opts`、`wrote=False`）、`t_verify_schema`（三级校验 schema /
-items / lines / counts）、`t_default_choices`（默认 v320 / 恒频 / 续跑 / 2070 模式方案 A）、
-`t_startup_integrity`（外置 assets 5 组件 + 验证脚本 ok）、`t_resource_path_external`（外部 assets 优先 /
-单文件缺失不回退 / 外部 assets 不存在回退 `_MEIPASS`）。
+items / lines / counts）、`t_default_choices`（默认 v320 / 恒频 / 续跑 / 2070 模式方案 A；顶栏无
+`btn_top` / `btn_header_author`）、`t_startup_integrity`（内嵌 5 组件 + 验证脚本 ok）、
+`t_resource_path_embedded`（冻结后只读 `_MEIPASS`，exe 同级旧 `assets/` 不被读取，缺失文件也不回退外部）、
+`t_driver_download`（本地 HTTP 模拟驱动包：镜像列表 / 进度与速度回调 / 复用 / 取消清理 `.part` / 全失败报错）、
+`t_driver_download_dir`（下载目录为系统“下载”文件夹；Downloads 只认 621.4x、忽略其它版本；复用逻辑）。
 
 只读检查 / 命令行打补丁（同样支持 NVGI(IFR) 整卡转储自动提取）：
 
@@ -411,8 +480,9 @@ CMP40HX_DisplayUnlock_Tool.exe --resume resume.txt
 - 本工具**不包含**任何 NVIDIA / ASUS 专有驱动文件；内置的官方 v3.2.0 组件（安装器 / 检查器 / 卸载器 /
   FULL EFI / V19 镜像）版权归原作者所有，仅用于一键流程。来源清单与 SHA256 见
   `assets/vendor/README-来源.txt`。
-- **不会自动下载任何驱动或安装包**：方案 A 需要 NVIDIA 官方 621.40 / 621.47 驱动安装包，请手动放到
-  `C:\ProgramData\40HXUnlock\driver\`（或程序目录的 `drivers\`），再点“选择…”或直接执行。
+- **驱动自动下载**：方案 A 需要 NVIDIA 官方 621.40 / 621.47 驱动安装包。启动时可选自动下载（v1.4.7 起，
+  默认依次尝试美国站 / 国际站 / 国内镜像，自动校验大小与 `MZ` 头），下载保存到**系统“下载”文件夹**；
+  也可手动放到系统“下载”文件夹、`C:\ProgramData\40HXUnlock\driver\`（或程序目录的 `drivers\`），再点“选择…”或直接执行。
 - 部署目标：`\EFI\40HX\40HXUNLK.EFI` 与 `\EFI\Boot\bootx64.efi`（原文件备份
   `bootx64.efi.40hx.bak`），UEFI 启动项名称 `40HX Unlock`；旧版自建 EFI 启动项
   （`40HX Display Unlock Test`）会在安装 / 回滚时清理。

@@ -506,6 +506,21 @@ def run_selftest(out_path: str | None = None) -> int:
             assert "_startup_driver_reminder" in src
             assert "tab_prepare" not in src and "_build_tab_prepare" not in src
             assert "efi_path = tk.StringVar" not in src
+            # v1.4.6：标题副标题行（纯软件方案）与顶部硬门槛警告条已删除；第一页有手动安装分隔提示
+            assert "纯软件方案" not in src
+            assert "硬门槛" not in src
+            assert "_build_warning" not in src
+            assert "无特殊情况不需要手动安装" in src
+            # v1.4.7：顶栏删除“回到顶部”“关于作者”快捷按钮（作者页仍在）；启动模式选择 + 自动下载驱动
+            assert "btn_top" not in src
+            assert "btn_header_author" not in src
+            assert "def _startup_mode_dialog" in src
+            assert "def _start_driver_download" in src
+            assert "自动下载 NVIDIA 官方驱动" in src
+            # v1.4.7 修正：驱动路线单选 A 在前、B 在后；驱动缺失判定不再因“官方驱动已接管”而跳过
+            assert '("A", "方案 A · 切官方驱动（2070 / 2060S）"),' in src
+            assert src.index('("A", "方案 A · 切官方驱动') < src.index('("B", "方案 B · 保留现有魔改驱动')
+            assert "return not self._official_driver_already_bound()" not in src
             assert 'if "force_j5" in c:\n            self.force_j5.set(bool(c.get("force_j5")))' in src
         return (
             "default v320 EFI (bundled, no prepare tab) + stripe_fix=True + resume=True + driver_route=A + "
@@ -595,14 +610,18 @@ def run_selftest(out_path: str | None = None) -> int:
         assert Path(rep["assets_dir"]).is_dir()
         return f"{len(rep['items'])} assets ok; assets_dir={rep['assets_dir']}"
 
-    def t_resource_path_external():
-        """冻结模式下优先 exe 同级外部 assets；外部 assets 不存在才回退 _MEIPASS。"""
+    def t_resource_path_embedded():
+        """单文件 exe（v1.4.6）：冻结后资源一律从 _MEIPASS 解压目录读取。"""
         orig_frozen = getattr(sys, "frozen", None)
         orig_exe = sys.executable
         had_meipass = hasattr(sys, "_MEIPASS")
         orig_meipass = getattr(sys, "_MEIPASS", None)
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()
+            meipass = base / "meipass"
+            (meipass / "assets").mkdir(parents=True)
+            (meipass / "assets" / "probe.txt").write_text("embedded", encoding="utf-8")
+            # exe 同级即使残留旧版外置 assets 也不应被读取
             (base / "assets").mkdir()
             (base / "assets" / "probe.txt").write_text("external", encoding="utf-8")
             fake_exe = base / "Tool.exe"
@@ -610,15 +629,12 @@ def run_selftest(out_path: str | None = None) -> int:
             try:
                 sys.frozen = True
                 sys.executable = str(fake_exe)
-                sys._MEIPASS = str(base / "meipass")
+                sys._MEIPASS = str(meipass)
                 p = core.resource_path("assets/probe.txt")
-                assert p.resolve() == (base / "assets" / "probe.txt").resolve(), p
-                # 外部 assets 存在但单个文件缺失 → 仍指向外部（不回退内嵌，便于发现隔离）
+                assert p.resolve() == (meipass / "assets" / "probe.txt").resolve(), p
+                # 内嵌缺失时仍指向 _MEIPASS（不回退 exe 同级，便于完整性检查发现被隔离）
                 p_missing = core.resource_path("assets/missing.bin")
-                assert p_missing.resolve() == (base / "assets" / "missing.bin").resolve(), p_missing
-                # 外部 assets 目录完全不存在 → 回退 _MEIPASS
-                p2 = core.resource_path("other/probe.txt")
-                assert str(p2).startswith(str(base / "meipass")), p2
+                assert p_missing.resolve() == (meipass / "assets" / "missing.bin").resolve(), p_missing
             finally:
                 if orig_frozen is None:
                     try:
@@ -635,7 +651,137 @@ def run_selftest(out_path: str | None = None) -> int:
                         del sys._MEIPASS
                     except Exception:
                         pass
-        return "external assets preferred; missing single file stays external; fallback _MEIPASS"
+        return "frozen resources read from _MEIPASS (single-file embedded assets)"
+
+    def t_driver_download():
+        """官方驱动自动下载（v1.4.7）：镜像列表、流式进度/速度回调、MZ 校验、复用、取消清理。"""
+        import http.server
+        import socketserver
+        import threading as _th
+        import urllib.parse
+
+        mirrors = core.driver_download_mirrors()
+        assert len(mirrors) >= 3 and all("nvidia" in u for u in mirrors), mirrors
+        assert "MB/s" in core.format_speed(2 * 1024 * 1024), core.format_speed(2 * 1024 * 1024)
+        assert core.format_eta(75).startswith("1 分"), core.format_eta(75)
+        assert core.format_speed(0) and core.format_eta(None) == "--"
+        ddir = core.driver_download_dir()
+        assert ddir.name.lower() == "downloads", ddir
+
+        fname = "621.40-desktop-win10-win11-64bit-international-dch-whql.exe"
+        payload = b"MZ" + (bytes(range(256)) * 4096)  # 1 MB + 2 B
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if urllib.parse.urlparse(self.path).path != "/" + fname:
+                    self.send_error(404)
+                    return
+                # 模拟 NVIDIA CDN：缺少 Referer 时返回 403（真实 CDN 即如此，v1.4.7 修正）
+                if "nvidia.com" not in (self.headers.get("Referer") or ""):
+                    self.send_error(403, "Forbidden")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                for i in range(0, len(payload), 65536):
+                    try:
+                        self.wfile.write(payload[i:i + 65536])
+                    except OSError:
+                        return
+
+            def log_message(self, *args):
+                pass
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        _th.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                dst = Path(td) / "driver"
+                url = f"http://127.0.0.1:{port}/{fname}"
+                evs: list[dict] = []
+                got = core.download_driver_package(
+                    progress=evs.append, urls=[url], dest_dir=dst, min_bytes=1024, timeout=10
+                )
+                assert got.is_file() and got.read_bytes() == payload, got
+                phases = [e["phase"] for e in evs]
+                assert "done" in phases and "downloading" in phases, phases
+                dl_evs = [e for e in evs if e["phase"] == "downloading"]
+                assert dl_evs[-1]["total"] == len(payload) and dl_evs[-1]["percent"] == 100.0
+                assert dl_evs[-1]["speed"] > 0, dl_evs[-1]
+                assert not list(dst.glob("*.part")), list(dst.glob("*.part"))
+                # 已有完整包 → 直接复用（不发请求）
+                evs2: list[dict] = []
+                got2 = core.download_driver_package(
+                    progress=evs2.append, urls=[url], dest_dir=dst, min_bytes=1024, timeout=10
+                )
+                assert got2 == got and len(evs2) == 1 and evs2[0]["phase"] == "done", evs2
+                # 取消 → 抛 DriverDownloadCancelled 且清理 .part
+                dst2 = Path(td) / "driver2"
+                cancel = _th.Event()
+
+                def _prog(msg):
+                    if msg.get("phase") == "downloading":
+                        cancel.set()
+
+                try:
+                    core.download_driver_package(
+                        progress=_prog, cancel_event=cancel, urls=[url], dest_dir=dst2,
+                        min_bytes=1024, timeout=10,
+                    )
+                except core.DriverDownloadCancelled:
+                    pass
+                else:
+                    raise AssertionError("cancel should raise DriverDownloadCancelled")
+                assert not list(dst2.glob("*.part")), list(dst2.glob("*.part"))
+                # 全部镜像失败 → RuntimeError 且不残留 .part
+                dst3 = Path(td) / "driver3"
+                try:
+                    core.download_driver_package(
+                        urls=["http://127.0.0.1:1/nope.exe"], dest_dir=dst3, min_bytes=1, timeout=3
+                    )
+                except RuntimeError as exc:
+                    assert "下载失败" in str(exc), exc
+                else:
+                    raise AssertionError("all mirrors failing should raise RuntimeError")
+                assert not list(dst3.glob("*.part")), list(dst3.glob("*.part"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        return f"{len(mirrors)} mirrors; progress/speed/eta + reuse + cancel cleanup OK"
+
+    def t_driver_download_dir():
+        """v1.4.7：自动下载保存到系统“下载”文件夹；Downloads 只认 621.4x 官方驱动。"""
+        import os as _os
+
+        orig_env = _os.environ.get("CMP40HX_DOWNLOADS_DIR")
+        orig_min = core.DRIVER_MIN_BYTES
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                _os.environ["CMP40HX_DOWNLOADS_DIR"] = td
+                core.DRIVER_MIN_BYTES = 1024
+                d = core.driver_download_dir()
+                assert d.resolve() == Path(td).resolve(), d
+                decoy = Path(td) / "566.36-desktop-win10-win11-64bit-international-dch-whql.exe"
+                decoy.write_bytes(b"MZ" + b"\0" * 4096)
+                assert core.find_driver_package(None) is None, "non-621 whql exe in Downloads must be ignored"
+                good = Path(td) / "621.40-desktop-win10-win11-64bit-international-dch-whql.exe"
+                good.write_bytes(b"MZ" + b"\0" * 4096)
+                assert core.find_driver_package(None) == good, core.find_driver_package(None)
+                assert str(Path(td)) in core.driver_manual_hint()
+                evs: list[dict] = []
+                got = core.download_driver_package(
+                    progress=evs.append, urls=["http://127.0.0.1:1/x.exe"], dest_dir=d, min_bytes=1024, timeout=3
+                )
+                assert got == good and evs and evs[0]["phase"] == "done", (got, evs)
+        finally:
+            core.DRIVER_MIN_BYTES = orig_min
+            if orig_env is None:
+                _os.environ.pop("CMP40HX_DOWNLOADS_DIR", None)
+            else:
+                _os.environ["CMP40HX_DOWNLOADS_DIR"] = orig_env
+        return "downloads dir env override + strict 621.4x match + reuse OK"
 
     chk("bundled assets", t_assets)
     chk("app icon", t_icon)
@@ -656,8 +802,10 @@ def run_selftest(out_path: str | None = None) -> int:
     chk("V19 high-refresh stripe fix (12-byte + checksum, reversible)", t_stripe_fix)
     chk("one-click plan / dry-run (read-only)", t_dry_run_plan)
     chk("three-level verify_all schema", t_verify_schema)
-    chk("startup integrity (external assets)", t_startup_integrity)
-    chk("resource_path external-first", t_resource_path_external)
+    chk("startup integrity (embedded assets)", t_startup_integrity)
+    chk("resource_path embedded _MEIPASS", t_resource_path_embedded)
+    chk("official driver download (stream/speed/cancel)", t_driver_download)
+    chk("driver download dir (system Downloads)", t_driver_download_dir)
     lines.append("SELFTEST RESULT: " + ("PASS" if ok else "FAIL"))
     _write_report(lines, out_path)
     return 0 if ok else 1
@@ -752,6 +900,14 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and win.stripe_fix.get() in (True, False)
                     and win.resume_after_reboot.get() in (True, False)
                 )
+                layout_ok = bool(
+                    not hasattr(win, "btn_top")
+                    and not hasattr(win, "btn_header_author")
+                    and hasattr(win, "btn_risk")
+                    and "风险说明" in win.btn_risk.cget("text")
+                    and hasattr(win, "lbl_manual_sep")
+                    and "无特殊情况不需要手动安装" in win.lbl_manual_sep.cget("text")
+                )
                 verify_ok = bool(
                     hasattr(win, "lbl_verify")
                     and hasattr(win, "btn_export_verify")
@@ -788,11 +944,12 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and bundled_buttons_ok
                     and bundled_installer_ok
                     and new_opts_ok
+                    and layout_ok
                     and verify_ok
                     and author_ok
                 )
                 lines = [
-                    "GUI_OK" if all_ok else "GUI_FAIL one-click/Gen3/DEVID/retry/theme/popup/bundled/opts check failed",
+                    "GUI_OK" if all_ok else "GUI_FAIL one-click/Gen3/DEVID/retry/theme/popup/bundled/opts/layout check failed",
                     f"title={win.title()}",
                     f"tabs={win.nb.index('end')}",
                     f"env_items={len(win.env_items)}",
@@ -822,7 +979,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     f"dry_run_button={win.btn_dry_run.cget('text') if hasattr(win, 'btn_dry_run') else 'missing'}",
                     f"export_verify_button={win.btn_export_verify.cget('text') if hasattr(win, 'btn_export_verify') else 'missing'}",
                     f"driver_hint={win.lbl_driver.cget('text')[:120] if hasattr(win, 'lbl_driver') else 'missing'}",
-                    f"new_opts_ok={new_opts_ok} verify_ok={verify_ok}",
+                    f"new_opts_ok={new_opts_ok} verify_ok={verify_ok} layout_ok={layout_ok}",
                     f"author_tab={author_ok} author_link={_author_link_text('author')}",
                     f"project_link={_author_link_text('project')}",
                     f"upstream_links=cat3399:{_author_link_text('cat3399')} cyridd:{_author_link_text('cyridd')}",
@@ -1038,10 +1195,13 @@ def _instance_mutex_handle():
 
 
 def startup_integrity_gate() -> bool:
-    """正常 GUI 启动前检查外部 assets 关键组件；缺失时弹窗提示关闭杀毒软件/加排除。
+    """GUI 启动前检查内嵌组件是否完整；被隔离/解压残缺时弹窗提示关闭杀毒软件。
 
-    仅用于双击 GUI 启动（命令行自检 / dry-run / resume 不走此门），可通过环境变量
-    CMP40HX_INTEGRITY_NO_DIALOG=1 禁止弹窗（自动化测试用），只打印报告并返回 False。
+    单文件 exe 启动时由引导器把内嵌 assets 解压到 %TEMP%\\_MEI*；若杀毒软件
+    （如 Defender 误报 Wacatac.B!ml）在解压后隔离/删除 40HXInstaller.exe，这里
+    会检测到缺失并给出指引。仅用于双击 GUI 启动（命令行自检 / dry-run / resume
+    不走此门），可通过环境变量 CMP40HX_INTEGRITY_NO_DIALOG=1 禁止弹窗
+    （自动化测试用），只打印报告并返回 False。
     """
     import core
 
@@ -1068,7 +1228,8 @@ def startup_integrity_gate() -> bool:
         "常见原因：",
         "  • 杀毒软件（例如 Windows Defender）把上游官方组件 40HXInstaller.exe",
         "    误报为 Trojan:Script/Wacatac.B!ml 并隔离/删除；",
-        "  • 或未完整解压发布包（v1.4.5 起 exe 需要同级的 assets 文件夹）。",
+        "  • 单文件 exe 启动时会把内嵌资产解压到 %TEMP%\\_MEI* 临时目录，",
+        "    杀毒软件扫描/清理该目录后会缺文件（或解压被拦截）。",
         "",
         "缺失或异常的文件：",
     ]
@@ -1082,10 +1243,11 @@ def startup_integrity_gate() -> bool:
         f"     - 本工具目录：{exe_dir}",
         r"     - C:\ProgramData\40HXUnlock",
         r"     - C:\ProgramData\CMP40HX-Unlock",
-        "  2. 重新解压完整的发布 zip 包（必须保留与 exe 同级的 assets 文件夹，不能只保留 exe）。",
-        "  3. 若文件已被隔离：打开 Windows 安全中心 → 病毒和威胁防护 → 保护历史记录，",
+        "  2. 若刚被杀毒软件拦截过，从“保护历史记录”还原被隔离的文件，然后重新运行本工具。",
+        "  3. 仍失败时重新下载 release 的 CMP40HX_DisplayUnlock_Tool.exe（核对 SHA256SUMS.txt）。",
+        "  4. 若文件已被隔离：打开 Windows 安全中心 → 病毒和威胁防护 → 保护历史记录，",
         "     找到 Trojan:Script/Wacatac.B!ml 相关条目，选择“还原”或“允许在设备上运行”。",
-        "  4. 也可向微软提交误报：https://www.microsoft.com/en-us/wdsi/filesubmission",
+        "  5. 也可向微软提交误报：https://www.microsoft.com/en-us/wdsi/filesubmission",
         "",
         "关闭杀毒软件或加好排除后，重新运行本工具。",
     ]

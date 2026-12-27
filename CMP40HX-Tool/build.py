@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""重新打包 CMP40HX 显示解锁一键工具（PyInstaller exe + 外置 assets）。
+"""重新打包 CMP40HX 显示解锁一键工具（PyInstaller 单文件 exe，内嵌 assets）。
 
-v1.4.5 起 assets 不再打进 exe，而是与 exe 同目录发布：避免上游 40HXInstaller.exe
-每次启动都被解压到 %TEMP%\\_MEI* 触发 Defender 误报（Wacatac.B!ml）隔离，也便于
-用户把固定目录一次性加入排除项。发布物同时打包成 zip（解压后运行）。
+v1.4.6 起恢复单文件分发：assets 通过 --add-data 全部打进 exe，启动时由
+PyInstaller 引导器解压到 %TEMP%\\_MEI* 临时目录，运行完自动清理；用户只需
+一个 exe 即可运行（v1.4.5 的“外置 assets + zip”方案已撤销）。
     python build.py
 
 产物：
-    release/CMP40HX_DisplayUnlock_Tool.exe
-    release/assets/                       （必须与 exe 同级）
+    release/CMP40HX_DisplayUnlock_Tool.exe   单文件（内嵌 assets，约 19 MB）
     release/使用说明.txt
-    release/CMP40HX_DisplayUnlock_Tool.zip
+    release/CHANGELOG.md
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ import os
 import shutil
 import subprocess
 import sys
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -92,6 +90,8 @@ def main() -> int:
         EXE_NAME,
         "--icon",
         str(icon),
+        "--add-data",
+        f"{ASSETS};assets",
         "--hidden-import",
         "ctypes.wintypes",
         "--distpath",
@@ -119,31 +119,28 @@ def main() -> int:
     shutil.copyfile(exe, rel_exe)
     restore_medium_integrity(rel_exe)
 
-    # v1.4.5：assets 外置到 exe 同级目录，不打进 exe —— 避免 40HXInstaller.exe
-    # 每次启动都被解压到 %TEMP%\_MEI*，触发 Defender 误报（Wacatac.B!ml）隔离。
+    # v1.4.6：恢复单文件 —— assets 已通过 --add-data 内嵌进 exe，启动时解压到
+    # %TEMP%\_MEI*；不再需要外置 assets 目录，也不再生成发布 zip。
     rel_assets = RELEASE / "assets"
     if rel_assets.exists():
         shutil.rmtree(rel_assets, ignore_errors=True)
-    shutil.copytree(ASSETS, rel_assets)
+    old_zip = RELEASE / f"{EXE_NAME}.zip"
+    if old_zip.exists():
+        try:
+            old_zip.unlink()
+        except OSError:
+            pass
     shutil.copyfile(ASSETS / "使用说明.txt", RELEASE / "使用说明.txt")
-
-    # 发布 zip：解压后得到独立目录；exe 与 assets 必须一起保留
-    zip_path = RELEASE / f"{EXE_NAME}.zip"
-    if zip_path.exists():
-        zip_path.unlink()
-    top = EXE_NAME
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.write(rel_exe, f"{top}/{rel_exe.name}")
-        zf.write(RELEASE / "使用说明.txt", f"{top}/使用说明.txt")
-        for f in sorted(rel_assets.rglob("*")):
-            if f.is_file():
-                zf.write(f, f"{top}/{f.relative_to(RELEASE).as_posix()}")
+    # 仓库根 CHANGELOG.md 一并放入发布目录（使用说明快速版指向它）
+    changelog = ROOT.parent / "CHANGELOG.md"
+    if changelog.is_file():
+        shutil.copyfile(changelog, RELEASE / "CHANGELOG.md")
 
     print("已输出：")
-    print("  ", rel_exe, f"({rel_exe.stat().st_size / 1024 / 1024:.2f} MB)")
-    print("  ", rel_assets, "（外部资产目录，必须与 exe 同级）")
+    print("  ", rel_exe, f"({rel_exe.stat().st_size / 1024 / 1024:.2f} MB，单文件内嵌 assets)")
     print("  ", RELEASE / "使用说明.txt")
-    print("  ", zip_path, f"({zip_path.stat().st_size / 1024 / 1024:.2f} MB)")
+    if (RELEASE / "CHANGELOG.md").is_file():
+        print("  ", RELEASE / "CHANGELOG.md")
     return 0
 
 

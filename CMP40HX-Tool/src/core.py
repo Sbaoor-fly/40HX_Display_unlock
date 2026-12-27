@@ -160,21 +160,16 @@ BACKUP_DIR = WORK_DIR / "backups"
 def resource_path(rel: str) -> Path:
     """返回资源绝对路径。
 
-    v1.4.5 起 resources 不再打进 PyInstaller 单文件，冻结后优先使用 exe 同级的
-    外部 assets 目录（避免上游 40HXInstaller.exe 每次被解压到 %TEMP%\\_MEI*
-    触发 Defender 误报隔离，也避免每次启动产生新副本）；外部 assets 不存在时
-    回退 _MEIPASS（兼容旧单文件包），源码运行支持 src/ 或 CMP40HX-Tool/ 下的 assets。
+    v1.4.6 起恢复单文件 exe：assets 全部内嵌进 PyInstaller onefile，启动时由
+    引导器解压到 %TEMP%\\_MEI*（sys._MEIPASS），运行时直接读取该目录即可，
+    无需在 exe 同级放置 assets 文件夹（v1.4.5 的外置方案已撤销）。
+    源码运行支持 src/ 或 CMP40HX-Tool/ 下的 assets。
     """
     rel_path = Path(rel)
     if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        # 以顶层目录（assets）判断是否存在外部资产目录；存在即完全走外部，
-        # 缺失单个文件时不再回退内嵌（让完整性检查能发现被隔离）。
-        if (exe_dir / rel_path.parts[0]).exists():
-            return exe_dir / rel_path
         if hasattr(sys, "_MEIPASS"):
             return Path(sys._MEIPASS) / rel_path
-        return exe_dir / rel_path
+        return Path(sys.executable).resolve().parent / rel_path
     here = Path(__file__).resolve().parent
     for base in (here, here.parent):
         cand = base / rel_path
@@ -2946,7 +2941,7 @@ def shutdown_restart(delay_seconds: int = 5) -> None:
 # 说明：以下定义在运行时覆盖本文件前部的旧版同名实现，保留旧常量与旧解析器
 #       以兼容自检；新逻辑全部使用官方 40HXInstaller v3.2.0。
 # =========================================================================== #
-APP_VERSION = "1.4.5"
+APP_VERSION = "1.4.7"
 
 V320_DIR_REL = "assets/vendor/v320"
 ESP_EFI_PATH = r"\EFI\40HX\40HXUNLK.EFI"
@@ -3135,8 +3130,9 @@ def startup_integrity_report() -> dict:
     """启动前只读检查关键组件是否齐全且 SHA256 匹配。
 
     典型失败场景：
-    - 杀毒软件把 40HXInstaller.exe 误报为 Trojan:Script/Wacatac.B!ml 并隔离；
-    - 用户只复制了 exe、漏掉同级的 assets 文件夹（v1.4.5 起资产外置）。
+    - 杀毒软件把 40HXInstaller.exe 误报为 Trojan:Script/Wacatac.B!ml 并隔离
+      （单文件 exe 启动时解压到 %TEMP%\\_MEI*，隔离后运行时缺文件）；
+    - 临时目录被清理策略清空 / 解压被拦截导致组件不完整。
     """
     items: list[dict] = []
     specs = (
@@ -5554,9 +5550,10 @@ def driver_dir_hint() -> str:
 
 def driver_manual_hint() -> str:
     return (
-        "本工具不会自动下载驱动：请手动下载 NVIDIA 官方驱动（621.40 或 621.47，支持 RTX 2070 / 2060 SUPER 的 WHQL 版本），\n"
-        f"  放到：{OC_DRIVER_DIR}\\ （或程序目录的 drivers\\ 文件夹）\n"
-        f"  官方下载地址：{OFFICIAL_DRIVER_URL}"
+        "请下载 NVIDIA 官方驱动（621.40 或 621.47，支持 RTX 2070 / 2060 SUPER 的 WHQL 版本），\n"
+        f"  放到：系统“下载”文件夹（{user_downloads_dir()}）或 {OC_DRIVER_DIR}\\（程序目录的 drivers\\ 也可）\n"
+        f"  官方下载地址：{OFFICIAL_DRIVER_URL}\n"
+        "  也可以在启动时选择 2070 / 2060S 模式后让工具自动下载（保存到“下载”文件夹，实时显示速度）。"
     )
 
 
@@ -5573,6 +5570,274 @@ def _driver_package_ok(path) -> bool:
         return False
 
 
+# v1.4.7：NVIDIA 官方驱动自动下载（启动时 2070 / 2060S 模式可选）
+# 依次尝试：美国站 → 国际站 → 国内镜像站 → 621.47 备用版本
+OFFICIAL_DRIVER_MIRRORS: tuple[str, ...] = (
+    OFFICIAL_DRIVER_URL,
+    "https://international.download.nvidia.com/Windows/621.40/"
+    "621.40-desktop-win10-win11-64bit-international-dch-whql.exe",
+    "https://cn.download.nvidia.cn/Windows/621.40/"
+    "621.40-desktop-win10-win11-64bit-international-dch-whql.exe",
+    "https://us.download.nvidia.com/Windows/621.47/"
+    "621.47-desktop-win10-win11-64bit-international-dch-whql.exe",
+    "https://cn.download.nvidia.cn/Windows/621.47/"
+    "621.47-desktop-win10-win11-64bit-international-dch-whql.exe",
+)
+
+
+class DriverDownloadCancelled(Exception):
+    """用户取消 NVIDIA 驱动下载。"""
+
+
+def driver_download_mirrors() -> list[str]:
+    """可用的 NVIDIA 官方驱动下载地址（按优先级）。"""
+    return list(OFFICIAL_DRIVER_MIRRORS)
+
+
+def user_downloads_dir() -> Path:
+    """系统默认“下载”文件夹（Windows Known Folder: Downloads）。
+
+    依次用 SHGetKnownFolderPath(FOLDERID_Downloads) → 注册表 User Shell Folders →
+    %USERPROFILE%\\Downloads 兜底；可用环境变量 CMP40HX_DOWNLOADS_DIR 覆盖（测试用）。
+    """
+    env = os.environ.get("CMP40HX_DOWNLOADS_DIR")
+    if env:
+        p = Path(env).expanduser()
+        with contextlib.suppress(OSError):
+            p.mkdir(parents=True, exist_ok=True)
+        return p
+    p = None
+    try:
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        # FOLDERID_Downloads {374DE290-123F-4565-9164-39C4925E467B}
+        g = _GUID(0x374DE290, 0x123F, 0x4565, (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B))
+        pp = ctypes.c_wchar_p()
+        sh = ctypes.windll.shell32
+        sh.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_GUID), ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)
+        ]
+        sh.SHGetKnownFolderPath.restype = ctypes.c_long
+        hr = sh.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(pp))
+        if hr == 0 and pp.value:
+            p = Path(pp.value)
+        with contextlib.suppress(Exception):
+            ctypes.windll.ole32.CoTaskMemFree(pp)
+    except Exception:
+        p = None
+    if p is None:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as k:
+                val, _ = winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")
+            p = Path(os.path.expandvars(str(val)))
+        except Exception:
+            p = None
+    if p is None or not str(p):
+        p = Path.home() / "Downloads"
+    with contextlib.suppress(OSError):
+        p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def driver_download_dir() -> Path:
+    """驱动保存目录：系统默认“下载”文件夹（v1.4.7 按用户要求改到 Downloads）。"""
+    d = user_downloads_dir()
+    with contextlib.suppress(OSError):
+        d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def format_speed(bps) -> str:
+    """把字节/秒格式化为 KB/s 或 MB/s 文本。"""
+    try:
+        v = float(bps)
+    except Exception:
+        return "--"
+    if v < 0 or v != v:
+        v = 0.0
+    if v >= 1024 * 1024:
+        return f"{v / 1048576:.2f} MB/s"
+    if v >= 1024:
+        return f"{v / 1024:.0f} KB/s"
+    return f"{v:.0f} B/s"
+
+
+def format_eta(seconds) -> str:
+    """把剩余秒数格式化为“x 分 y 秒”。"""
+    try:
+        if seconds is None:
+            return "--"
+        s = float(seconds)
+        if s < 0 or s != s:
+            return "--"
+    except Exception:
+        return "--"
+    sec = int(s)
+    if sec >= 3600:
+        return f"{sec // 3600} 小时 {(sec % 3600) // 60} 分"
+    if sec >= 60:
+        return f"{sec // 60} 分 {sec % 60} 秒"
+    return f"{sec} 秒"
+
+
+def download_driver_package(progress=None, cancel_event=None, urls=None, dest_dir=None,
+                            min_bytes: int | None = None, timeout: int = 30) -> Path:
+    """流式下载 NVIDIA 官方驱动安装包（621.40 / 621.47），返回保存的文件路径。
+
+    progress(dict) 回调字段：
+      phase: connecting / downloading / done
+      url, file, downloaded(字节), total(字节，未知为 0), speed(字节/秒),
+      percent(0-100 或 None), eta(秒 或 None)
+    cancel_event: threading.Event，被 set 时中止下载、清理 .part 并抛 DriverDownloadCancelled。
+    依次尝试 urls（默认官方/国内镜像）；失败会自动切换下一个地址。
+    """
+    import threading
+    import urllib.request
+
+    if cancel_event is None:
+        cancel_event = threading.Event()
+    need = DRIVER_MIN_BYTES if min_bytes is None else int(min_bytes)
+    dest = Path(dest_dir) if dest_dir else driver_download_dir()
+    dest.mkdir(parents=True, exist_ok=True)
+    url_list = list(urls) if urls else driver_download_mirrors()
+
+    # 目标目录已有完整包则直接复用（仅认 621.4x 官方驱动，避免误用 Downloads 里其它版本）
+    try:
+        for f in sorted(dest.glob("*.exe")):
+            low = f.name.lower()
+            if not low.startswith("621.4"):
+                continue
+            if not f.is_file() or f.stat().st_size < need:
+                continue
+            with open(f, "rb") as fh:
+                if fh.read(2) != b"MZ":
+                    continue
+            if progress:
+                with contextlib.suppress(Exception):
+                    sz = f.stat().st_size
+                    progress({"phase": "done", "url": "", "file": f.name, "downloaded": sz,
+                              "total": sz, "speed": 0.0, "percent": 100.0, "eta": 0.0})
+            return f
+    except OSError:
+        pass
+
+    errors: list[str] = []
+    # v1.4.7 修正：NVIDIA CDN（us.download.nvidia.cn / Zen）对缺少 Referer 的请求直接返回
+    # 403 Forbidden，必须带浏览器式的 Referer / Accept-Language 才能下载（curl 默认不带也 403）。
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        ),
+        "Accept": "*/*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Referer": "https://www.nvidia.com/",
+    }
+    for url in url_list:
+        if cancel_event.is_set():
+            raise DriverDownloadCancelled()
+        fname = url.rsplit("/", 1)[-1].split("?")[0] or OFFICIAL_DRIVER_FILENAME
+        final = dest / fname
+        part = dest / (fname + ".part")
+        with contextlib.suppress(OSError):
+            if part.exists():
+                part.unlink()
+        try:
+            if progress:
+                with contextlib.suppress(Exception):
+                    progress({"phase": "connecting", "url": url, "file": fname, "downloaded": 0,
+                              "total": 0, "speed": 0.0, "percent": None, "eta": None})
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                try:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                except Exception:
+                    total = 0
+                done = 0
+                speed = 0.0
+                t0 = time.time()
+                win_t, win_b = t0, 0
+                last_cb = t0
+                with open(part, "wb") as fh:
+                    while True:
+                        if cancel_event.is_set():
+                            raise DriverDownloadCancelled()
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        done += len(chunk)
+                        now = time.time()
+                        if now - last_cb >= 0.2:
+                            # 约 1 秒滑动窗口的瞬时速度，再与上次做平滑
+                            if now - win_t >= 1.0:
+                                inst = (done - win_b) / max(1e-6, now - win_t)
+                                speed = inst if speed <= 0 else (speed * 0.6 + inst * 0.4)
+                                win_t, win_b = now, done
+                            pct = (done * 100.0 / total) if total > 0 else None
+                            eta = ((total - done) / speed) if (total > 0 and speed > 1) else None
+                            if progress:
+                                with contextlib.suppress(Exception):
+                                    progress({"phase": "downloading", "url": url, "file": fname,
+                                              "downloaded": done, "total": total, "speed": speed,
+                                              "percent": pct, "eta": eta})
+                            last_cb = now
+                # 结束前补发一次进度（小文件不足 0.2 秒可能未触发节流回调）
+                if done > 0:
+                    elapsed = max(1e-6, time.time() - t0)
+                    if speed <= 0:
+                        speed = done / elapsed
+                    pct = (done * 100.0 / total) if total > 0 else None
+                    eta = ((total - done) / speed) if (total > 0 and speed > 1) else None
+                    if progress:
+                        with contextlib.suppress(Exception):
+                            progress({"phase": "downloading", "url": url, "file": fname,
+                                      "downloaded": done, "total": total, "speed": speed,
+                                      "percent": pct, "eta": eta})
+                if cancel_event.is_set():
+                    raise DriverDownloadCancelled()
+                size = part.stat().st_size
+                if size < need:
+                    raise RuntimeError(f"下载文件过小（{size} 字节，至少需要 {need} 字节）")
+                with open(part, "rb") as fh:
+                    magic = fh.read(2)
+                if magic != b"MZ":
+                    raise RuntimeError("下载内容不是有效的 Windows 可执行文件（缺少 MZ 头）")
+                os.replace(part, final)
+                if progress:
+                    with contextlib.suppress(Exception):
+                        progress({"phase": "done", "url": url, "file": fname, "downloaded": size,
+                                  "total": size, "speed": speed, "percent": 100.0, "eta": 0.0})
+                return final
+        except DriverDownloadCancelled:
+            with contextlib.suppress(OSError):
+                if part.exists():
+                    part.unlink()
+            raise
+        except Exception as exc:
+            with contextlib.suppress(OSError):
+                if part.exists():
+                    part.unlink()
+            errors.append(f"{url}\n    -> {type(exc).__name__}: {exc}")
+            continue
+    detail = "\n".join(errors)
+    raise RuntimeError(
+        "NVIDIA 官方驱动下载失败（已尝试全部镜像）：\n"
+        + detail
+        + f"\n\n若全部地址返回 403：多为网络 / 代理拦截，可改用浏览器打开官方地址手动下载，"
+        + f"放到 {dest} 后重新打开工具。\n官方地址：{OFFICIAL_DRIVER_URL}"
+    )
+
+
 def find_driver_package(extra=None) -> Path | None:
     """在约定目录查找 NVIDIA 官方驱动安装包（不下载）。"""
     cands: list[Path] = []
@@ -5583,6 +5848,11 @@ def find_driver_package(extra=None) -> Path | None:
                 return ep
             return None
         cands.append(ep)
+    dl_dir = None
+    with contextlib.suppress(Exception):
+        dl_dir = user_downloads_dir()
+    if dl_dir is not None:
+        cands.append(dl_dir)
     cands.extend([
         OC_DRIVER_DIR,
         OC_ROOT / "driver",
@@ -5603,11 +5873,21 @@ def find_driver_package(extra=None) -> Path | None:
             if ds in seen or not d.is_dir():
                 continue
             seen.add(ds)
+            strict = False
+            if dl_dir is not None:
+                try:
+                    strict = d.resolve() == dl_dir.resolve()
+                except OSError:
+                    strict = False
             for f in sorted(d.glob("*.exe")):
                 low = f.name.lower()
-                if ("win10-win11-64bit" in low and "whql" in low) or low.startswith("621.4"):
-                    if _driver_package_ok(f):
-                        return f
+                if strict:
+                    # “下载”文件夹是公共目录：只认 621.4x 官方驱动，避免误用其它版本驱动
+                    hit = low.startswith("621.4")
+                else:
+                    hit = ("win10-win11-64bit" in low and "whql" in low) or low.startswith("621.4")
+                if hit and _driver_package_ok(f):
+                    return f
         except OSError:
             continue
     return None
@@ -5830,7 +6110,8 @@ def oneclick_plan(opts: dict | None = None) -> list[str]:
     if route == "A":
         plan += [
             "启用 DEVID 自动切换（DEVID.CFG=1：36 SM→RTX 2070 / 34 SM→RTX 2060 SUPER）",
-            "准备 NVIDIA 官方驱动安装包（621.40 / 621.47）：缺失时只提示手动放入 " + driver_dir_hint() + "，不会自动下载",
+            "准备 NVIDIA 官方驱动安装包（621.40 / 621.47）：启动时可选择自动下载到系统“下载”文件夹（"
+            + str(driver_download_dir()) + "），也可手动放入该目录或 " + driver_dir_hint(),
             "调用官方显示解锁：重启后设备变为 1F07/1F06 并装好官方驱动时，由续跑调用 -display-enable-swap（V19 + 16 显示键 + 备份 + DISPLAY.CFG）",
             "重启后自动静默安装官方驱动（-s -noreboot；必要时 -s -clean -noreboot）→ 写注册表 → 官方显示解锁 → 再次重启 → 最终校验",
             "注意：显卡驱动不在自动回滚范围内（回滚只还原 EFI/注册表/任务/电源；驱动需手动重装）",

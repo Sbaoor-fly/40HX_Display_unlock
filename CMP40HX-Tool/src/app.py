@@ -129,6 +129,11 @@ class App(tk.Tk):
         super().__init__()
         self._startup_popup = bool(startup_popup)
         self._risk_win = None
+        self._mode_win = None
+        self._dl_win = None
+        self._dl_q = None
+        self._dl_cancel = None
+        self._dl_thread = None
         self._driver_reminder_shown = False
         self._installer_info: dict | None = None
         self._devid_state: str | None = None
@@ -686,7 +691,6 @@ class App(tk.Tk):
     # ------------------------------------------------------------------ #
     def _build_ui(self) -> None:
         self._build_header()
-        self._build_warning()
         self._build_statusbar()
 
         self.paned = ttk.Panedwindow(self, orient="vertical")
@@ -805,21 +809,16 @@ class App(tk.Tk):
         )
 
     def _build_header(self) -> None:
-        header = tk.Frame(self, bg=NAVY, height=88)
+        header = tk.Frame(self, bg=NAVY, height=58)
         header.pack(fill="x")
         header.pack_propagate(False)
         left = tk.Frame(header, bg=NAVY)
-        left.pack(side="left", padx=24, pady=13)
+        left.pack(side="left", padx=24, pady=10)
         tk.Label(
             left, text="CMP 40HX 显示输出解锁工具", font=(self.font, 17, "bold"), fg="#f8fafc", bg=NAVY
-        ).pack(anchor="w")
-        tk.Label(
-            left,
-            text="纯软件方案 · 不刷 SPI · 不烧熔丝 · 不改驱动文件 · 官方 v3.2.0 FULL EFI + 高刷恒频修复",
-            font=(self.font, 9),
-            fg="#94a3b8",
-            bg=NAVY,
-        ).pack(anchor="w", pady=(4, 0))
+        ).pack(side="left")
+        # v1.4.6：标题副标题行与顶部警告条已移除，“↑ 回到顶部”/“关于作者”快捷按钮于 v1.4.7 删除；
+        # 顶栏右侧仅保留“风险说明”按钮（原在警告条右侧）与设备徽标。
         badge = tk.Label(
             header,
             text="ASUS CMP 40HX · 10DE:1F0B / 1F07 / 1F06",
@@ -830,30 +829,9 @@ class App(tk.Tk):
             pady=6,
         )
         badge.pack(side="right", padx=(0, 20))
-        self._btn(header, "↑ 回到顶部", self._scroll_current_to_top, "ghost", small=True, action=False).pack(
-            side="right", padx=(0, 10)
-        )
-        self.btn_header_author = self._btn(
-            header, "关于作者", lambda: self.nb.select(self.tab_author), "ghost", small=True, action=False
-        )
-        self.btn_header_author.pack(side="right", padx=(0, 6))
-        self._attach_tooltip(self.btn_header_author, "查看作者 GitHub、项目仓库与引用项目")
-
-    def _build_warning(self) -> None:
-        bar = tk.Frame(self, bg=SOFT_AMBER, height=32)
-        bar.pack(fill="x")
-        bar.pack_propagate(False)
-        tk.Label(
-            bar,
-            text="⚠ 硬门槛：ASUS CMP 40HX · 以管理员身份运行 · UEFI 启动（关闭 Secure Boot）",
-            font=(self.font, 9),
-            fg="#9a3412",
-            bg=SOFT_AMBER,
-            anchor="w",
-        ).pack(side="left", padx=16)
-        self._btn(bar, "风险说明", self._show_startup_risk, "ghost", small=True, action=False).pack(
-            side="right", padx=12, pady=3
-        )
+        self.btn_risk = self._btn(header, "风险说明", self._show_startup_risk, "ghost", small=True, action=False)
+        self.btn_risk.pack(side="right", padx=(0, 8))
+        self._attach_tooltip(self.btn_risk, "查看完整启动风险提示（每次启动也会自动弹出）")
 
     def _build_statusbar(self) -> None:
         bar = tk.Frame(self, bg="#dbe3ef", height=26)
@@ -1425,7 +1403,8 @@ class App(tk.Tk):
             else:
                 hint = core.driver_manual_hint()
                 self.lbl_driver.configure(
-                    text="方案 A 需要 NVIDIA 官方驱动安装包（621.40 或 621.47）：本工具不会自动下载。\n" + hint,
+                    text="方案 A 需要 NVIDIA 官方驱动安装包（621.40 或 621.47）：启动时会询问是否自动下载，也可手动放入。\n"
+                    + hint,
                     fg="#b45309",
                 )
                 if log or raw:
@@ -1454,9 +1433,13 @@ class App(tk.Tk):
             return False
 
     def _2070_driver_missing(self) -> bool:
-        if self._driver_package() is not None:
-            return False
-        return not self._official_driver_already_bound()
+        """没有可用的官方驱动安装包（显式路径与约定目录都找不到）。
+
+        v1.4.7 修正：不再因“当前系统已由官方驱动接管 1F07/1F06”而跳过启动询问——
+        只要本地没有官方驱动安装包，启动时仍应弹出模式选择并询问是否自动下载，
+        避免用户以为下载提示失效（已有官方驱动接管的情况会在弹窗里单独说明）。
+        """
+        return self._driver_package() is None
 
     def _driver_missing_message(self) -> tuple[str, str]:
         raw = self.driver_exe.get().strip()
@@ -1474,7 +1457,8 @@ class App(tk.Tk):
                 "",
                 core.driver_manual_hint(),
                 "",
-                "放好后可重新打开工具，或在“驱动包”栏点“选择…”指定文件。",
+                "放好后可重新打开工具，或在“驱动包”栏点“选择…”指定文件；",
+                "启动时若选 2070 / 2060S 模式且未找到驱动，会询问是否自动下载（显示实时速度）。",
             ]
         )
         return title, "\n".join(lines)
@@ -1492,11 +1476,407 @@ class App(tk.Tk):
         messagebox.showwarning(title, msg, parent=self)
         return True
 
+    # ------------------------------------------------------------------ #
+    # v1.4.7 启动模式选择 + NVIDIA 官方驱动自动下载（实时速度）
+    # ------------------------------------------------------------------ #
     def _startup_driver_reminder(self) -> None:
+        """启动后（风险弹窗关闭）若没有可用的官方驱动包：先询问模式，再询问是否自动下载。"""
         if self._driver_reminder_shown:
             return
-        self._remind_driver_if_missing()
         self._driver_reminder_shown = True
+        route = (self.driver_route.get() or DEFAULT_DRIVER_ROUTE).upper()
+        if not (self.devid_swap.get() or route == "A"):
+            return
+        if not self._2070_driver_missing():
+            return
+        self._startup_mode_dialog()
+
+    def _startup_mode_dialog(self) -> None:
+        """未找到 NVIDIA 官方驱动时，启动后弹窗选择运行模式。"""
+        if getattr(self, "_mode_win", None) is not None:
+            try:
+                if self._mode_win.winfo_exists():
+                    self._mode_win.lift()
+                    self._mode_win.focus_force()
+                    return
+            except Exception:
+                pass
+        win = tk.Toplevel(self)
+        self._mode_win = win
+        win.title("选择运行模式 · 未找到 NVIDIA 官方驱动")
+        win.configure(bg=CARD)
+        win.transient(self)
+        win.resizable(False, False)
+        try:
+            ico = core.resource_path("assets/icon.ico")
+            if ico.is_file():
+                win.iconbitmap(str(ico))
+        except Exception:
+            pass
+
+        head = tk.Frame(win, bg=NAVY)
+        head.pack(fill="x")
+        tk.Label(
+            head, text="选择本次运行模式", font=(self.font, 12, "bold"), bg=NAVY, fg="#ffffff"
+        ).pack(anchor="w", padx=18, pady=(11, 0))
+        tk.Label(
+            head,
+            text="未找到 NVIDIA 官方驱动安装包（621.40 / 621.47）",
+            font=(self.font, 9),
+            bg=NAVY,
+            fg="#cbd5e1",
+        ).pack(anchor="w", padx=18, pady=(2, 10))
+
+        body = tk.Frame(win, bg=CARD)
+        body.pack(fill="both", expand=True, padx=18, pady=(12, 4))
+        raw = self.driver_exe.get().strip()
+        where = (
+            f"当前填写路径不可用：{raw}"
+            if raw
+            else f"已检查目录：系统“下载”文件夹（{core.driver_download_dir()}）、{core.driver_dir_hint()}（以及程序目录 drivers\\）"
+        )
+        if self._official_driver_already_bound():
+            where += (
+                "\n提示：当前系统已由 NVIDIA 官方驱动接管 1F07 / 1F06（现有驱动可继续使用）；"
+                "若想在本地保留官方安装包（便于重装 / 重刷），仍可在此选择“2070 / 2060S 模式”自动下载。"
+            )
+        tk.Label(
+            body,
+            text=where,
+            font=(self.font, 9),
+            bg=CARD,
+            fg="#475569",
+            anchor="w",
+            justify="left",
+            wraplength=600,
+        ).pack(fill="x", pady=(0, 8))
+        for title, desc in (
+            (
+                "● 2070 / 2060S 模式（方案 A，推荐）",
+                "切换 DEVID → 1F07（36 SM）/ 1F06（34 SM），需要 NVIDIA 官方未修改驱动；\n"
+                "选择后工具会询问是否自动下载驱动（约 1.0 GB，实时显示下载速度与剩余时间）。",
+            ),
+            (
+                "● 原生 1F0B（方案 B）",
+                "保留当前 1F0B 魔改驱动（如 RainCandy），不需要官方驱动包，也不切换 DEVID。",
+            ),
+        ):
+            tk.Label(
+                body, text=title, font=(self.font, 10, "bold"), bg=CARD, fg=ACCENT_DARK, anchor="w"
+            ).pack(fill="x", pady=(2, 2))
+            tk.Label(
+                body,
+                text=desc,
+                font=(self.font, 9),
+                bg=CARD,
+                fg="#334155",
+                anchor="w",
+                justify="left",
+                wraplength=600,
+            ).pack(fill="x", pady=(0, 8))
+
+        tk.Frame(win, bg=BORDER, height=1).pack(fill="x")
+        foot = tk.Frame(win, bg=CARD)
+        foot.pack(fill="x", padx=18, pady=12)
+        tk.Label(
+            foot,
+            text="可点“稍后再说”关闭本窗口，保持当前界面设置。",
+            font=(self.font, 8),
+            bg=CARD,
+            fg=MUTED,
+        ).pack(side="left")
+        self._btn(foot, "稍后再说", self._close_mode_dialog, "ghost", small=True, action=False).pack(side="right")
+        self._btn(
+            foot, "保持原生 1F0B（方案 B）", lambda: self._apply_startup_mode("B"), "ghost", action=False
+        ).pack(side="right", padx=(0, 6))
+        self._btn(
+            foot, "2070 / 2060S 模式（方案 A）", lambda: self._apply_startup_mode("A"), "primary", action=False
+        ).pack(side="right", padx=(0, 6))
+
+        win.update_idletasks()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        try:
+            x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
+            y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 2)
+        except Exception:
+            x, y = 160, 120
+        win.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+        win.protocol("WM_DELETE_WINDOW", self._close_mode_dialog)
+        try:
+            win.grab_set()
+            win.focus_force()
+        except Exception:
+            pass
+
+    def _close_mode_dialog(self) -> None:
+        win = getattr(self, "_mode_win", None)
+        self._mode_win = None
+        if win is not None:
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def _apply_startup_mode(self, mode: str) -> None:
+        """应用启动模式选择：A = 2070/2060S 模式（随后询问是否自动下载驱动），B = 原生 1F0B。"""
+        mode = str(mode).upper()
+        self._close_mode_dialog()
+        if mode == "B":
+            self.driver_route.set("B")
+            self.devid_swap.set(False)
+            self._refresh_driver_hint()
+            self._refresh_devid_hint()
+            self._save_cfg()
+            self.log("启动选择：保持原生 1F0B（方案 B，使用现有魔改驱动，无需官方驱动包）", "info")
+            return
+        self.driver_route.set("A")
+        self.devid_swap.set(True)
+        self._refresh_driver_hint()
+        self._refresh_devid_hint()
+        self._save_cfg()
+        self.log("启动选择：2070 / 2060S 模式（方案 A，需要 NVIDIA 官方驱动 621.40 / 621.47）", "info")
+        if self._driver_package() is not None:
+            return
+        ok = messagebox.askyesno(
+            "自动下载 NVIDIA 官方驱动",
+            "是否自动下载 NVIDIA 官方驱动（621.40，Win10/11 64bit DCH WHQL，约 1.0 GB）？\n\n"
+            f"保存位置：{core.driver_download_dir()}\n"
+            "下载过程会显示实时下载速度、进度与剩余时间，可随时取消。\n\n"
+            "选择“否”可稍后手动放入，或在“驱动包”栏点“选择…”指定已有安装包。",
+            parent=self,
+        )
+        if ok:
+            self._start_driver_download()
+
+    def _start_driver_download(self) -> None:
+        """弹窗显示实时下载进度与速度，后台线程流式下载 NVIDIA 官方驱动。"""
+        if self._driver_package() is not None:
+            self._refresh_driver_hint(log=True)
+            return
+        if getattr(self, "_dl_win", None) is not None:
+            try:
+                if self._dl_win.winfo_exists():
+                    self._dl_win.lift()
+                    self._dl_win.focus_force()
+                    return
+            except Exception:
+                pass
+        win = tk.Toplevel(self)
+        self._dl_win = win
+        win.title("下载 NVIDIA 官方驱动")
+        win.configure(bg=CARD)
+        win.transient(self)
+        win.resizable(False, False)
+        try:
+            ico = core.resource_path("assets/icon.ico")
+            if ico.is_file():
+                win.iconbitmap(str(ico))
+        except Exception:
+            pass
+
+        head = tk.Frame(win, bg=NAVY)
+        head.pack(fill="x")
+        tk.Label(
+            head, text="正在下载 NVIDIA 官方驱动", font=(self.font, 12, "bold"), bg=NAVY, fg="#ffffff"
+        ).pack(anchor="w", padx=18, pady=(11, 0))
+        tk.Label(
+            head,
+            text="621.40 / 621.47 · Win10/11 64bit DCH WHQL · 自动切换国内镜像",
+            font=(self.font, 8),
+            bg=NAVY,
+            fg="#94a3b8",
+        ).pack(anchor="w", padx=18, pady=(2, 10))
+
+        body = tk.Frame(win, bg=CARD)
+        body.pack(fill="both", expand=True, padx=18, pady=(12, 4))
+        self._dl_name = tk.Label(
+            body, text="准备连接下载服务器…", font=(self.font, 10, "bold"), bg=CARD, fg=TEXT, anchor="w"
+        )
+        self._dl_name.pack(fill="x")
+        self._dl_bar = ttk.Progressbar(body, mode="determinate", maximum=1000, length=540)
+        self._dl_bar.pack(fill="x", pady=(8, 8))
+        self._dl_stat = tk.Label(
+            body,
+            text="已下载 0.0 MB · 速度 -- · 剩余 --",
+            font=(self.font, 9),
+            bg=CARD,
+            fg="#334155",
+            anchor="w",
+        )
+        self._dl_stat.pack(fill="x")
+        self._dl_sub = tk.Label(
+            body,
+            text=f"保存到：{core.driver_download_dir()}",
+            font=(self.font, 8),
+            bg=CARD,
+            fg=MUTED,
+            anchor="w",
+            justify="left",
+            wraplength=540,
+        )
+        self._dl_sub.pack(fill="x", pady=(4, 0))
+
+        tk.Frame(win, bg=BORDER, height=1).pack(fill="x")
+        foot = tk.Frame(win, bg=CARD)
+        foot.pack(fill="x", padx=18, pady=12)
+        tk.Label(
+            foot,
+            text="下载完成后工具会自动识别该驱动包，重启后由续跑任务静默安装。",
+            font=(self.font, 8),
+            bg=CARD,
+            fg=MUTED,
+        ).pack(side="left")
+        self._dl_btn = self._btn(foot, "取消下载", self._cancel_driver_download, "ghost", action=False)
+        self._dl_btn.pack(side="right")
+
+        win.update_idletasks()
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+        try:
+            x = self.winfo_rootx() + max(0, (self.winfo_width() - w) // 2)
+            y = self.winfo_rooty() + max(0, (self.winfo_height() - h) // 2)
+        except Exception:
+            x, y = 180, 140
+        win.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+        win.protocol("WM_DELETE_WINDOW", self._cancel_driver_download)
+
+        self._dl_cancel = threading.Event()
+        self._dl_q: queue.Queue = queue.Queue()
+        self.log("开始下载 NVIDIA 官方驱动（自动选择镜像）…", "info")
+
+        def worker() -> None:
+            try:
+                path = core.download_driver_package(progress=self._dl_q.put, cancel_event=self._dl_cancel)
+                self._dl_q.put({"phase": "_ok", "path": str(path)})
+            except core.DriverDownloadCancelled:
+                self._dl_q.put({"phase": "_cancel"})
+            except Exception as exc:  # noqa: BLE001
+                self._dl_q.put({"phase": "_error", "error": str(exc)})
+
+        self._dl_thread = threading.Thread(target=worker, daemon=True)
+        self._dl_thread.start()
+        self.after(120, self._poll_driver_download)
+
+    def _cancel_driver_download(self) -> None:
+        ev = getattr(self, "_dl_cancel", None)
+        if ev is not None:
+            ev.set()
+        btn = getattr(self, "_dl_btn", None)
+        try:
+            if btn is not None and btn.winfo_exists():
+                btn.configure(text="正在取消…", state="disabled")
+        except Exception:
+            pass
+
+    def _close_download_dialog(self) -> None:
+        win = getattr(self, "_dl_win", None)
+        self._dl_win = None
+        if win is not None:
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def _update_download_view(self, msg: dict) -> None:
+        phase = msg.get("phase")
+        fname = msg.get("file") or "NVIDIA 官方驱动"
+        if phase == "connecting":
+            if getattr(self, "_dl_name", None) is not None:
+                self._dl_name.configure(text=f"正在连接：{fname}")
+                self._dl_stat.configure(text="已下载 0.0 MB · 速度 -- · 剩余 --")
+            return
+        dl = float(msg.get("downloaded") or 0)
+        total = float(msg.get("total") or 0)
+        speed = float(msg.get("speed") or 0.0)
+        if getattr(self, "_dl_name", None) is not None:
+            self._dl_name.configure(text=f"正在下载：{fname}")
+        if total > 0:
+            pct = min(100.0, dl * 100.0 / total)
+            self._dl_bar.configure(value=int(pct * 10))
+            stat = (
+                f"已下载 {dl / 1048576:.1f} / {total / 1048576:.1f} MB（{pct:.1f}%） · "
+                f"速度 {core.format_speed(speed)} · 剩余 {core.format_eta(msg.get('eta'))}"
+            )
+        else:
+            self._dl_bar.configure(value=0)
+            stat = f"已下载 {dl / 1048576:.1f} MB · 速度 {core.format_speed(speed)}"
+        self._dl_stat.configure(text=stat)
+
+    def _poll_driver_download(self) -> None:
+        q = getattr(self, "_dl_q", None)
+        if q is None:
+            return
+        finished = None
+        last = None
+        try:
+            while True:
+                msg = q.get_nowait()
+                phase = msg.get("phase")
+                if phase in ("_ok", "_cancel", "_error"):
+                    finished = msg
+                    break
+                last = msg
+        except queue.Empty:
+            pass
+        if last is not None:
+            try:
+                self._update_download_view(last)
+            except Exception:
+                pass
+        if finished is None:
+            if getattr(self, "_dl_win", None) is not None:
+                self.after(120, self._poll_driver_download)
+            return
+        phase = finished.get("phase")
+        if phase == "_ok":
+            path = str(finished.get("path") or "")
+            try:
+                self._dl_bar.configure(value=1000)
+                self._dl_stat.configure(text="下载完成（100%）")
+            except Exception:
+                pass
+            self._close_download_dialog()
+            self._dl_q = None
+            self._dl_cancel = None
+            # 下载完成：把路径写入“驱动包”栏（保存到 config.json），并让查找/校验立即识别
+            try:
+                if path:
+                    self.driver_exe.set(path)
+            except Exception:
+                pass
+            self.log(f"NVIDIA 官方驱动下载完成：{path}", "ok")
+            self._refresh_driver_hint()
+            self._save_cfg()
+            messagebox.showinfo(
+                "驱动下载完成",
+                f"已下载 NVIDIA 官方驱动：\n{path}\n\n工具已自动识别并记入“驱动包”路径；"
+                "后续一键执行 / 重启续跑时会静默安装该驱动。",
+                parent=self,
+            )
+        elif phase == "_cancel":
+            self._close_download_dialog()
+            self._dl_q = None
+            self._dl_cancel = None
+            self.log("已取消 NVIDIA 官方驱动下载（临时文件已清理）", "warn")
+            messagebox.showinfo("已取消下载", "已取消下载并清理临时文件。\n可稍后重新执行，或手动放入驱动包。", parent=self)
+        else:
+            err = str(finished.get("error") or "未知错误")
+            self._close_download_dialog()
+            self._dl_q = None
+            self._dl_cancel = None
+            self.log("NVIDIA 官方驱动下载失败：" + err.replace("\n", " "), "err")
+            messagebox.showerror(
+                "下载失败",
+                "自动下载失败：\n" + err + "\n\n" + core.driver_manual_hint(),
+                parent=self,
+            )
 
     # ------------------------------------------------------------------ #
     # Tab 1 · 写入并试跑
@@ -1551,13 +1931,13 @@ class App(tk.Tk):
             command=self._save_cfg,
             pady=(4, 0),
         )
-        # 驱动路线（方案 B 保留现有魔改驱动 / 方案 A 切官方驱动）
+        # 驱动路线（方案 A 切官方驱动 2070/2060S · 方案 B 保留现有魔改驱动；A 在前更符合直觉）
         route_row = tk.Frame(left, bg=SOFT_BLUE)
         route_row.pack(fill="x", pady=(6, 0))
         tk.Label(route_row, text="驱动路线", font=(self.font, 9, "bold"), bg=SOFT_BLUE, fg="#1e40af").pack(side="left")
         for val, txt in (
-            ("B", "方案 B · 保留现有魔改驱动（1F0B）"),
             ("A", "方案 A · 切官方驱动（2070 / 2060S）"),
+            ("B", "方案 B · 保留现有魔改驱动（1F0B）"),
         ):
             tk.Radiobutton(
                 route_row,
@@ -1602,6 +1982,29 @@ class App(tk.Tk):
             "按当前选项只读预演：检查设备 / 内置文件 / 驱动 / 电源 / ESP / 启动项，并列出将执行的官方命令；不改任何设置",
         )
         self._btn(right, "回滚全部改动", self._rollback_all, "danger").pack(fill="x", pady=(8, 0))
+
+        # 手动安装分隔条（v1.4.6）：把自动安装（一键卡片）与下面的分步手动操作隔开
+        sep = tk.Frame(tab, bg=BG)
+        sep.pack(fill="x", pady=(10, 6))
+        tk.Frame(sep, bg=BORDER, height=1).pack(side="left", fill="x", expand=True, pady=10)
+        tk.Label(
+            sep, text="手 动 安 装", font=(self.font, 10, "bold"), bg=BG, fg="#92400e", padx=10
+        ).pack(side="left")
+        tk.Frame(sep, bg=BORDER, height=1).pack(side="left", fill="x", expand=True, pady=10)
+        self.lbl_manual_sep = tk.Label(
+            tab,
+            text="⚠ 无特殊情况不需要手动安装：一键执行已包含下面全部步骤；仅在排查 / 修复时再分步手动操作。",
+            font=(self.font, 9),
+            bg=SOFT_AMBER,
+            fg="#92400e",
+            anchor="w",
+            justify="left",
+            wraplength=0,
+            padx=14,
+            pady=6,
+        )
+        self.lbl_manual_sep.pack(fill="x", pady=(0, 8))
+        self._wrap_label(self.lbl_manual_sep, min_wrap=260, pad=28)
 
         # ④ 注册表
         b = self._card(tab)
