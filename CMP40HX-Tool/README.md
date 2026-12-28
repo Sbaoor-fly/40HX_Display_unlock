@@ -2,9 +2,99 @@
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
 图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程，发布形态为**单文件 exe**（assets 内嵌，启动时自动解压释放到临时目录）。
-当前工具版本 **`v1.4.7`**，同步上游官方 **v3.2.0** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
-`40HXUninstaller.exe`、官方 FULL EFI `40HXUNLK-v3.2.0-full.efi`、`cmp40hx_v19.bin`），
+当前工具版本 **`v1.4.8`**，同步上游官方 **v3.2.1** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
+`40HXUninstaller.exe`、官方 FULL EFI `40HXUNLK-v3.2.1-full.efi`、`cmp40hx_v19.bin`、`generate_v19.py`），
 并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
+
+**v1.4.8 变更（同步上游 v3.2.1：Gen2-only / V19 启用 GSP / PCIe 暂停清除 / 原始 VBIOS + “请不要关闭电脑”弹窗
++ SM 34/36 切换 + 驱动残留清理 + Gen3 常驻重试）**
+- 上游 v3.2.1 组件（`assets/vendor/v321/`）：
+  - `40HXInstaller.exe` `ce027cf0…`（8,319,488 B）、`40HXCheck.exe` `306d9a8f…`（4,231,168 B）、
+    `40HXUninstaller.exe` `07bfb33b…`（3,808,768 B）、`efi/40HXUNLK-v3.2.1-full.efi` `627fa2c0…`、
+    `v19/cmp40hx_v19.bin` `dfe7ed94…`、`display/patch_vbios.py` `09fd0501…`、
+    `verify_display_state.py` `5f9204f0…`、新增 `display/generate_v19.py` `01f3ba35…`；
+    另附上游 `README-upstream-v3.2.1.md` / `README-package-v3.2.1.md` / `FORK_CHANGES-upstream-v3.2.1.md` /
+    `EFI_RECOVERY-upstream-v3.2.1.md`。`v320/` 保留作兼容（自检仍校验其存在）。
+  - `core.py` 新增常量 `STOCK_04_SHA256`、`EXPECTED_STOCK_SHA256S`、`V19_04_SHA256`、`EXPECTED_V19_SHA256S`、
+    `V19_BY_STOCK_SHA256`、`PCIE_PAUSED_KEY`、`PCIE_SLOT_RE`；`detect_installer_kind()` 新增
+    `has_gen2 / has_gsp / has_pcie_resume / gen2_aware / gsp_aware`，v3.2.1 需同时具备
+    `-gen2-only`、`-display-enable-swap-gsp`、`-pcie-resume` 才判定，否则归为 `v3.2.0`（仍兼容使用，界面提示旧版）。
+  - `validate_efi_file()` 区分 v3.2.1（`image_v321`）与 v3.2.0（`image_v320`）；`vbios_state()` 识别
+    90.06.67.00.04 变体（`variant` / `stripe_capable`），0.04 不支持恒频补丁（`stripe_fix_bytes` 抛
+    `ValueError`，`apply_stripe_fix` 跳过并提示）；`display_profile_for(gsp)`、`display_key_checks(..., gsp)`、
+    `resolve_v19_for_write(v19_path, dump_path, log)`（原始 ROM / 整卡 dump → 生成对应 V19）、
+    `display_enable(..., gsp, dump_path)`、`apply_registry(..., gsp)`。
+  - **Gen2-only**：`_clear_linkspeed_keys()`、`gen3_task_mode()` 接受 `-gen2-only`、`gen3_task_target()`
+    解析 `-TargetGen N` / `-gen2-only` / `-gen3`、`register_gen3_task(..., target)`、
+    `install_gen3_retry(log, target)`、`restore_gen3_retry`、`apply_gen3_environment(..., pcie_mode="gen3")`；
+    `_gen3_target_met(gs, target)`、`_current_boot_unlocked()`、`_wait_gen3_reached(..., target)` 按目标判定；
+    `read_gen3_status()` / `_gen3_status_fresh()` 返回 `reached_gen`；`gen3_report` 新增
+    `pcie_mode` / `task_target` / `pcie_pauses`（Gen2 模式不再报缺失 `RMPcieLinkSpeed=0x5`，残留则报 issue）；
+    `verify_all` 按目标 Gen2/Gen3 校验，新增 `checks["logon_target_gen"]` / `checks["pcie_pauses"]` / `pcie_pause` 项。
+  - **PCIe 暂停**：`pcie_pauses()` 枚举 `HKLM\SOFTWARE\CMP40HX\PCIePaused`（值名 = BDF，数据 = RFC3339 + 原因），
+    `resume_pcie(bdf)` 校验 BDF 后 `DeleteValue` + `FlushKey` + 回读校验；报告与校验列出暂停原因。
+  - **一键选项**：`ONE_CLICK_DEFAULTS` / `_norm_opts` 新增 `pcie_mode`（`gen3`/`gen2`）、`display_gsp`、
+    `vbios_dump`；`oneclick_plan_commands` / `oneclick_plan` / `_oneclick_inner` / `oneclick_resume` /
+    `_resume_final` / `_resume_driver` 全链路适配（Gen2 用 `-gen2-enable` + 清 linkspeed + 不装守护；
+    GSP 用 `-display-enable-swap-gsp`；dump 生成 V19）；`dry_run` 新增 `pcie_target` / `pcie_pause` / `vbios_dump` 项。
+  - **弹窗**：新增 `_NoticePopup`（独立 daemon 线程 + tkinter 置顶窗口，可自动关闭；tkinter 不可用时回退
+    `MessageBoxTimeoutW` / `MessageBoxW` with TOPMOST|SETFOREGROUND|SYSTEM_FOREGROUND）、`popup_notice()`；
+    `shutdown_restart(delay_seconds=5, notice=None, notice_title="请不要关闭电脑")` 在发出重启后弹出倒计时提示；
+    一键续跑/驱动安装期间弹出“请不要关闭电脑”，驱动安装完成后自动关闭。
+- PowerShell：`register_gen3_task.ps1` / `gen3_retry_install.ps1` / `gen3_retry_run.ps1` 新增
+  `[ValidateSet(2, 3)][int]$TargetGen = 3`（Gen2 目标动作 `-gen2-only -silent`、跳过 `Sync-CmpLinkSpeed`、
+  `Test-Gen3Success` 按目标判定）；`linkspeed_guard_run.ps1` 检测到 `-gen2-only` 任务时跳过守护。
+- `src/app.py`：一键卡片新增“仅 Gen2（Gen2-only）”“V19 启用 GSP（仅 1F07 / 1F06）”复选框；“常用调优”区新增
+  “原始 VBIOS（可选）”行（`_pick_vbios_dump` / `_clear_vbios_dump` / `_refresh_vbios_dump_hint`）；
+  维护区新增“仅 Gen2 请求”（`_do_pcie_request(2)`）“手动 Gen3”（`_do_pcie_request(3)`）“清除 PCIe 暂停”
+  （`_do_pcie_resume`）按钮；`_do_apply` / `_do_gen3_apply` / `_after_gen3_report` / `_after_one_click` /
+  `_do_oneshot` / `_do_recover_native` 等按 Gen2 / GSP 区分文案与参数；所有自动重启前调用
+  `shutdown_restart(..., notice="…请不要关闭电脑…")`。
+- `src/main.py`：`t_assets` 增加 `display/generate_v19.py`；`t_efi_validation` 增加 v3.2.0 兼容分支；
+  `t_installer_kind` 增加 v3.2.0 fake 与 v3.2.1 新参数断言；新增第 24 项 `t_v321_features`（V19 0.04/0.06、
+  GSP profile、Gen2 计划、PCIe 暂停、`_gen3_target_met`、弹窗与“请不要关闭电脑”文案断言）；
+  `--gui-selftest` 增加新控件/选项检查。
+- 界面按钮：移除“预演（只读，不写入）”按钮（`btn_dry_run` / `_do_dry_run` / `_after_dry_run`），新增
+  “清除所有改动”按钮（`btn_clear_all` / `_do_clear_all`）：调用 `src/reset_all.py` 的 `run_reset()`，与独立
+  `CMP40HX-Reset-All.py` / `CMP40HX_Reset_All.exe` 共用同一实现（原脚本逻辑迁入 `src/reset_all.py`，根目录脚本
+  改为薄封装）。界面调用传 `include_self=False`（不结束界面自身进程）、先关闭界面日志句柄并禁止清除成功后写回
+  `config.json`（避免刚删掉的数据目录又被创建），备份输出到 exe 旁 `reset-backups\`；新增第 26 项 `t_clear_all`。
+- 文档：新增 `assets/docs/08-上游v3.2.1-修复指南.md`、`09-上游v3.2.1-说明.md`（替换 v3.2.0 版本）；
+  `使用说明.txt`、`README.md`、`CHANGELOG.md`、`assets/vendor/README-来源.txt` 同步。
+- 选项说明通俗化：一键卡片与设置项（高刷闪屏修复 / 重启后自动续跑 / 仅 Gen2 / V19 启用 GSP /
+  2070·2060S 模式 / ReBAR / 切换高性能电源计划 / 原始 VBIOS / 驱动路线）的说明改为直白口语
+  （默认要不要勾、什么情况才勾、勾了会怎样），技术术语只保留在括号里；按钮悬浮提示、启动模式
+  选择弹窗与注意事项条同步改写；“V19 启用 GSP”勾选项标签改为“仅 2070 / 2060S 模式”。
+- **关闭 +2 SM（保持 34 SM）+ 自编译 FULL EFI**：
+  - 新增 `assets/vendor/v321/efi/40HXUNLK-v3.2.1-sm.efi`（513,536 B，`ecefa104…`）：基于上游 v3.2.1 源码（MIT）
+    只新增 `\EFI\40HX\SM.CFG` 运行时开关（`CMP40HX_SM_UNLOCK_V1=1/0`；加载参数 `--no-sm-unlock` 亦可关闭）；
+    关闭时跳过 TPC +2 SM 解锁循环，保持 34 SM，DEVID 自动 → 0x1F06（RTX 2060 SUPER，`matching_swap` 与
+    `AsusDisplay2060S` 显示配置匹配），其余逻辑与官方一致。源码补丁 `assets/vendor/cmpunlocker-v3.2.1-sm-toggle.patch`
+    （core/src/fuse.rs、core/tests/fuse.rs、app/src/policy.rs、app/src/fuse.rs、app/src/unlock.rs），
+    许可 `assets/vendor/LICENSE-upstream-cmpunlocker.txt`；Rust 1.100.1 单元测试 20 项全部通过（含新增
+    `fuse_sm_unlock_toggle_keeps_34sm_and_pairs_with_2060s_display`）。
+  - `core.py`：`ESP_SM_CFG` / `SM_CFG_ENABLE` / `SM_CFG_DISABLE`、`BUNDLED_EFIS["v321_sm"]`（size+sha 校验）、
+    `efi_meta_for_mode()` / `efi_kind_for_mode()` / `runtime_efi_info()` / `runtime_sm_unlock_mode()` /
+    `current_efi_mode()` / `parse_sm_cfg()` / `write_sm_policy()`；`validate_efi_file()` 新增
+    `sm_cfg_reader` / `sm_unlock_policy` / `custom_build` / `sm_toggle_capable` 与自编译 variant；
+    `install_runtime_copy(..., sm_unlock)` 按模式复制官方或自编译 EFI；`_run_official()` 在运行副本为
+    自编译 EFI 时自动追加 `-efi <固定运行目录 EFI>`；`deploy_efi(..., sm_unlock)` 按模式部署并写 `SM.CFG`；
+    `verify_all()` 新增 `cfg_sm` 项、按部署 EFI 判断期望 SM 数并校验日志 `CMPUNLOCKER-SM: POLICY ... requested=`；
+    `_latest_efi_log()` 新增 `sm_policy_req`；`rollback_all()` / `_auto_rollback()` 把 `SM.CFG` 恢复为 1；
+    `dry_run()` 新增 `sm_unlock` / `clean_driver` / `sm_cfg` 项并比较所选模式 EFI；`ONE_CLICK_DEFAULTS` /
+    `_norm_opts()` / `oneclick_plan(_commands)()` / `_oneclick_inner()` / `_resume_driver()` 全链路适配。
+  - `app.py`：一键卡片新增“开启 SM 解锁（+2 SM：34 → 36 SM）”（默认勾选）与“装驱动前清理旧 NVIDIA 驱动残留”
+    （默认勾选）复选框并写入 `config.json`；三处手动部署（`_do_deploy_only` / `_do_oneshot` / `_do_install_daily`）
+    传 `sm_unlock`；确认弹窗/警告/状态提示（`_sm_mode_text` / `_sm_mode_warn`）、计划与续跑文案同步。
+- **吸收第三方工具（40HX 一键解锁 V3）的两项优点**：
+  - 驱动残留清理：`clean_nvidia_driver_residue()` + `_nvidia_display_adapters()` / `_nvidia_driver_packages()`：
+    仅单张 NVIDIA 显示适配器时解析 `pnputil /enum-drivers`，逐个 `pnputil /delete-driver <oemNN.inf> /uninstall /force`；
+    多 N 卡/异常自动跳过不阻断；方案 A 静默装驱动前（首次与续跑）在 `clean_driver` 勾选时执行。
+  - Gen3 常驻重试：`gen3_retry_install.ps1` 把任务触发器改为 AtStartup +45s / AtLogOn +15s / 唤醒
+    （Power-Troubleshooter EventID 1，失败跳过）/ 每 3 分钟重复（`MultipleInstances=IgnoreNew`，
+    `ExecutionTimeLimit` 2 小时），Restore 恢复单一 AtLogOn +15s；`gen3_retry_run.ps1` 新增 `-FastMinutes`
+    （默认 20，每轮快速重试后退出交给下一次触发），并在调用安装器时自动追加 `-efi <install\data\files\40HXUNLK.EFI>`
+    （官方与自编译 EFI 均能通过 `verifyInstalledFuse` 镜像一致性校验）。
 
 **v1.4.7 变更（启动模式选择 + NVIDIA 官方驱动自动下载 + 顶栏按钮精简）**
 - `src/app.py`：
@@ -260,32 +350,36 @@ CMP40HX-Tool/
 ├─ src/
 │   ├─ main.py                 入口：GUI / --selftest / --gui-selftest / --gen3-report /
 │   │                          --dry-run / --resume / --check-vbios / --patch-vbios
-│   ├─ core.py                 非界面逻辑：v3.2.0 官方工具链调用、官方显示栈、恒频补丁、电源保护、
+│   ├─ core.py                 非界面逻辑：v3.2.1 官方工具链调用、官方显示栈、恒频补丁、电源保护、
 │   │                          三级校验、一键流程 + 续跑 + 自动回滚、驱动包发现、环境检测
-│   │                          （1F0B/1F07/1F06）、VBIOS 补丁（V19/V17/V16）
-│   └─ app.py                  Tkinter 界面（浅色扁平主题 + 启动风险弹窗 + 3 个标签页）
+│   │                          （1F0B/1F07/1F06）、VBIOS 补丁（V19/V17/V16）、PCIe 暂停 / Gen2-only / 弹窗
+│   ├─ app.py                  Tkinter 界面（浅色扁平主题 + 启动风险弹窗 + 3 个标签页 + “清除所有改动”按钮）
+│   └─ reset_all.py            “清除所有改动”/ 一键还原共享实现（主界面按钮与独立 CMP40HX-Reset-All.py 共用）
 └─ assets/
     ├─ 使用说明.txt             快速版使用说明（一页快速流程，随 exe 一起发布）
     ├─ icon.ico / icon.png      软件图标
     ├─ vendor/
-    │   ├─ v320/                上游官方 v3.2.0 组件（来源与哈希见 README-来源.txt）
+    │   ├─ v321/                上游官方 v3.2.1 组件（来源与哈希见 README-来源.txt）
     │   │   ├─ 40HXInstaller.exe / 40HXCheck.exe / 40HXUninstaller.exe
-    │   │   ├─ efi/40HXUNLK-v3.2.0-full.efi（唯一内置并用于部署的 EFI）
+    │   │   ├─ efi/40HXUNLK-v3.2.1-full.efi（官方 FULL EFI，默认部署）
+    │   │   ├─ efi/40HXUNLK-v3.2.1-sm.efi（自编译 FULL EFI，SM 解锁可切换；仅关闭 SM 解锁时部署）
     │   │   ├─ v19/cmp40hx_v19.bin（V19 原版，SHA256 dfe7ed94…）
-    │   │   └─ display/patch_vbios.py · verify_display_state.py · LICENSE
+    │   │   ├─ display/patch_vbios.py · generate_v19.py · verify_display_state.py · LICENSE
+    │   │   └─ README-upstream-v3.2.1.md · README-package-v3.2.1.md · FORK_CHANGES-* · EFI_RECOVERY-*
+    │   ├─ v320/                上游官方 v3.2.0 组件（旧版兼容保留，自检要求存在）
     │   ├─ register_resume_task.ps1（40HX OneClick Resume 登录任务）
     │   ├─ register_gen3_task.ps1 / gen3_retry_*.ps1 / linkspeed_guard_*.ps1
     │   ├─ uefi_boot_helper.py
-    │   ├─ cmpunlocker-*.patch   （源码构建参考补丁，v1.4.0 不用于部署）
-    │   ├─ README-来源.txt / LICENSE-upstream-cat3399.txt
-    └─ docs/                   上游 01–07 + v3.2.0 说明与修复指南（08/09）
+    │   ├─ cmpunlocker-*.patch   （源码构建参考补丁；cmpunlocker-v3.2.1-sm-toggle.patch 为自编译 SM 开关补丁）
+    │   ├─ README-来源.txt / LICENSE-upstream-cat3399.txt / LICENSE-upstream-cmpunlocker.txt
+    └─ docs/                   上游 01–07 + v3.2.1 说明与修复指南（08/09）
 ```
 
 ## 界面功能
 
 > 顶部标题栏（深色）：左侧为标题，右侧为设备徽标与“风险说明”（`btn_risk`）；“↑ 回到顶部”“关于作者”快捷按钮已于 v1.4.7 删除；
 > 3 个标签页：**1 · 写入并试跑 / 2 · 验证与文档 / 3 · 关于作者**；
-> 状态栏显示 `v1.4.7 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.0 FULL EFI`。
+> 状态栏显示 `v1.4.8 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.1 FULL EFI`。
 
 1. **启动风险弹窗（每次启动）**：提示操作风险（注册表 / ESP / UEFI 启动项 / 电源与 PCIe 设置；
    需备份 ESP、准备核显/远程桌面/恢复 U 盘、关闭 Secure Boot）与接口点不亮原因（氧化锈死、积灰、
@@ -299,35 +393,53 @@ CMP40HX-Tool/
    在位与驱动绑定 / 显示类键 / 电源与 ASPM / Gen3 登录任务等；`--gui-selftest` 校验控件与默认值。
 3. **1 · 写入并试跑**：
    - 顶部为自动“一键安装 / 修复”卡片；其下以“手 动 安 装”分隔标题 + 浅黄提示条（`lbl_manual_sep`：
-     “无特殊情况不需要手动安装”）与 ④⑤⑥ 手动操作区隔开。
+     “无特殊情况不需要手动安装”）与手动操作区（注册表覆盖 / 部署与启动项 / 常用调优）隔开；
+     手动区卡片标题不再带 ④⑤⑥ 编号（v1.4.8）。
    - **▶ 一键安装 / 修复（社区整合 v3.2.0 流程 · 推荐）**卡片：
      - 勾选 **“高刷闪屏修复（显存恒频）”**（`stripe_fix`，默认开）、**“重启后自动续跑”**
-       （`resume_after_reboot`，默认开）；
+       （`resume_after_reboot`，默认开）；新增可选 **“仅 Gen2（Gen2-only）”**（`pcie_gen2`，默认关）
+       与 **“V19 启用 GSP（仅 1F07 / 1F06）”**（`display_gsp`，默认关）；
      - **2070 / 2060S 模式**（`devid_swap`）默认勾选；单选 **驱动路线**（`driver_route`）：**方案 A · 切官方驱动（2070 / 2060S）**（默认） /
        **方案 B · 保留现有魔改驱动（1F0B）**；方案 A 可填驱动安装包路径（“选择…”→`_pick_driver`），
        `lbl_driver` 实时提示：找到时“方案 A 驱动包已就绪：…”，找不到时黄色提示
        “方案 A 需要 NVIDIA 官方驱动安装包（621.40 或 621.47）：启动时会询问是否自动下载，也可手动放入。”+ 路径；
-     - 右侧按钮：`▶ 一键执行（含永久解锁）`、`预演（只读，不写入）`（`btn_dry_run`）、`回滚全部改动`；
+     - 右侧按钮：`▶ 一键执行（含永久解锁）`、`清除所有改动`（`btn_clear_all`，调用 `reset_all.run_reset()`
+       执行完整重置，等同独立 `CMP40HX_Reset_All.exe`；确认弹窗列出清除范围，完成后提示备份位置并需手动重启）、
+       `回滚全部改动`；
      - 启动（风险弹窗关闭后）、勾选 2070 模式、选方案 A、一键执行时若缺驱动包都会弹窗提醒；确认弹窗列出 `oneclick_plan()` 全部步骤；
        完成后按 `needs_reboot` 询问是否 `shutdown /r /t 15` 重启（`state.resume_task_registered` 时由
-       `40HX OneClick Resume` 自动续跑）。
+       `40HX OneClick Resume` 自动续跑）；自动重启前弹出置顶提示 **“请不要关闭电脑”**。
    - 一键流程（`core.oneclick_run`，返回 `ok/route/needs_reboot/stage/deferred/installer/state/result/display_enabled`）：
      固定运行目录 `C:\ProgramData\40HXUnlock\install`（复制后本工具可移动/删除）→ 电源快照 →
      `40HXInstaller.exe -y -silent -lang zh` 部署官方 FULL EFI 并注册置顶 `40HX Unlock` →
-     `-gen3-enable` + 写全部候选键 `RMPcieLinkSpeed=0x5` + Gen3 登录任务/自动重试/守护 →
-     `-display-disable` 复位 → 方案 B `-nodevid-swap` + `-display-enable <V19>`；方案 A `-devid-swap`，
-     显示解锁延后到首次重启装好官方驱动后由续跑执行 `-display-enable-swap` → 恒频补丁（勾选时）→
+     Gen3 目标：`-gen3-enable` + 写全部候选键 `RMPcieLinkSpeed=0x5` + Gen3 登录任务/自动重试/守护；
+     Gen2 目标：`-gen2-enable` + 清 `RMPcieLinkSpeed` 键 + 登录任务/自动重试（`-gen2-only`，不装守护）→
+     `-display-disable` 复位 → 方案 B `-nodevid-swap` + `-display-enable <V19>`（可选 `-display-enable-swap-gsp`）；
+     方案 A `-devid-swap`，显示解锁延后到首次重启装好官方驱动后由续跑执行 `-display-enable-swap`
+     （可选 `-display-enable-swap-gsp`）→ 恒频补丁（勾选时）→
      `REBAR.CFG=0`（清理旧 `GEN3.CFG`）→ 电源保护 → `40HX OneClick Resume` 任务 →
      重启前 `verify_all(pre_reboot=True)`；任一步失败自动 `rollback_all()`。
-   - **预演（只读）**：`core.dry_run()` 输出检查项（ok/warn/fail/skip）、将执行命令与计划，
-     `wrote=False`；不写注册表 / ESP / 电源 / 任务，非管理员也可运行；等价于 `--dry-run B`。
-   - **④ 注册表覆盖（官方显示配置 -display-enable）**：说明 16 个 RM 键、`CMP40HXDisplayBackupV1`
-     备份、冲突键清理与恒频补丁；写入由官方 `-display-enable` 完成，取消勾选恒频则写后 `undo_stripe_fix()`。
-   - **⑤ 部署与启动项（官方 v3.2.0 FULL EFI）**：部署到 `\EFI\40HX\40HXUNLK.EFI` 与
+     静默安装 NVIDIA 官方驱动期间弹出置顶提示 **“请不要关闭电脑”**（安装完成自动关闭）。
+   - **预演（只读，命令行保留）**：界面不再提供预演按钮；命令行 `--dry-run` 与 `core.dry_run()` 仍保留：
+     输出检查项（ok/warn/fail/skip）、将执行命令与计划，`wrote=False`；不写注册表 / ESP / 电源 / 任务，
+     非管理员也可运行；等价于 `--dry-run B`。
+   - **清除所有改动（等同 40HX Reset All）**：`reset_all.run_reset()` 先备份当前工具数据、显示类注册表、
+     任务与 ESP 快照到 `reset-backups\reset-YYYYMMDD-HHMMSS\`，再还原显示配置 / Gen3 / 电源 / 快速启动 /
+     ASPM / ESP 策略，清除 BootNext 与全部 40HX 启动项、还原 `bootx64.efi`、删除 ESP 上的 `\EFI\40HX` 等
+     文件与 40HX 计划任务、旧驱动服务/文件、Run 启动项与工具数据目录；完成后写入 `reset-result.json` 并只读校验残留。
+     失败时保留活动数据目录与完整备份、恢复界面日志；成功时关闭的界面日志不会被重新创建，关闭程序也不会写回 `config.json`。
+   - **注册表覆盖（官方显示配置 -display-enable）**：说明 16 个 RM 键、`CMP40HXDisplayBackupV1`
+     备份、冲突键清理与恒频补丁；写入由官方 `-display-enable`（可选 `-display-enable-swap-gsp`）完成，
+     取消勾选恒频则写后 `undo_stripe_fix()`；可在“原始 VBIOS（可选）”指定原始 ROM / 整卡 dump
+     （`vbios_dump`，`_refresh_vbios_dump_hint` 显示识别结果：V19 / 原厂 ROM 变体 / 未知）。
+   - **部署与启动项（官方 v3.2.1 FULL EFI）**：部署到 `\EFI\40HX\40HXUNLK.EFI` 与
      `\EFI\Boot\bootx64.efi`（备份 `.40hx.bak`）；仍提供仅部署、一次性试跑、设为日常、取消、查看启动项。
-   - **⑥ 常用调优 / 任务与维护**：内置安装器 v3.2.0（`bundled_installer_path()`，可自定义覆盖）、
-     应用/还原 Gen3 与电源、仅切高性能电源计划、ReBAR、DEVID 开关、恢复原生 1F0B（`-nodevid-swap` +
-     `DEVID.CFG=0`）、Gen3 自动重试安装/还原、只读检测（`gen3_report`）、按备份还原。
+   - **常用调优 / 任务与维护**：内置安装器 v3.2.1（`bundled_installer_path()`，可自定义覆盖）、
+     应用/还原 Gen3 与电源（可选仅 Gen2）、仅切高性能电源计划、ReBAR、DEVID 开关、恢复原生 1F0B
+     （`-nodevid-swap` + `DEVID.CFG=0`）、Gen3 自动重试安装/还原（按任务目标 Gen2/Gen3）、只读检测
+     （`gen3_report`）、按备份还原；维护区新增 **“仅 Gen2 请求”**（`-gen2-only -silent`）、
+     **“手动 Gen3”**（`-gen3 -silent`）、**“清除 PCIe 暂停”**（列出 `pcie_pauses()` 后逐个 `resume_pcie(bdf)`，
+     等价 `-pcie-resume`，需先彻底断开显卡电源）。
    - **回滚全部改动**（`rollback_all`）：`-display-disable`（含 Undo 恒频补丁）→ `-nodevid-swap` →
      `40HXUninstaller.exe -y -silent`（或删除已部署 EFI 并恢复 `bootx64.efi.40hx.bak`）→
      还原电源快照 → 清理自建任务与 `REBAR.CFG` / `DEVID.CFG` / `DISPLAY.CFG` 残留（返回 `ok/notes/errors`）。
@@ -336,17 +448,17 @@ CMP40HX-Tool/
      条目覆盖 `pkg_core`（内置文件哈希）/ `runtime_copy` / `esp` / `efi_deployed` / `efi_backup` /
      `cfg_devid` / `cfg_rebar` / `cfg_display` / `boot_entry` / `task_gen3` / `efi_log` / `device_live` /
      `compute` / `pcie` / `display` / `registry_link` / `display_registry` / `rebar` / `power` /
-     `pending_reboot`；标签按 `status` 显示“✔ 校验通过 / ▲ 有提醒项 / ✘ 校验未通过”与计数；
+     `pending_reboot` / `pcie_pauses` / `pcie_pause`；标签按 `status` 显示“✔ 校验通过 / ▲ 有提醒项 / ✘ 校验未通过”与计数；
      默认保存 `last-verify.json`，点“导出 JSON”（`btn_export_verify`）另存任意路径（`verify_save_json`）；
-   - 文档卡片：`使用说明.txt`、上游 `01–07`、`08-上游v3.2.0-修复指南.md`、`09-上游v3.2.0-说明.md`。
+   - 文档卡片：`使用说明.txt`、上游 `01–07`、`08-上游v3.2.1-修复指南.md`、`09-上游v3.2.1-说明.md`。
 5. **3 · 关于作者**：作者 sbaoor 的 GitHub / 项目仓库 / Releases / Issues / Actions 链接，引用项目
-   致谢（cat3399、Cyridd、官方 v3.2.0 组件与社区整合包），展望与免责声明。
+   致谢（cat3399、Cyridd、官方 v3.2.1 组件与社区整合包），展望与免责声明。
 
 ## 杀毒软件误报（Defender）
 
-上游官方 `40HXInstaller.exe`（SHA256 `333d8259caf204b75ada3459468eeb107f8e7082cbec4b2626d03e4030122707`）
+上游官方 `40HXInstaller.exe`（SHA256 `ce027cf04153b1026930a8f3a6b84af4845220919a1d4210e725c2cb2904bdf9`）
 可能被 Windows Defender 的机器学习启发式误报为 `Trojan:Script/Wacatac.B!ml` 并隔离，表现为：
-- 单文件 exe 启动时把内嵌组件解压到 `%TEMP%\_MEI*\assets\vendor\v320\40HXInstaller.exe`，被拦截 / 隔离；
+- 单文件 exe 启动时把内嵌组件解压到 `%TEMP%\_MEI*\assets\vendor\v321\40HXInstaller.exe`，被拦截 / 隔离；
   杀软开启时可能启动报错，或运行中提示组件缺失。
 - 启动前完整性检查（`startup_integrity_gate`）会校验 5 个组件 + `verify_display_state.py`，
   被隔离 / 解压残缺时弹窗“启动失败”并列出缺失文件与处理步骤，不再直接静默报错。
@@ -416,15 +528,21 @@ release\CMP40HX_DisplayUnlock_Tool.exe --gui-selftest 3 st.txt :: 打包后界�
 
 `--gui-selftest <秒> <输出文件> [标签页索引0-3]`。
 
-v1.4.7 自检项（共 23 项）：`t_assets`（v320 共 13 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
-`t_efi_validation`（v3.2.0 FULL 官方特征、拒绝 ZERO/ARM64/非 EFI）、`t_installer_kind`（v3.2.0 识别与
-内置安装器哈希）、`t_stripe_fix`（恒频补丁 SHA `3f943584…`、幂等、Undo 逐字节还原、篡改拒绝）、
-`t_dry_run_plan`（B/A 计划与命令、`_norm_opts`、`wrote=False`）、`t_verify_schema`（三级校验 schema /
-items / lines / counts）、`t_default_choices`（默认 v320 / 恒频 / 续跑 / 2070 模式方案 A；顶栏无
-`btn_top` / `btn_header_author`）、`t_startup_integrity`（内嵌 5 组件 + 验证脚本 ok）、
-`t_resource_path_embedded`（冻结后只读 `_MEIPASS`，exe 同级旧 `assets/` 不被读取，缺失文件也不回退外部）、
-`t_driver_download`（本地 HTTP 模拟驱动包：镜像列表 / 进度与速度回调 / 复用 / 取消清理 `.part` / 全失败报错）、
-`t_driver_download_dir`（下载目录为系统“下载”文件夹；Downloads 只认 621.4x、忽略其它版本；复用逻辑）。
+v1.4.8 自检项（共 26 项）：`t_assets`（v321 共 22 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
+`t_efi_validation`（v3.2.1 FULL 官方特征、兼容 v3.2.0、拒绝 ZERO/ARM64/非 EFI）、`t_installer_kind`
+（v3.2.1 新参数 / v3.2.0 / v3.1.5 / v3.1.0 / legacy 识别与内置安装器哈希）、`t_stripe_fix`（恒频补丁
+SHA `3f943584…`、幂等、Undo 逐字节还原、篡改拒绝）、`t_dry_run_plan`（B/A 计划与命令、`_norm_opts`、
+`wrote=False`）、`t_verify_schema`（三级校验 schema / items / lines / counts）、`t_default_choices`
+（默认 v321 / 恒频 / 续跑 / 2070 模式方案 A；顶栏无 `btn_top` / `btn_header_author`）、`t_startup_integrity`
+（内嵌 6 组件 + 验证脚本 ok）、`t_resource_path_embedded`（冻结后只读 `_MEIPASS`，exe 同级旧 `assets/`
+不被读取，缺失文件也不回退外部）、`t_driver_download`（本地 HTTP 模拟驱动包：镜像列表 / 进度与速度回调 /
+复用 / 取消清理 `.part` / 全失败报错）、`t_driver_download_dir`（下载目录为系统“下载”文件夹；Downloads
+只认 621.4x、忽略其它版本；复用逻辑）、`t_v321_features`（V19 0.04 变体映射、GSP profile、Gen2-only
+计划与命令、`PCIE_SLOT_RE` / `pcie_pauses` / `resume_pcie`、`_gen3_target_met`、`popup_notice` /
+`_NoticePopup` 与“请不要关闭电脑”文案、app 新选项与按钮）、`t_sm_toggle`（自编译 SM EFI 校验与标记、
+`SM.CFG` 解析、34/36 SM 计划与 dry-run 项、驱动残留清理、Gen3 常驻重试脚本与 `-efi` 注入、app 选项接线）、
+`t_clear_all`（`reset_all` 模块函数 / `run_reset` 参数 / `TASK_NAMES`、界面无预演按钮且 `btn_clear_all` 与
+`_do_clear_all` / `_suppress_cfg_save` / `include_self=False` 接线、根目录脚本与 `reset_all` 共用实现）。
 
 只读检查 / 命令行打补丁（同样支持 NVGI(IFR) 整卡转储自动提取）：
 
@@ -456,15 +574,16 @@ CMP40HX_DisplayUnlock_Tool.exe --dry-run A dry-a.txt
 CMP40HX_DisplayUnlock_Tool.exe --resume resume.txt
 ```
 
-## 与上游 v3.2.0 / 社区整合包 40HX-oneclick-v3.2.0-v3 的关系
+## 与上游 v3.2.1 / 社区整合包 40HX-oneclick-v3.2.0-v3 的关系
 
-- **上游官方 v3.2.0 工具链**：`40HXInstaller.exe`（`-y -silent -lang zh` 部署 FULL EFI 并注册
-  `40HX Unlock`；`-gen3-enable` / `-gen3`；`-devid-swap` / `-nodevid-swap`；`-display-enable` /
-  `-display-enable-swap <V19>` / `-display-disable` / `-display-status`；`-rebar`）、
-  `40HXCheck.exe -json`、`40HXUninstaller.exe -y -silent`，以及官方 FULL EFI
-  `40HXUNLK-v3.2.0-full.efi`（513,024 B，`f2fb02a6…`）、V19 原版 VBIOS（327,168 B，`dfe7ed94…`）、
-  `patch_vbios.py`、`verify_display_state.py`，全部内置于 `assets/vendor/v320/`；
-  来源与哈希见 `assets/vendor/README-来源.txt`。
+- **上游官方 v3.2.1 工具链**：`40HXInstaller.exe`（`-y -silent -lang zh` 部署 FULL EFI 并注册
+  `40HX Unlock`；`-gen3-enable` / `-gen3` / `-gen3-delay-ms` / `-gen3-status` / `-gen2-only` / `-gen2-enable`；
+  `-devid-swap` / `-nodevid-swap`；`-display-enable` / `-display-enable-swap <V19>` /
+  `-display-enable-swap-gsp <rom|v19>` / `-display-disable` / `-display-status`；`-rebar`；
+  `-pcie-resume <bdf>`）、`40HXCheck.exe -json`（含 `pcie.logon_target_gen`）、`40HXUninstaller.exe -y -silent`，
+  以及官方 FULL EFI `40HXUNLK-v3.2.1-full.efi`（513,024 B，`627fa2c0…`）、V19 原版 VBIOS（327,168 B，`dfe7ed94…`）、
+  `patch_vbios.py`、`generate_v19.py`、`verify_display_state.py`，全部内置于 `assets/vendor/v321/`；
+  `assets/vendor/v320/` 保留旧版组件作兼容。来源与哈希见 `assets/vendor/README-来源.txt`。
 - **与整合包 `40HX-oneclick-v3.2.0-v3` 的关系**：吸收其流程编排（A/B 驱动路线、重启后自动续跑、
   电源保护、失败自动回滚、三级校验、全局互斥锁）与高刷恒频补丁（V19 12 字节 + ROM[3] 校验和，
   `3f943584…`）；不包含整合包中的 NVIDIA / ASUS 专有驱动二进制，驱动安装包需用户自行提供。
@@ -477,8 +596,8 @@ CMP40HX_DisplayUnlock_Tool.exe --resume resume.txt
 
 ## 重要说明
 
-- 本工具**不包含**任何 NVIDIA / ASUS 专有驱动文件；内置的官方 v3.2.0 组件（安装器 / 检查器 / 卸载器 /
-  FULL EFI / V19 镜像）版权归原作者所有，仅用于一键流程。来源清单与 SHA256 见
+- 本工具**不包含**任何 NVIDIA / ASUS 专有驱动文件；内置的官方 v3.2.1 组件（安装器 / 检查器 / 卸载器 /
+  FULL EFI / V19 镜像 / 显示工具）版权归原作者所有，仅用于一键流程。来源清单与 SHA256 见
   `assets/vendor/README-来源.txt`。
 - **驱动自动下载**：方案 A 需要 NVIDIA 官方 621.40 / 621.47 驱动安装包。启动时可选自动下载（v1.4.7 起，
   默认依次尝试美国站 / 国际站 / 国内镜像，自动校验大小与 `MZ` 头），下载保存到**系统“下载”文件夹**；
@@ -491,7 +610,8 @@ CMP40HX_DisplayUnlock_Tool.exe --resume resume.txt
   用户备份与日志在 `%LOCALAPPDATA%\CMP40HX-Unlock\`（`logs\`、`backups\`、`config.json`）；
   ESP 策略文件为 `\EFI\40HX\DISPLAY.CFG` / `REBAR.CFG` / `DEVID.CFG`（官方写入/读取）。
 - 自检覆盖：`t_assets`、`t_efi_validation`、`t_installer_kind`、`t_stripe_fix`、`t_dry_run_plan`、
-  `t_verify_schema`、`t_default_choices` 与 GUI 自检（新选项、预演按钮、导出 JSON 按钮、默认 v320）；
+  `t_verify_schema`、`t_default_choices`、`t_v321_features`、`t_sm_toggle`、`t_clear_all` 与 GUI 自检
+  （新选项、清除所有改动按钮、导出 JSON 按钮、默认 v321）；
   真实写入流程（管理员 / ESP / 重启 / 驱动安装）仍需在实机验证。
 - 真机实测记录（2026-12-24，v1.3.x）：7-Gate 自编译 EFI 解锁成功；J5 DDC/EDID 读不到时需强制连接
   J5 才出图（1024×768 匿名屏），v1.3.13 起默认不勾选。v1.4.0 改用官方 FULL EFI + `-display-enable`

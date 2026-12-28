@@ -1,13 +1,21 @@
 # gen3_retry_run.ps1
-# Invoked by scheduled task "40HX PCIe Gen3 Bring-up" (SYSTEM, AtLogOn + 15s).
-# First re-writes RMPcieLinkSpeed=5 to every CMP 40HX display class key when the
-# value is missing / reset (driver update, DEVID key switch, system reset), then
-# repeats "40HXInstaller.exe -gen3 -silent" until PCIe link reaches Gen3, then exits.
+# Invoked by scheduled task "40HX PCIe Gen3 Bring-up" (SYSTEM):
+#   triggers = AtStartup +45s / AtLogOn +15s / wake / repeat every 3 minutes (persistent).
+# TargetGen 3 (default): re-writes RMPcieLinkSpeed=5 to every CMP 40HX display
+# class key when the value is missing / reset, then repeats
+# "40HXInstaller.exe -gen3 -silent" until PCIe link reaches Gen3, then exits.
+# TargetGen 2 (Gen2 only): skips the RMPcieLinkSpeed guard and repeats
+# "40HXInstaller.exe -gen2-only -silent" until the link reaches Gen2.
 # Stop condition: fresh C:\ProgramData\40HXUnlock\gen3_status.txt with SUCCESS: line,
-# or installer log reports cur=Gen3 xN / already running at Gen3 / SUCCESS.
+# or installer log reports cur=GenN xN / already running at GenN / SUCCESS.
+# Persistent (v1.4.8+): each run retries fast for -FastMinutes minutes (default 20, ~5s apart,
+# stops on success). If still not reached, exit this round and let the scheduled task
+# trigger again every 3 minutes (never gives up). After success the task is still
+# triggered every 3 minutes to re-apply Gen3 if it ever regresses (e.g. 0x5 reset).
 param(
     [int]$IntervalSeconds = 5,
-    [int]$MaxMinutes = 20
+    [int]$FastMinutes = 20,
+    [ValidateSet(2, 3)][int]$TargetGen = 3
 )
 $ErrorActionPreference = 'SilentlyContinue'
 
@@ -34,7 +42,11 @@ function Test-Gen3Success([datetime]$since) {
             $fi = Get-Item -LiteralPath $statusFile
             if ($fi.LastWriteTime -ge $since.AddSeconds(-2)) {
                 $tt = [IO.File]::ReadAllText($statusFile)
-                if ($tt -match '(?m)^\s*SUCCESS:') { return $true }
+                if ($tt -match '(?m)^\s*SUCCESS:') {
+                    if ($TargetGen -le 2) { return $true }
+                    # Gen2-only runs write "reached PCIe Gen2 or higher" - not a Gen3 success.
+                    if ($tt -notmatch 'reached PCIe Gen2 or higher') { return $true }
+                }
             }
         }
     } catch { }
@@ -51,13 +63,19 @@ function Test-Gen3Success([datetime]$since) {
             $fi = Get-Item -LiteralPath $lp
             if ($fi.LastWriteTime -lt $since.AddSeconds(-2)) { continue }
             $tt = [IO.File]::ReadAllText($lp)
-            if ($tt -match 'cur=Gen3\s+x\d+' -or $tt -match 'already running at Gen3' -or $tt -match 'SUCCESS:\s+\d+/\d+ CMP 40HX') { return $true }
+            if ($TargetGen -le 2) {
+                if ($tt -match 'cur=Gen[23]\s+x\d+' -or $tt -match 'already running at Gen[23]' -or $tt -match 'SUCCESS:\s+\d+/\d+ CMP 40HX') { return $true }
+            } else {
+                if ($tt -match 'cur=Gen3\s+x\d+' -or $tt -match 'already running at Gen3') { return $true }
+                if ($tt -match 'SUCCESS:\s+\d+/\d+ CMP 40HX' -and $tt -notmatch 'reached PCIe Gen2 or higher') { return $true }
+            }
         } catch { }
     }
     return $false
 }
 
 function Sync-CmpLinkSpeed {
+    if ($TargetGen -le 2) { return 'skipped (gen2-only)' }
     $classRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
     $keys = @(Get-ChildItem -Path $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })
     $seen = 0; $ok = 0; $fixed = 0; $failed = 0
@@ -89,12 +107,23 @@ function Sync-CmpLinkSpeed {
     return ("seen={0} ok={1} fixed={2} failed={3}" -f $seen, $ok, $fixed, $failed)
 }
 
+# Custom runtime EFI support: the installer verifies that the EFI on the ESP is
+# byte-identical to its selected payload. When the fixed runtime copy exists
+# (C:\ProgramData\40HXUnlock\install\data\files\40HXUNLK.EFI) pass it via -efi,
+# so both the official FULL EFI and the self-compiled SM-switchable FULL EFI work.
+$efiArgs = @()
+$runtimeEfi = Join-Path $installerState 'install\data\files\40HXUNLK.EFI'
+if (Test-Path -LiteralPath $runtimeEfi) { $efiArgs = @('-efi', $runtimeEfi) }
+$taskArgs = @()
+if ($TargetGen -le 2) { $taskArgs = @('-gen2-only', '-silent') } else { $taskArgs = @('-gen3', '-silent') }
+$taskArgs += $efiArgs
+$goalTxt = if ($TargetGen -le 2) { 'Gen2' } else { 'Gen3' }
 $script:lastLinkState = ''
-$deadline = (Get-Date).AddMinutes($MaxMinutes)
+$deadline = if ($FastMinutes -gt 0) { (Get-Date).AddMinutes($FastMinutes) } else { $null }
 $i = 0
 while ($true) {
     $i++
-    Write-RetryLog ("attempt {0}" -f $i)
+    Write-RetryLog ("attempt {0} (target={1})" -f $i, $goalTxt)
     $linkState = Sync-CmpLinkSpeed
     if ($linkState -ne $script:lastLinkState) {
         Write-RetryLog ("linkspeed state: {0}" -f $linkState)
@@ -102,14 +131,14 @@ while ($true) {
     }
     $started = Get-Date
     try {
-        Start-Process -FilePath $exe -ArgumentList '-gen3', '-silent' -Wait -WindowStyle Hidden | Out-Null
+        Start-Process -FilePath $exe -ArgumentList $taskArgs -Wait -WindowStyle Hidden | Out-Null
     } catch { }
     if (Test-Gen3Success $started) {
-        Write-RetryLog 'Gen3 reached; stop retrying.'
+        Write-RetryLog ("{0} reached; stop retrying this round." -f $goalTxt)
         exit 0
     }
-    if ((Get-Date) -ge $deadline) { break }
+    if ($null -ne $deadline -and (Get-Date) -ge $deadline) { break }
     Start-Sleep -Seconds $IntervalSeconds
 }
-Write-RetryLog ("gave up after {0} attempts ({1} min)." -f $i, $MaxMinutes)
+Write-RetryLog ("no success after {0} attempts in {1} min (target={2}); exit this round, scheduled task will retry again every 3 minutes." -f $i, $FastMinutes, $goalTxt)
 exit 0

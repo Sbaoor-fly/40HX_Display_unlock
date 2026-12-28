@@ -3,6 +3,80 @@
 CMP 40HX 显示输出解锁工具（主工具 `CMP40HX_DisplayUnlock_Tool.exe` + 一键还原 `CMP40HX_Reset_All.exe`）的版本变更记录。
 只保留对使用者有用的信息，最新版本在前。
 
+## v1.4.8（2026-12-28）
+
+**同步上游 v3.2.1（CMP40HX-Windows-v3.2.1）全部组件与新功能**
+- 内置组件升级为 v3.2.1 官方版本：`40HXInstaller.exe`（`ce027cf0…`，8,319,488 B）、
+  `40HXCheck.exe`（`306d9a8f…`，4,231,168 B）、`40HXUninstaller.exe`（`07bfb33b…`，3,808,768 B）、
+  官方 FULL EFI `40HXUNLK-v3.2.1-full.efi`（`627fa2c0…`）、V19 `cmp40hx_v19.bin`（`dfe7ed94…`，无变化）、
+  `display/patch_vbios.py`、`verify_display_state.py`、新增 `generate_v19.py`。
+- **内置 V19 生成**：安装器可直接接受原始 ROM（327,168 B）或整卡 dump 并生成对应 V19；
+  同时支持 90.06.67.00.04 与 90.06.67.00.06 两个原厂 VBIOS 变体（新增 `V19_04_SHA256` 等常量）。
+- **V19 启用 GSP**：`-display-enable-swap-gsp <rom|v19>`（仅 1F07 / 1F06）写入 `EnableGpuFirmware=1`
+  并移除 `RmDisableGspLoad`；界面一键卡片新增“V19 启用 GSP（仅 1F07 / 1F06）”选项。
+- **仅 Gen2（Gen2-only）**：新增 `-gen2-only`（单次请求，不改任务/注册表）与 `-gen2-enable`
+  （登录任务改为 `-gen2-only -silent`，移除 `RMPcieLinkSpeed=0x5`）；界面一键卡片新增“仅 Gen2”选项，
+  任务、守护、自动重试与校验均按目标 Gen2 / Gen3 自适应（校验器新增 `logon_target_gen`）。
+- **PCIe 暂停与恢复**：安装器在 PCIe 请求失败（0x0f / 0x10 / 0x40 等）时暂停该卡请求并写入
+  `HKLM\SOFTWARE\CMP40HX\PCIePaused`；工具新增 `pcie_pauses()` / `resume_pcie()`，校验与报告中列出
+  暂停原因，维护区新增“清除 PCIe 暂停”（等价 `-pcie-resume <bdf>`，需先彻底断开显卡电源）。
+- **诊断**：新增 `-gen3 -gen3-delay-ms <200..60000>`（不可与 `-silent` 同用）、`-gen3-status`；
+  维护区新增“仅 Gen2 请求”“手动 Gen3”按钮。
+- **原始 VBIOS（可选）**：界面可指定原始 ROM / 整卡 dump，工具调用 `patch_vbios.py` 生成对应 V19；
+  留空使用内置原版 V19。
+- **兼容**：仍识别旧版 v3.2.0 安装器 / EFI（提示升级但可继续使用）。
+
+**关闭 +2 SM（保持 34 SM）+ 自编译 FULL EFI**
+- 新增自编译 v3.2.1 FULL EFI `40HXUNLK-v3.2.1-sm.efi`（`ecefa104…`，513,536 B）：基于上游 v3.2.1 源码（MIT），
+  只新增 `\EFI\40HX\SM.CFG` 运行时开关（`CMP40HX_SM_UNLOCK_V1=1` 开 / `=0` 关；加载参数 `--no-sm-unlock` 亦可关闭）。
+  关闭时跳过 TPC +2 SM 解锁，保持 34 SM（2176 CUDA；DEVID 自动 → 1F06 RTX 2060 SUPER），
+  显示 / DISPLAY.CFG / DEVID / Gen3 / ReBAR 逻辑与官方一致；附源码补丁 `cmpunlocker-v3.2.1-sm-toggle.patch`
+  与 MIT 许可全文 `LICENSE-upstream-cmpunlocker.txt`（仅取消勾选时部署，官方 EFI 仍是默认）。
+- 一键卡片新增“开启 SM 解锁（+2 SM：34 → 36 SM）”，默认勾选；取消勾选即切换为 34 SM：
+  自动部署自编译 EFI + 写 `SM.CFG=0`，所有官方安装器调用自动追加 `-efi <固定运行目录 EFI>`，
+  Gen3 常驻重试脚本同样自动带 `-efi`（兼容官方 / 自编译两种 EFI）；`oneclick_plan` / 预演 / 校验同步适配，
+  校验新增 `SM.CFG` 状态和 EFI 日志 `CMPUNLOCKER-SM: POLICY` 检查（期望 34 SM 却出现 36 SM 会报错）；
+  “回滚全部改动”与失败自动回滚会把 `SM.CFG` 恢复为 1（开启）。
+- 选择“关闭 SM 解锁”时确认弹窗与预演会提示：使用自编译非官方 EFI，Secure Boot 开启时未签名固件可能不加载。
+
+**吸收第三方工具（40HX 一键解锁 V3）的两项优点**
+- **装驱动前清理旧 NVIDIA 驱动残留**：方案 A 安装官方驱动前，若电脑只有一张 NVIDIA 显示适配器，
+  先用 `pnputil /enum-drivers` 找出 NVIDIA 显示驱动包并 `pnputil /delete-driver <oemNN.inf> /uninstall /force`；
+  多张 NVIDIA 显卡自动跳过（不误删）；一键卡片新增“装驱动前清理旧 NVIDIA 驱动残留”默认勾选，
+  预演 / 计划 / 续跑同步显示与执行。
+- **Gen3 自动重试改为常驻**：任务触发器改为 开机 +45 秒 / 登录 +15 秒 / 唤醒 / 每 3 分钟重复
+  （`MultipleInstances=IgnoreNew`，执行时限 2 小时）；每轮先快速重试 20 分钟（约每 5 秒调用一次安装器），
+  没成功就退出本轮交给下一次触发，一直重试不放弃；成功之后仍每 3 分钟复查，Gen3 回退会自动重新应用。
+  “还原任务动作”会恢复单一 登录 +15 秒 触发器。
+
+**自动重启 / 自动安装驱动时置顶提示“请不要关闭电脑”**
+- 一键执行、续跑（`--resume`）、一次性试跑、恢复原生 1F0B 等在自动重启前，以及静默安装 NVIDIA 官方驱动期间，
+  会弹出置顶窗口提示 **“请不要关闭电脑”**（含“请勿断电、请勿强制结束进程”说明；驱动安装期间提示随安装完成
+  自动关闭；重启提示在重启倒计时结束后自动关闭）。
+- 文档新增 `08-上游v3.2.1-修复指南.md`、`09-上游v3.2.1-说明.md`（替换 v3.2.0 版本文档）。
+
+**界面：移除“预演”按钮，新增“清除所有改动”（集成 40HX Reset All）**
+- 一键卡片右侧移除“预演（只读，不写入）”按钮；新增“清除所有改动”按钮（`btn_clear_all`），
+  调用 `CMP40HX-Tool/src/reset_all.py` 的 `run_reset()` —— 与独立 `CMP40HX-Reset-All.py` /
+  `CMP40HX_Reset_All.exe` 共用同一份实现（原独立脚本逻辑迁入 `src/reset_all.py`，根目录脚本改为薄封装；
+  该模块会自动打进主工具 exe 与独立还原 exe）。
+- 点击后先弹出确认弹窗，列出六类清除项（显示配置 / 解锁 EFI 与启动项 / Gen3·电源 / 计划任务 /
+  旧驱动残留 / 工具数据目录，默认按钮为“否”）；确认后在后台执行完整重置：先把当前状态完整备份到
+  `reset-backups\reset-YYYYMMDD-HHMMSS\`，再逐项还原并做只读残留校验，过程实时输出到界面日志框。
+- 在界面进程内执行时：跳过结束本工具自身进程（`include_self=False`），先关闭界面日志句柄并禁止清除成功后
+  写回 `config.json`（避免刚清掉的数据目录被重新创建）；失败时保留活动数据目录、恢复文件日志并提示失败项；
+  成功后弹窗告知备份 / 日志路径，请关闭本工具并手动重启。
+- 命令行 `--dry-run` 与 `core.dry_run()` 继续保留作只读检查 / 自检用途，界面不再提供预演入口。
+- 文档同步（`使用说明.txt`、两份 `README.md`、`一键还原使用说明.md`）；`--selftest` 新增第 26 项
+  `t_clear_all`（共 26 项）；`--gui-selftest` 断言 `btn_clear_all` 存在且 `btn_dry_run` 已移除。
+
+**选项说明改为通俗中文**
+- 一键卡片与设置项（高刷闪屏修复 / 重启后自动续跑 / 仅 Gen2 / V19 启用 GSP / 开启 SM 解锁 /
+  装驱动前清理旧 NVIDIA 驱动残留 / 2070·2060S 模式 /
+  ReBAR / 切换高性能电源计划 / 原始 VBIOS / 驱动路线）的说明全部改写为直白口语：写明“默认要不要勾、
+  什么情况下才勾、勾了会怎样”，术语只保留在括号里；按钮悬浮提示、启动模式选择弹窗、
+  注意事项条同步改写。
+
 ## v1.4.7（2026-12-27）
 
 **启动模式选择 + 官方驱动自动下载（实时速度）**

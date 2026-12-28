@@ -47,7 +47,7 @@ def run_selftest(out_path: str | None = None) -> int:
 
     def t_assets():
         v = core.vendor_dir()
-        v320 = v / "v320"
+        v321 = v / "v321"
         need = [
             "uefi_boot_helper.py",
             "register_gen3_task.ps1",
@@ -63,21 +63,22 @@ def run_selftest(out_path: str | None = None) -> int:
             "cmpunlocker-v3.1.5-display-swapfix.patch",
             "LICENSE-upstream-cat3399.txt",
         ]
-        need_v320 = [
+        need_v321 = [
             "40HXInstaller.exe",
             "40HXCheck.exe",
             "40HXUninstaller.exe",
-            "efi/40HXUNLK-v3.2.0-full.efi",
+            "efi/40HXUNLK-v3.2.1-full.efi",
             "v19/cmp40hx_v19.bin",
             "display/patch_vbios.py",
+            "display/generate_v19.py",
             "display/verify_display_state.py",
             "display/LICENSE",
         ]
         missing = [n for n in need if not (v / n).is_file()]
-        missing += [f"v320/{n}" for n in need_v320 if not (v320 / n).is_file()]
+        missing += [f"v321/{n}" for n in need_v321 if not (v321 / n).is_file()]
         if missing:
             raise AssertionError(f"missing vendor files: {missing}")
-        # 旧自编译 EFI / 旧安装器 / 旧注册表脚本必须已移除（v1.4.0 统一使用上游 v3.2.0）
+        # 旧自编译 EFI / 旧安装器 / 旧注册表脚本必须已移除（v1.4.0 统一使用上游 v3.2.1）
         stale = [
             n for n in (
                 "efi", "40HXInstaller-v3.1.5.exe", "patch_vbios.py", "verify_display_state.py",
@@ -89,19 +90,19 @@ def run_selftest(out_path: str | None = None) -> int:
             raise AssertionError(f"stale v1.3.x vendor files still present: {stale}")
         if not core.resource_path("assets/使用说明.txt").is_file():
             raise AssertionError("missing assets/使用说明.txt")
-        if core.bundled_efi_path("v320") is None:
-            raise AssertionError("bundled v3.2.0 FULL EFI missing or SHA256 mismatch")
+        if core.bundled_efi_path("v321") is None:
+            raise AssertionError("bundled v3.2.1 FULL EFI missing or SHA256 mismatch")
         if core.bundled_efi_path("v310") is not None or core.bundled_efi_path("v300") is not None:
             raise AssertionError("old self-compiled EFIs should not be bundled anymore")
         if core.bundled_installer_path() is None:
-            raise AssertionError("bundled 40HXInstaller v3.2.0 missing or SHA256 mismatch")
+            raise AssertionError("bundled 40HXInstaller v3.2.1 missing or SHA256 mismatch")
         if core.bundled_check_path() is None or core.bundled_uninstaller_path() is None:
             raise AssertionError("bundled 40HXCheck / 40HXUninstaller missing or SHA256 mismatch")
         if core.bundled_v19_path() is None:
             raise AssertionError("bundled V19 vbios missing or SHA256 mismatch")
         return (
-            f"{len(need) + len(need_v320)} vendor files + usage txt present; "
-            "bundled v3.2.0 installer / check / uninstaller / FULL EFI / V19 hashes OK; old EFI removed"
+            f"{len(need) + len(need_v321)} vendor files + usage txt present; "
+            "bundled v3.2.1 installer / check / uninstaller / FULL EFI / V19 hashes OK; old EFI removed"
         )
 
     def t_icon():
@@ -211,7 +212,15 @@ def run_selftest(out_path: str | None = None) -> int:
             opt = 0x40 + 24
             struct.pack_into("<H", buf, opt, 0x20B)
             struct.pack_into("<H", buf, opt + 68, subsys)
-            if kind == "v320":
+            if kind == "v321":
+                blob = (
+                    core.ESP_DISPLAY_CFG.encode("utf-16le") + b"\x00\x00"
+                    + b"CMPUNLOCKER-DISPLAY: POLICY file=" + b"\x00"
+                    + b"FUSE_DISPLAY_V2 READY devid=" + b"\x00"
+                    + b"version=3.2.1" + b"\x00"
+                )
+                buf[0x200 : 0x200 + len(blob)] = blob
+            elif kind == "v320":
                 blob = (
                     core.ESP_DISPLAY_CFG.encode("utf-16le") + b"\x00\x00"
                     + b"CMPUNLOCKER-DISPLAY: POLICY file=" + b"\x00"
@@ -231,12 +240,17 @@ def run_selftest(out_path: str | None = None) -> int:
 
         d = Path(tempfile.mkdtemp(prefix="cmp40hx-st-"))
         try:
-            good = d / "official-v320.efi"
-            good.write_bytes(_fake_efi("v320"))
+            good = d / "official-v321.efi"
+            good.write_bytes(_fake_efi("v321"))
             res = core.validate_efi_file(good)
             assert res["size"] == 9002
             assert res["official_full"] is True and res["devid_capable"] is True, res
-            assert "3.2.0" in res["variant"], res["variant"]
+            assert "3.2.1" in res["variant"], res["variant"]
+            old320 = d / "official-v320.efi"
+            old320.write_bytes(_fake_efi("v320"))
+            r320 = core.validate_efi_file(old320)
+            assert r320["official_full"] is True, r320
+            assert "3.2.0" in r320["variant"], r320["variant"]
             legacy = d / "cmp40-unlock-full.efi"
             legacy.write_bytes(_fake_efi("legacy"))
             rl = core.validate_efi_file(legacy)
@@ -255,17 +269,17 @@ def run_selftest(out_path: str | None = None) -> int:
                 except ValueError:
                     continue
                 raise AssertionError(f"{bad.name} should be rejected")
-            b320 = core.bundled_efi_path("v320")
+            b320 = core.bundled_efi_path("v321")
             if b320 is None:
-                raise AssertionError("bundled v3.2.0 FULL EFI missing or SHA256 mismatch")
+                raise AssertionError("bundled v3.2.1 FULL EFI missing or SHA256 mismatch")
             r320 = core.validate_efi_file(b320)
             if not (r320["official_full"] and r320["devid_capable"] and r320["display_cfg_reader"]):
-                raise AssertionError(f"bundled v3.2.0 markers unexpected: {r320}")
-            if "3.2.0" not in r320["variant"]:
-                raise AssertionError(f"unexpected v3.2.0 variant: {r320['variant']}")
+                raise AssertionError(f"bundled v3.2.1 markers unexpected: {r320}")
+            if "3.2.1" not in r320["variant"]:
+                raise AssertionError(f"unexpected v3.2.1 variant: {r320['variant']}")
             return (
-                "PE32+ x86-64 EFI accepted; official v3.2.0 marker detected (fake + bundled FULL hash OK); "
-                "legacy EFI flagged not-official; ZERO/ARM64/non-EFI rejected"
+                "PE32+ x86-64 EFI accepted; official v3.2.1 marker detected (fake + bundled FULL hash OK); "
+                "v3.2.0 EFI still accepted (old); legacy EFI flagged not-official; ZERO/ARM64/non-EFI rejected"
             )
         finally:
             shutil.rmtree(d, ignore_errors=True)
@@ -330,13 +344,47 @@ def run_selftest(out_path: str | None = None) -> int:
             }
         ) == "official"
         assert core.gen3_task_mode(
+            {
+                "exists": True,
+                "execute": r"C:\ProgramData\CMP40HX-Unlock\Agent\40HXInstaller.exe",
+                "arguments": "-gen2-only -silent",
+            }
+        ) == "official"
+        assert core.gen3_task_mode(
             {"exists": True, "execute": r"C:\x.exe", "arguments": "-foo"}
         ) == "broken"
-        return "GEN3/REBAR/DEVID CFG + ASPM + scheduled-task parsers/modes OK"
+        # v3.2.1：任务目标解析（Gen3 / 仅 Gen2 / 重试包装 -TargetGen）
+        assert core.gen3_task_target({"exists": False}) == 0
+        assert core.gen3_task_target(
+            {"exists": True, "execute": r"C:\a\40HXInstaller.exe", "arguments": "-gen3 -silent"}
+        ) == 3
+        assert core.gen3_task_target(
+            {"exists": True, "execute": r"C:\a\40HXInstaller.exe", "arguments": "-gen2-only -silent"}
+        ) == 2
+        assert core.gen3_task_target(
+            {"exists": True, "execute": r"C:\ps.exe",
+             "arguments": f'-File "C:\\ProgramData\\CMP40HX-Unlock\\Agent\\{core.RETRY_WRAPPER_NAME}" -TargetGen 2'}
+        ) == 2
+        assert core.gen3_task_target(
+            {"exists": True, "execute": r"C:\ps.exe",
+             "arguments": f'-File "C:\\ProgramData\\CMP40HX-Unlock\\Agent\\{core.RETRY_WRAPPER_NAME}" -TargetGen 3'}
+        ) == 3
+        return "GEN3/REBAR/DEVID CFG + ASPM + scheduled-task parsers/modes/targets OK"
 
     def t_installer_kind():
         d = Path(tempfile.mkdtemp(prefix="cmp40hx-st-"))
         try:
+            v321 = d / "inst321.exe"
+            v321.write_bytes(
+                b"MZ" + b"\x00" * 100
+                + b"-display-enable-swap -display-enable -display-enable-swap-gsp -display-status -devid-swap "
+                  b"-gen3-enable -gen2-only -gen2-enable -pcie-resume -gen3-delay-ms DEVID.CFG DISPLAY.CFG"
+            )
+            r321 = core.detect_installer_kind(v321)
+            assert r321["exists"] is True and r321["kind"] == "v3.2.1", r321
+            assert r321["devid_aware"] is True and r321["display_aware"] is True, r321
+            assert r321["has_gen2"] is True and r321["has_gsp"] is True and r321["has_pcie_resume"] is True, r321
+            # v3.2.0 官方安装器（无 Gen2-only / GSP / pcie-resume）：仍识别为兼容旧版
             v320 = d / "inst320.exe"
             v320.write_bytes(
                 b"MZ" + b"\x00" * 100
@@ -345,6 +393,7 @@ def run_selftest(out_path: str | None = None) -> int:
             r320 = core.detect_installer_kind(v320)
             assert r320["exists"] is True and r320["kind"] == "v3.2.0", r320
             assert r320["devid_aware"] is True and r320["display_aware"] is True, r320
+            assert r320["has_gen2"] is False and r320["has_gsp"] is False, r320
             a = d / "inst315.exe"
             a.write_bytes(b"MZ" + b"\x00" * 100 + b"-gen3-enable -devid-swap DEVID.CFG")
             ra = core.detect_installer_kind(a)
@@ -363,6 +412,7 @@ def run_selftest(out_path: str | None = None) -> int:
             assert core.installer_devid_problem(re_, "1f07") and core.installer_devid_problem(rb, "1f06")
             assert core.installer_devid_problem(re_, "1f0b") is None
             assert core.installer_devid_problem(ra, "1f07") is None
+            assert core.installer_devid_problem(r321, "1f06") is None
             assert core.installer_devid_problem(r320, "1f06") is None
             c = d / "other.exe"
             c.write_bytes(b"MZ" + b"\x00" * 50)
@@ -370,13 +420,14 @@ def run_selftest(out_path: str | None = None) -> int:
             assert core.detect_installer_kind(d / "missing.exe")["exists"] is False
             bi = core.bundled_installer_info()
             assert bi["exists"] is True and bi["bundled"] is True, bi
-            assert bi["kind"] == "v3.2.0" and bi["devid_aware"] is True and bi["display_aware"] is True, bi
-            assert bi["size"] == core.BUNDLED_INSTALLERS["v320"]["size"], bi
-            assert bi["sha256"] == core.BUNDLED_INSTALLERS["v320"]["sha256"], bi
+            assert bi["kind"] == "v3.2.1" and bi["devid_aware"] is True and bi["display_aware"] is True, bi
+            assert bi["has_gen2"] is True and bi["has_gsp"] is True and bi["has_pcie_resume"] is True, bi
+            assert bi["size"] == core.BUNDLED_INSTALLERS["v321"]["size"], bi
+            assert bi["sha256"] == core.BUNDLED_INSTALLERS["v321"]["sha256"], bi
             assert core.installer_devid_problem(bi, "1f07") is None
             return (
-                "installer v3.2.0 / v3.1.5 / v3.1.0 / legacy(old, no DEVID) / unknown / missing detected; "
-                "bundled v3.2.0 installer size/SHA256/devid+display aware OK"
+                "installer v3.2.1 (gen2/gsp/pcie-resume) / v3.2.0 / v3.1.5 / v3.1.0 / legacy(old, no DEVID) / "
+                "unknown / missing detected; bundled v3.2.1 installer size/SHA256/devid+display aware OK"
             )
         finally:
             shutil.rmtree(d, ignore_errors=True)
@@ -480,7 +531,7 @@ def run_selftest(out_path: str | None = None) -> int:
             shutil.rmtree(d, ignore_errors=True)
 
     def t_default_choices():
-        """首次启动（无 config）必须默认选 v3.2.0 官方 FULL EFI；高刷修复/续跑默认开；默认 2070 模式（方案 A + DEVID）。"""
+        """首次启动（无 config）必须默认选 v3.2.1 官方 FULL EFI；高刷修复/续跑默认开；默认 2070 模式（方案 A + DEVID）。"""
         import app as app_mod
 
         assert app_mod.DEFAULT_FORCE_J5 is False
@@ -491,7 +542,7 @@ def run_selftest(out_path: str | None = None) -> int:
         assert app_mod.DEFAULT_DRIVER_ROUTE == "A"
         assert app_mod.DEFAULT_DEVID_SWAP is True
         assert app_mod.CFG_VERSION >= 4
-        assert core.bundled_efi_path("v320") is not None
+        assert core.bundled_efi_path("v321") is not None
         if not getattr(sys, "frozen", False):
             # PyInstaller 冻结后 __file__ 位于临时解包目录但没有 .py 源码，只做常量/资源断言。
             src = Path(app_mod.__file__).read_text(encoding="utf-8")
@@ -523,7 +574,7 @@ def run_selftest(out_path: str | None = None) -> int:
             assert "return not self._official_driver_already_bound()" not in src
             assert 'if "force_j5" in c:\n            self.force_j5.set(bool(c.get("force_j5")))' in src
         return (
-            "default v320 EFI (bundled, no prepare tab) + stripe_fix=True + resume=True + driver_route=A + "
+            "default v321 EFI (bundled, no prepare tab) + stripe_fix=True + resume=True + driver_route=A + "
             "devid_swap=True (2070/2060S default, missing-driver popup) + gen3_in_oneclick=True + apply_power_plan=False"
         )
 
@@ -783,6 +834,208 @@ def run_selftest(out_path: str | None = None) -> int:
                 _os.environ["CMP40HX_DOWNLOADS_DIR"] = orig_env
         return "downloads dir env override + strict 621.4x match + reuse OK"
 
+    def t_v321_features():
+        """上游 v3.2.1 新特性：0.04 V19 变体 / GSP 显示配置 / Gen2-only / PCIe 暂停 / 自动重启提示弹窗。"""
+        import inspect as _inspect
+
+        # 1) V19 生成表（patch_vbios.py）包含 0.04 变体映射
+        pv = core._vendor_module("patch_vbios")
+        by_stock = getattr(pv, "OUTPUTS_BY_STOCK", {})
+        assert by_stock.get(core.STOCK_04_SHA256, {}).get("v19") == core.V19_04_SHA256, by_stock
+        assert by_stock.get(core.EXPECTED_STOCK_SHA256, {}).get("v19") == core.EXPECTED_V19_SHA256, by_stock
+        assert hasattr(pv, "profile_edits"), "patch_vbios.profile_edits missing (v3.2.1)"
+        # 2) 0.04 V19 不支持显存恒频补丁；非 V19 一律拒绝
+        try:
+            core.stripe_fix_bytes(bytes(core.EXPECTED_V19_LEN))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("all-zero vbios should be rejected by stripe_fix_bytes")
+        try:
+            csrc = Path(core.__file__).read_text(encoding="utf-8")
+        except OSError:
+            csrc = ""  # 冻结（单文件 exe）时 _MEIPASS 内没有 .py 源码，跳过源码文本断言
+        if csrc:
+            assert "V19_04_SHA256" in csrc and "stripe_capable" in csrc
+        # 3) GSP 显示配置：EnableGpuFirmware=1 且移除 RmDisableGspLoad
+        prof_gsp = core.display_profile_for(gsp=True)
+        assert prof_gsp.get("EnableGpuFirmware") == 1 and "RmDisableGspLoad" not in prof_gsp, prof_gsp
+        prof_off = core.display_profile_for(gsp=False)
+        assert prof_off.get("EnableGpuFirmware") == 0 and prof_off.get("RmDisableGspLoad") == 1, prof_off
+        # 4) 一键默认选项 / Gen2-only / GSP 计划与命令
+        o = core._norm_opts(None)
+        assert o["pcie_mode"] == "gen3" and o["display_gsp"] is False and o["vbios_dump"] == "", o
+        assert core._norm_opts({"pcie_mode": "gen2-only"})["pcie_mode"] == "gen2"
+        plan2 = core.oneclick_plan({"route": "B", "pcie_mode": "gen2"})
+        cmds2 = core.oneclick_plan_commands({"route": "B", "pcie_mode": "gen2"})
+        assert any("仅 Gen2" in s for s in plan2), plan2
+        assert any("-gen2-enable" in c for c in cmds2), cmds2
+        cmds_gsp = core.oneclick_plan_commands({"route": "A", "display_gsp": True})
+        assert any("-display-enable-swap-gsp" in c for c in cmds_gsp), cmds_gsp
+        # 5) PCIe 暂停记录（与上游 pcie_guard_windows.go 对齐）
+        assert core.PCIE_SLOT_RE.match("0000:01:00.0") and core.PCIE_SLOT_RE.match("0000:AF:1F.0")
+        assert not core.PCIE_SLOT_RE.match("01:00.0") and not core.PCIE_SLOT_RE.match("0000:01:00.1")
+        assert core.PCIE_PAUSED_KEY == r"SOFTWARE\CMP40HX\PCIePaused"
+        assert isinstance(core.pcie_pauses(), list)
+        try:
+            core.resume_pcie("bad-bdf")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("resume_pcie must reject invalid BDF")
+        # 6) 自定义 V19 / 原始 dump 解析：传入已生成的 V19 直接使用
+        v19p = core.bundled_v19_path()
+        got, sha, src = core.resolve_v19_for_write(dump_path=str(v19p))
+        assert got == v19p and sha == core.EXPECTED_V19_SHA256 and "自定义 V19" in src, (got, sha, src)
+        # 7) 状态文件目标判定（Gen2-only 时 Gen2 即成功；Gen3 目标不把 Gen2 成功当达标）
+        assert core._gen3_target_met({"fresh_success": True, "reached_gen": 2}, 2) is True
+        assert core._gen3_target_met({"fresh_success": True, "reached_gen": 2}, 3) is False
+        assert core._gen3_target_met({"fresh_success": True, "reached_gen": 3}, 3) is True
+        assert core._gen3_target_met({"fresh_success": True, "reached_gen": 0}, 3) is True
+        # 8) 自动重启 / 静默装驱动提示弹窗
+        sig = _inspect.signature(core.shutdown_restart)
+        assert "notice" in sig.parameters, sig
+        assert hasattr(core, "popup_notice") and hasattr(core, "_NoticePopup")
+        if csrc:
+            assert "请不要关闭电脑" in csrc and "正在自动安装 NVIDIA 官方显卡驱动" in csrc
+        if not getattr(sys, "frozen", False):
+            import app as app_mod
+
+            asrc = Path(app_mod.__file__).read_text(encoding="utf-8")
+            assert "请不要关闭电脑" in asrc
+            assert "self.pcie_gen2 = tk.BooleanVar" in asrc
+            assert "self.display_gsp = tk.BooleanVar" in asrc
+            assert "def _do_pcie_request" in asrc and "def _do_pcie_resume" in asrc
+            assert "def _pick_vbios_dump" in asrc
+        return (
+            "v3.2.1: 0.04 V19 map / GSP profile / gen2-only plan+cmd / PCIe pause regex / "
+            "notice popup (请不要关闭电脑) OK"
+        )
+
+    def t_sm_toggle():
+        """v1.4.8 新增：SM 解锁可切换（自编译 v3.2.1 FULL EFI + SM.CFG）· 驱动残留清理 · Gen3 常驻重试。"""
+        import inspect as _inspect
+
+        # 1) 内置自编译 SM EFI：校验 + 标记识别（必须与官方 EFI 区分开）
+        sm_path = core.bundled_efi_path("v321_sm")
+        assert sm_path is not None, "bundled v321_sm EFI missing / sha mismatch"
+        info = core.validate_efi_file(sm_path)
+        assert info["official_full"] is True and info["custom_build"] is True, info
+        assert info["sm_toggle_capable"] is True and info["sm_cfg_reader"] is True, info
+        for k in ("display_cfg_reader", "display_policy", "fuse_display_v2", "devid_policy", "devid_cfg_reader"):
+            assert info["policy"].get(k) is True, (k, info["policy"])
+        assert info["policy"].get("image_v321") is True, info["policy"]
+        off_info = core.validate_efi_file(core.bundled_efi_path("v321"))
+        assert off_info["custom_build"] is False and off_info["sm_toggle_capable"] is False, off_info
+        assert info["sha256"] != off_info["sha256"]
+        assert "自编译" in info["variant"], info["variant"]
+
+        # 2) SM.CFG 解析 / 模式解析纯函数
+        assert core.ESP_SM_CFG.lower() == r"\efi\40hx\sm.cfg"
+        assert core.parse_sm_cfg(core.SM_CFG_ENABLE) == "enabled"
+        assert core.parse_sm_cfg(core.SM_CFG_DISABLE) == "disabled"
+        assert core.parse_sm_cfg(b"garbage") == "invalid" and core.parse_sm_cfg(None) == "missing"
+        assert core.efi_meta_for_mode(True) is core.BUNDLED_EFIS["v321"]
+        assert core.efi_meta_for_mode(False) is core.BUNDLED_EFIS["v321_sm"]
+        assert core.efi_kind_for_mode(True) == "v321"
+        assert core.efi_kind_for_mode(False) == "v321_sm"
+        assert core.current_efi_mode(True) is True and core.current_efi_mode(False) is False
+        assert core.custom_sm_efi_sha() == info["sha256"] and core.official_efi_sha() == off_info["sha256"]
+        rt = core.runtime_efi_info()
+        assert set(rt) >= {"path", "exists", "mode", "sha256"}, rt
+
+        # 3) 默认选项 / 归一 / 计划与预演
+        o = core._norm_opts(None)
+        assert o["sm_unlock"] is True and o["clean_driver"] is True, o
+        o2 = core._norm_opts({"sm_unlock": 0, "clean_driver": 0})
+        assert o2["sm_unlock"] is False and o2["clean_driver"] is False, o2
+        cmds_on = core.oneclick_plan_commands({"route": "A"})
+        cmds_off = core.oneclick_plan_commands({"route": "A", "sm_unlock": False, "clean_driver": False})
+        assert not any("-efi " in c for c in cmds_on), cmds_on
+        assert any("-efi " in c and "40HXUNLK.EFI" in c for c in cmds_off), cmds_off
+        assert any("SM.CFG=0" in c for c in cmds_off), cmds_off
+        assert not any("pnputil /enum-drivers" in c for c in cmds_off), cmds_off
+        assert any("pnputil /enum-drivers" in c for c in cmds_on), cmds_on
+        plan_on = core.oneclick_plan({"route": "A"})
+        plan_off = core.oneclick_plan({"route": "A", "sm_unlock": False})
+        assert any("官方原版" in s for s in plan_on), plan_on
+        assert any("自编译 SM 可切换版" in s for s in plan_off), plan_off
+        assert any("34 SM" in s for s in plan_off), plan_off
+        dr = core.dry_run(opts={"route": "A", "sm_unlock": False, "clean_driver": False})
+        by_id = {x["id"]: x for x in dr.get("items") or []}
+        assert "sm_unlock" in by_id and by_id["sm_unlock"]["level"] == "ok", by_id.get("sm_unlock")
+        assert "34 SM" in by_id["sm_unlock"]["detail"], by_id["sm_unlock"]
+        assert "clean_driver" not in by_id, by_id.get("clean_driver")
+        dr2 = core.dry_run(opts={"route": "A"})
+        by_id2 = {x["id"]: x for x in dr2.get("items") or []}
+        assert by_id2["sm_unlock"]["level"] == "ok" and "36 SM" in by_id2["sm_unlock"]["detail"]
+        assert by_id2["clean_driver"]["level"] == "ok", by_id2["clean_driver"]
+
+        # 4) 驱动残留清理 / 常驻重试 / 自编译 EFI 注入
+        assert callable(core.clean_nvidia_driver_residue)
+        sig = _inspect.signature(core.deploy_efi)
+        assert "sm_unlock" in sig.parameters, sig
+        sig2 = _inspect.signature(core.install_runtime_copy)
+        assert "sm_unlock" in sig2.parameters, sig2
+        try:
+            csrc = Path(core.__file__).read_text(encoding="utf-8")
+        except OSError:
+            csrc = ""
+        if csrc:
+            for needle in ("clean_nvidia_driver_residue", "ESP_SM_CFG", "CMPUNLOCKER-SM: POLICY file=", "SM_CFG_DISABLE"):
+                assert needle in csrc, needle
+        run_ps = core.vendor_dir() / "gen3_retry_run.ps1"
+        ins_ps = core.vendor_dir() / "gen3_retry_install.ps1"
+        rtxt = run_ps.read_text(encoding="utf-8")
+        itxt = ins_ps.read_text(encoding="utf-8")
+        assert "-efi" in rtxt and "40HXUNLK.EFI" in rtxt and "FastMinutes" in rtxt, rtxt[:200]
+        assert "RepetitionInterval" in itxt and "AtStartup" in itxt and "-TargetGen" in itxt, itxt[:200]
+        assert "MaxMinutes" not in rtxt and "MaxMinutes" not in itxt
+        if not getattr(sys, "frozen", False):
+            import app as app_mod
+
+            asrc = Path(app_mod.__file__).read_text(encoding="utf-8")
+            for needle in ("self.sm_unlock = tk.BooleanVar", "self.clean_driver = tk.BooleanVar",
+                           "开启 SM 解锁", "装驱动前清理旧 NVIDIA 驱动残留", "_sm_mode_text", "_sm_mode_warn"):
+                assert needle in asrc, needle
+            assert asrc.count("sm_unlock=bool(self.sm_unlock.get())") >= 3, "deploy_efi sm_unlock not wired"
+        return (
+            "SM toggle: custom EFI markers OK (sha=" + info["sha256"][:12] + "…); SM.CFG parse OK; "
+            "plan/dry-run 34/36 SM OK; clean_driver OK; gen3 persistent retry + -efi OK"
+        )
+
+    def t_clear_all():
+        """「清除所有改动」按钮接入 reset_all（与 CMP40HX-Reset-All 共用实现），并移除界面预演按钮。"""
+        import inspect as _inspect
+        import reset_all
+
+        sig = _inspect.signature(reset_all.run_reset)
+        for name in ("keep_unlock", "log_sink", "backup_base", "include_self"):
+            assert name in sig.parameters, sig
+        assert "include_self" in _inspect.signature(reset_all.stop_running).parameters
+        for func in ("make_backup", "rollback_registry_direct", "cleanup_esp", "remove_tool_tasks",
+                     "remove_extra_boot_entries", "remove_startup_values", "remove_legacy_drivers",
+                     "cleanup_state_dirs", "verify_after", "dry_run"):
+            assert callable(getattr(reset_all, func)), func
+        for task_name in ("40HX PCIe Gen3 Bring-up", "40HX RMPcieLinkSpeed Guard", "40HX Unlock",
+                          "40HX Display Unlock Test"):
+            assert task_name in reset_all.TASK_NAMES, task_name
+        if not getattr(sys, "frozen", False):
+            root = reset_all.default_workspace_root()
+            assert root == Path(__file__).resolve().parents[2], root
+            assert (root / "CMP40HX-Tool").is_dir(), root
+            import app as app_mod
+
+            asrc = Path(app_mod.__file__).read_text(encoding="utf-8")
+            for bad in ("btn_dry_run", "_do_dry_run", "_after_dry_run", "预演（只读"):
+                assert bad not in asrc, bad
+            for needle in ("btn_clear_all", "清除所有改动", "reset_all.run_reset", "include_self=False",
+                           "_suppress_cfg_save", "log_sink=self.log"):
+                assert needle in asrc, needle
+            wrapper = (root / "CMP40HX-Reset-All.py").read_text(encoding="utf-8")
+            assert "import reset_all" in wrapper and "reset_all.run_reset(" in wrapper, "wrapper"
+        return "clear-all button -> reset_all.run_reset OK; dry-run button removed; wrapper shares module"
+
     chk("bundled assets", t_assets)
     chk("app icon", t_icon)
     chk("vendor imports", t_imports)
@@ -798,7 +1051,7 @@ def run_selftest(out_path: str | None = None) -> int:
     chk("Gen3 read-only report smoke", t_gen3_report_smoke)
     chk("verify summary parser", t_summary)
     chk("build guard", t_build_guard)
-    chk("default choices (v3.2.0 EFI + stripe/resume/route defaults)", t_default_choices)
+    chk("default choices (v3.2.1 EFI + stripe/resume/route defaults)", t_default_choices)
     chk("V19 high-refresh stripe fix (12-byte + checksum, reversible)", t_stripe_fix)
     chk("one-click plan / dry-run (read-only)", t_dry_run_plan)
     chk("three-level verify_all schema", t_verify_schema)
@@ -806,6 +1059,9 @@ def run_selftest(out_path: str | None = None) -> int:
     chk("resource_path embedded _MEIPASS", t_resource_path_embedded)
     chk("official driver download (stream/speed/cancel)", t_driver_download)
     chk("driver download dir (system Downloads)", t_driver_download_dir)
+    chk("upstream v3.2.1 features (V19 0.04/GSP/Gen2/PCIe pause/notice popup)", t_v321_features)
+    chk("SM unlock toggle (custom EFI + SM.CFG) / driver cleanup / persistent Gen3 retry", t_sm_toggle)
+    chk("clear-all button (reset_all) / dry-run button removed", t_clear_all)
     lines.append("SELFTEST RESULT: " + ("PASS" if ok else "FAIL"))
     _write_report(lines, out_path)
     return 0 if ok else 1
@@ -874,7 +1130,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     btn.winfo_ismapped() and btn.winfo_width() > 0 and bx0 >= wx0 and bx1 <= wx1
                 )
                 bundled_buttons_ok = bool(
-                    core.bundled_efi_path("v320") is not None
+                    core.bundled_efi_path("v321") is not None
                     and not hasattr(win, "tab_prepare")
                     and not hasattr(win, "btn_bundled_allinone")
                     and win.nb.index("end") == 3
@@ -882,9 +1138,9 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                 inst_lbl = win.lbl_installer_kind.cget("text") if hasattr(win, "lbl_installer_kind") else ""
                 bundled_installer_ok = bool(
                     "内置" in inst_lbl
-                    and "v3.2.0" in inst_lbl
+                    and "v3.2.1" in inst_lbl
                     and (win._installer_info or {}).get("bundled") is True
-                    and (win._installer_info or {}).get("kind") == "v3.2.0"
+                    and (win._installer_info or {}).get("kind") == "v3.2.1"
                 )
                 new_opts_ok = bool(
                     hasattr(win, "stripe_fix")
@@ -893,12 +1149,35 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and hasattr(win, "driver_exe")
                     and hasattr(win, "lbl_driver")
                     and hasattr(win, "lbl_one_click")
-                    and hasattr(win, "btn_dry_run")
-                    and "预演" in win.btn_dry_run.cget("text")
+                    and hasattr(win, "btn_clear_all")
+                    and "清除所有改动" in win.btn_clear_all.cget("text")
+                    and not hasattr(win, "btn_dry_run")
                     # 驱动路线会随用户 config.json 持久化（本机实测可能已是 A），自检只校验取值合法
                     and win.driver_route.get() in ("A", "B")
                     and win.stripe_fix.get() in (True, False)
                     and win.resume_after_reboot.get() in (True, False)
+                    # v1.4.8（上游 v3.2.1）：仅 Gen2 / V19 GSP / 原始 VBIOS dump / PCIe 暂停恢复
+                    and hasattr(win, "pcie_gen2")
+                    and hasattr(win, "display_gsp")
+                    and hasattr(win, "vbios_dump")
+                    and hasattr(win, "btn_pcie_gen2")
+                    and hasattr(win, "btn_pcie_gen3")
+                    and hasattr(win, "btn_pcie_resume")
+                    and hasattr(win, "lbl_vbios_dump")
+                    and win.pcie_gen2.get() in (True, False)
+                    and win.display_gsp.get() in (True, False)
+                    and isinstance(win.vbios_dump.get(), str)
+                    and "清除 PCIe 暂停" in win.btn_pcie_resume.cget("text")
+                    and win._collect_oneclick_opts().get("pcie_mode") in ("gen2", "gen3")
+                    and "display_gsp" in win._collect_oneclick_opts()
+                    and "vbios_dump" in win._collect_oneclick_opts()
+                    # v1.4.8：SM 解锁切换 / 驱动残留清理
+                    and hasattr(win, "sm_unlock")
+                    and hasattr(win, "clean_driver")
+                    and win.sm_unlock.get() in (True, False)
+                    and win.clean_driver.get() in (True, False)
+                    and win._collect_oneclick_opts().get("sm_unlock") in (True, False)
+                    and win._collect_oneclick_opts().get("clean_driver") in (True, False)
                 )
                 layout_ok = bool(
                     not hasattr(win, "btn_top")
@@ -976,7 +1255,8 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     f"bundled_installer_ok={bundled_installer_ok}",
                     f"stripe_fix={win.stripe_fix.get()} resume_after_reboot={win.resume_after_reboot.get()} "
                     f"driver_route={win.driver_route.get()}",
-                    f"dry_run_button={win.btn_dry_run.cget('text') if hasattr(win, 'btn_dry_run') else 'missing'}",
+                    f"sm_unlock={win.sm_unlock.get()} clean_driver={win.clean_driver.get()}",
+                    f"clear_all_button={win.btn_clear_all.cget('text') if hasattr(win, 'btn_clear_all') else 'missing'}",
                     f"export_verify_button={win.btn_export_verify.cget('text') if hasattr(win, 'btn_export_verify') else 'missing'}",
                     f"driver_hint={win.lbl_driver.cget('text')[:120] if hasattr(win, 'lbl_driver') else 'missing'}",
                     f"new_opts_ok={new_opts_ok} verify_ok={verify_ok} layout_ok={layout_ok}",
@@ -1062,7 +1342,7 @@ def run_patch_vbios(
 
 
 def run_gen3_report(out_path: str | None = None) -> int:
-    """只读检测 v3.2.0 Gen3 / 电源保护 / 模式环境与 ESP 策略文件，写入报告。"""
+    """只读检测 v3.2.1 Gen3 / 电源保护 / 模式环境与 ESP 策略文件，写入报告。"""
     import core
 
     lines: list[str] = []
@@ -1105,7 +1385,7 @@ def run_gen3_report(out_path: str | None = None) -> int:
         lines.append(f"guard_mode    : {rep.get('guard_mode')} (installed / missing / broken / unknown)")
         lines.append(
             f"policy        : rebar_cfg={rep.get('rebar_cfg')} devid_cfg={rep.get('devid_cfg')} "
-            f"display_cfg={rep.get('display_cfg')} (v3.2.0 无 GEN3.CFG)"
+            f"display_cfg={rep.get('display_cfg')} (v3.2.1 无 GEN3.CFG)"
         )
         esp = rep.get("esp")
         if esp:

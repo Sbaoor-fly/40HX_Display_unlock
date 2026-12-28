@@ -20,6 +20,19 @@ function Write-GuardLog([string]$msg) {
     } catch { }
 }
 
+# Do nothing in Gen2-only mode: the PCIe logon task targets Gen2 and upstream
+# -gen2-enable deliberately removes RMPcieLinkSpeed=0x5.
+try {
+    $pcieTask = Get-ScheduledTask -TaskName '40HX PCIe Gen3 Bring-up' -ErrorAction SilentlyContinue
+    if ($null -ne $pcieTask) {
+        $pcieArgs = (([string](@($pcieTask.Actions)[0].Arguments)) + '').ToLower()
+        if ($pcieArgs -match '-gen2-only' -or $pcieArgs -match '-targetgen\s+2\b') {
+            Write-GuardLog 'gen2-only mode: skip RMPcieLinkSpeed=0x5 guard'
+            exit 0
+        }
+    }
+} catch { }
+
 $classRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
 $keys = @(Get-ChildItem -Path $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })
 $seen = 0

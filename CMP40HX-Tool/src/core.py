@@ -28,12 +28,13 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 import winreg
 from pathlib import Path
 
 APP_NAME = "CMP40HX 显示解锁一键工具"
-APP_VERSION = "1.3.17"
+APP_VERSION = "1.4.8"
 REPO_URL = "https://github.com/cat3399/cmp40hx-display-unlock"
 UPSTREAM_URL = "https://github.com/Cyridd/cmpunlocker"
 COMMUNITY_PACKAGE = "40HX-Silent-Boot-v3.1.0"
@@ -52,8 +53,17 @@ CMP_DEV_LABELS = {
 INSTALLER_AGENT_DIR = Path(os.environ.get("ProgramData") or r"C:\ProgramData") / "CMP40HX-Unlock" / "Agent"
 EXPECTED_VBIOS_LEN = 0x4FE00
 EXPECTED_STOCK_SHA256 = "980b52f4220b63acab1f8d34ef018157c16a293402711a6a98cebf215ea9a7b4"
+# v3.2.1 新增支持的 ASUS CMP 40HX VBIOS 变体 90.06.67.00.04（上游 #51）
+STOCK_04_SHA256 = "da1bf8b337ccf3a45228dd22b2e6576adf3940f598bf2c9acf191c53acfb5981"
+EXPECTED_STOCK_SHA256S = (EXPECTED_STOCK_SHA256, STOCK_04_SHA256)
 EXPECTED_V17_SHA256 = "6cf7c283cc58fcd564076a9f3056d0814d0e6f75c3431ab71ff6cd76ff32643a"
 EXPECTED_V19_SHA256 = "dfe7ed94af32ba160c79ca43cbbfd66d9cb77dbb5741d1772b27299b0f838e84"
+V19_04_SHA256 = "b295b4acd7bfca82d3da5f86e55f896d4733e609009b1d0aa371d856c5355aec"
+EXPECTED_V19_SHA256S = (EXPECTED_V19_SHA256, V19_04_SHA256)
+V19_BY_STOCK_SHA256 = {
+    EXPECTED_STOCK_SHA256: EXPECTED_V19_SHA256,
+    STOCK_04_SHA256: V19_04_SHA256,
+}
 VBIOS_PROFILES = {
     "v19": {
         "label": "V19（J5 HDMI 2.0b + J1 原生 DP 1.4a）",
@@ -102,6 +112,7 @@ EFI_POLICY_MARKERS = (
 )
 EFI_DEVID_MARKER = b"CMPUNLOCKER-DEVID: POLICY file="
 EFI_TPC_MARKER = b"tpc_unlk="
+EFI_SM_MARKER = b"CMPUNLOCKER-SM: POLICY file="
 EFI_7GATE_DIGEST = bytes.fromhex(
     "15e72e1acb212e7cab73b1dbaa681fe7f86197d6eb93df9a1cf34208e1dab3d1"
 )
@@ -906,7 +917,11 @@ def _validate_vbios(path) -> tuple[dict, bytes]:
     res["sha256"] = hashlib.sha256(blob).hexdigest()
     res["vid"], res["did"] = info["vid"], info["did"]
     res["version"] = _vbios_version_text(blob)
-    res["exact_stock"] = res["sha256"] == EXPECTED_STOCK_SHA256
+    res["exact_stock"] = res["sha256"] in EXPECTED_STOCK_SHA256S
+    res["stock_variant"] = (
+        "90.06.67.00.06" if res["sha256"] == EXPECTED_STOCK_SHA256
+        else ("90.06.67.00.04" if res["sha256"] == STOCK_04_SHA256 else "")
+    )
     res["sum8_ok"] = _sum8_valid(blob)
     return res, blob
 
@@ -964,13 +979,19 @@ def patch_vbios(input_path, output_path, profile: str = "v19", pure_dvid: bool =
     out_sha = hashlib.sha256(patched).hexdigest()
     diff = sum(1 for a, b in zip(stock, patched) if a != b)
     pinfo = VBIOS_PROFILES[profile]
-    ref_sha = pinfo["ref_sha256"]
+    stock_sha = res["sha256"]
+    # v3.2.1：两种原版 ROM（90.06.67.00.06 / 90.06.67.00.04）各有自己的 V19 参考输出；
+    # V17 仅 90.06.67.00.06 支持。
+    if profile == "v19":
+        ref_sha = V19_BY_STOCK_SHA256.get(stock_sha)
+    else:
+        ref_sha = pinfo["ref_sha256"] if stock_sha == EXPECTED_STOCK_SHA256 else None
     verified = bool(ref_sha and out_sha == ref_sha)
-    variant = pinfo["label"]
+    variant = pinfo["label"] + (" · 90.06.67.00.04 变体" if stock_sha == STOCK_04_SHA256 else "")
     _log(log, f"输出：{out}（{len(patched)} 字节，改动 {diff} 字节，{variant}）")
     _log(log, f"输出 SHA256：{out_sha}")
     if verified:
-        _log(log, f"校验通过：与作者硬件实测验证过的 {profile.upper()} 参考摘要完全一致。", "ok")
+        _log(log, f"校验通过：与上游 {profile.upper()} 参考摘要完全一致（原版 ROM {res.get('stock_variant') or stock_sha[:12]}）。", "ok")
     elif ref_sha:
         _log(log, f"注意：输出摘要与参考 {profile.upper()} 不一致（可能输入并非参考原版），请谨慎使用。", "warn")
     else:
@@ -982,6 +1003,8 @@ def patch_vbios(input_path, output_path, profile: str = "v19", pure_dvid: bool =
         "verified": verified,
         "variant": variant,
         "profile": profile,
+        "stock_sha256": stock_sha,
+        "stock_variant": res.get("stock_variant") or "",
     }
 
 
@@ -1142,8 +1165,8 @@ def installer_devid_problem(kind: dict | None, live_dev: str | None) -> str | No
     return (
         f"40HXInstaller.exe 是“{note}”，只匹配原生 1F0B；DEVID 切换（dev_{dev}，RTX 2070 / 2060 SUPER 模式）后 "
         "-gen3 会报 “No NVIDIA CMP 40HX found via nvlddmkm RM escapes”，PCIe 链路停在 Gen1（GPU-Z 显示 1.1）。"
-        "请改用 v3.1.5 官方安装器（带 -devid-swap / DEVID.CFG；本工具已内置 v3.1.5，"
-        "清空“2 · 写入并试跑”页 ⑥ 常用调优区的安装器栏并重新“应用 Gen3 优化”即可自动部署内置版）。"
+        "请改用支持 DEVID 的官方安装器（v3.1.5 及以上；本工具已内置 v3.2.1，"
+        "清空“1 · 写入并试跑”页“常用调优”区的安装器栏并重新“应用 Gen3 优化”即可自动部署内置版）。"
     )
 
 
@@ -1194,7 +1217,7 @@ def deployed_installer_info() -> dict:
 def read_gen3_status() -> dict:
     """只读解析 C:\\ProgramData\\40HXUnlock\\gen3_status.txt（Gen3 任务 / -gen3 每次运行后重写）。"""
     p = GEN3_STATUS_PATH
-    empty = {"exists": False, "path": str(p), "state": "missing", "last_line": "", "text": "", "mtime": 0.0}
+    empty = {"exists": False, "path": str(p), "state": "missing", "last_line": "", "text": "", "mtime": 0.0, "reached_gen": 0}
     try:
         if not p.is_file():
             return empty
@@ -1217,6 +1240,8 @@ def read_gen3_status() -> dict:
         state = "empty"
     else:
         state = "other"
+    m = re.search(r"reached PCIe Gen(\d)", last, re.IGNORECASE)
+    reached_gen = int(m.group(1)) if m else 0
     return {
         "exists": True,
         "path": str(p),
@@ -1224,6 +1249,7 @@ def read_gen3_status() -> dict:
         "last_line": last,
         "text": text,
         "mtime": st.st_mtime,
+        "reached_gen": reached_gen,
     }
 
 
@@ -2036,6 +2062,123 @@ def _sync_linkspeed_keys(env: dict | None = None, log=None, value: int = GEN3_LI
     return out
 
 
+def _clear_linkspeed_keys(env: dict | None = None, log=None) -> list[dict]:
+    """Gen2-only 模式：移除所有 CMP 候选键上安装器写入的 RMPcieLinkSpeed=0x5。
+
+    对齐上游 v3.2.1 `-gen2-enable` 的行为（删除安装器管理的 0x5，不改其它值）。
+    """
+    env = env or detect_env()
+    out: list[dict] = []
+    for k in env.get("cmp_display_keys") or []:
+        if not k.get("cmp") or not k.get("index"):
+            continue
+        idx = k["index"]
+        before = _reg_query(f"{CLASS_ROOT}\\{idx}", "RMPcieLinkSpeed")
+        removed = False
+        if before == GEN3_LINK_SPEED_DWORD:
+            _delete_reg_value(f"{CLASS_ROOT}\\{idx}", "RMPcieLinkSpeed")
+            removed = True
+        after = _reg_query(f"{CLASS_ROOT}\\{idx}", "RMPcieLinkSpeed")
+        out.append(
+            {
+                "index": idx,
+                "dev": k.get("dev"),
+                "before": before,
+                "after": after,
+                "removed": removed,
+                "ok": after != GEN3_LINK_SPEED_DWORD,
+            }
+        )
+        if removed:
+            _log(log, f"仅 Gen2 模式：已移除候选键 {idx} 的 RMPcieLinkSpeed=0x5（原值 {before!r}）", "ok")
+    if out:
+        _log(
+            log,
+            "CMP 候选键 RMPcieLinkSpeed 回读："
+            + "，".join(
+                f"{x['index']}(dev_{x['dev'] or '?'})="
+                + (f"0x{int(x['after']):X}" if isinstance(x["after"], int) else str(x["after"]))
+                for x in out
+            ),
+        )
+    return out
+
+
+PCIE_PAUSED_KEY = r"SOFTWARE\CMP40HX\PCIePaused"
+PCIE_SLOT_RE = re.compile(r"^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[01][0-9a-fA-F][.]0$")
+
+
+def pcie_pauses() -> list[dict]:
+    """读取 v3.2.1 的 PCIe 暂停保护记录（HKLM\\SOFTWARE\\CMP40HX\\PCIePaused）。
+
+    值名 = 显卡 BDF（如 0000:01:00.0），数据 = "RFC3339 原因"（上游在向驱动发
+    SET_PCIE_SPEED 前写入 pending 标记，失败即暂停，直到用户执行 -pcie-resume）。
+    返回 [{bdf, raw, time, reason, text}]；键不存在返回 []。
+    """
+    out: list[dict] = []
+    try:
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, PCIE_PAUSED_KEY, 0, winreg.KEY_READ)
+    except FileNotFoundError:
+        return out
+    except OSError:
+        return out
+    try:
+        i = 0
+        while True:
+            try:
+                name, val, _typ = winreg.EnumValue(key, i)
+            except OSError:
+                break
+            i += 1
+            if not PCIE_SLOT_RE.match(str(name)):
+                continue
+            raw = str(val or "").strip()
+            if not raw:
+                continue
+            ts, _, reason = raw.partition(" ")
+            bdf = str(name).lower()
+            text = (
+                f"已暂停 {bdf} 的 PCIe 请求（{reason or '原因未记录'}）。"
+                "请先彻底断开显卡电源，恢复后执行“清除 PCIe 暂停”或 40HXInstaller.exe -pcie-resume " + bdf + "。"
+            )
+            out.append({"bdf": bdf, "raw": raw, "time": ts, "reason": reason, "text": text})
+    finally:
+        with contextlib.suppress(OSError):
+            winreg.CloseKey(key)
+    out.sort(key=lambda x: x["bdf"])
+    return out
+
+
+def resume_pcie(bdf: str, log=None) -> dict:
+    """清除某个 BDF 的 PCIe 暂停记录（等价于 40HXInstaller.exe -pcie-resume <bdf>）。"""
+    bdf = str(bdf or "").strip().lower()
+    if not PCIE_SLOT_RE.match(bdf):
+        raise ValueError(f"PCI 地址格式无效：{bdf!r}（应形如 0000:01:00.0）")
+    removed = False
+    try:
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, PCIE_PAUSED_KEY, 0, winreg.KEY_SET_VALUE | winreg.KEY_READ)
+    except FileNotFoundError:
+        _log(log, f"PCIe 暂停记录不存在，无需清除：{bdf}")
+        return {"ok": True, "bdf": bdf, "removed": False}
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            winreg.DeleteValue(key, bdf)
+            removed = True
+        with contextlib.suppress(Exception):
+            winreg.FlushKey(key)
+    finally:
+        with contextlib.suppress(OSError):
+            winreg.CloseKey(key)
+    left = [x for x in pcie_pauses() if x["bdf"] == bdf]
+    ok = not left
+    _log(
+        log,
+        f"已清除 PCIe 暂停记录：{bdf}" if ok else f"清除 PCIe 暂停记录失败：{bdf}（仍存在）",
+        "ok" if ok else "err",
+    )
+    return {"ok": ok, "bdf": bdf, "removed": removed}
+
+
 def linkspeed_guard_mode(info: dict | None = None) -> str:
     """返回 RMPcieLinkSpeed 登录守护任务模式：installed / missing / broken / unknown。"""
     info = info if info is not None else get_linkspeed_guard_info()
@@ -2302,19 +2445,42 @@ def gen3_task_mode(info: dict | None = None) -> str:
     args = (info.get("arguments") or "").lower()
     if RETRY_WRAPPER_NAME in args:
         return "retry"
-    if "-gen3" in args and info.get("execute"):
+    if ("-gen3" in args or "-gen2-only" in args) and info.get("execute"):
         return "official"
     return "broken"
 
 
-def install_gen3_retry(log=None) -> dict:
+def gen3_task_target(info: dict | None = None) -> int:
+    """返回登录任务的 PCIe 目标：3=Gen3，2=仅 Gen2，0=缺失/未知。
+
+    识别官方任务（-gen3 -silent / -gen2-only -silent）与本工具的重试包装
+    （gen3_retry_run.ps1 -TargetGen 3|2）。
+    """
+    info = info if info is not None else get_gen3_task_info()
+    if info.get("exists") is not True:
+        return 0
+    args = (info.get("arguments") or "").lower()
+    m = re.search(r"-targetgen\s+(\d+)", args)
+    if m:
+        return 2 if m.group(1) == "2" else 3
+    if "-gen2-only" in args:
+        return 2
+    if "-gen3" in args:
+        return 3
+    return 0
+
+
+def install_gen3_retry(log=None, target: int = 3) -> dict:
     """给 “40HX PCIe Gen3 Bring-up” 登录任务安装“成功即停”的自动重试包装。
 
-    动作改为 powershell.exe -File C:\\ProgramData\\CMP40HX-Unlock\\Agent\\gen3_retry_run.ps1，
-    脚本每次运行 `40HXInstaller.exe -gen3 -silent`，没到位每 ~5 秒再试，最多 20 分钟；
-    读到 gen3_status.txt 的 SUCCESS: 或日志 cur=Gen3 立即停。触发器/账户保持原样。
+    动作改为 powershell.exe -File C:\\ProgramData\\CMP40HX-Unlock\\Agent\\gen3_retry_run.ps1
+    [-TargetGen 3|2]，脚本每次运行 `40HXInstaller.exe -gen3 -silent`（仅 Gen2 时用
+    `-gen2-only -silent`），没到位每 ~5 秒再试；前 20 分钟快速重试，仍没成功则交给计划任务
+    每 3 分钟继续重试（永久常驻，不放弃）；读到 gen3_status.txt 的 SUCCESS: 或日志达标立即停。
+    触发器改为 AtStartup+45s / AtLogOn+15s / 唤醒 / 每 3 分钟重复；成功后仍定期复查，Gen3 回退会自动重应用。
     """
     require_admin()
+    target = 2 if int(target) == 2 else 3
     info = get_gen3_task_info()
     if info.get("exists") is not True:
         raise RuntimeError(
@@ -2322,7 +2488,7 @@ def install_gen3_retry(log=None) -> dict:
         )
     exe = INSTALLER_AGENT_DIR / "40HXInstaller.exe"
     if not exe.is_file():
-        # 固定目录还没有运行组件：若工具内置 v3.1.5，先部署它
+        # 固定目录还没有运行组件：若工具内置 v3.2.1，先部署它
         if bundled_installer_path() is not None:
             try:
                 exe = _deploy_agent_installer(None, log=log)
@@ -2330,14 +2496,15 @@ def install_gen3_retry(log=None) -> dict:
                 raise RuntimeError(f"部署内置 40HXInstaller.exe 失败：{exc}")
     if not exe.is_file():
         raise RuntimeError(
-            f"固定运行组件不存在：{exe}。请先在 ⑥ 重新“应用 Gen3 优化”（默认自动部署内置 v3.1.5 安装器）。"
+            f"固定运行组件不存在：{exe}。请先在“常用调优”区重新“应用 Gen3 优化”（默认自动部署内置 v3.2.1 安装器）。"
         )
     INSTALLER_AGENT_DIR.mkdir(parents=True, exist_ok=True)
     wrapper = INSTALLER_AGENT_DIR / RETRY_WRAPPER_NAME
     shutil.copyfile(vendor_dir() / RETRY_WRAPPER_NAME, wrapper)
     rc, text = _run_ps1(
         vendor_dir() / "gen3_retry_install.ps1",
-        ["-Action", "Install", "-Exe", str(exe), "-Wrapper", str(wrapper), "-TaskName", GEN3_TASK_NAME],
+        ["-Action", "Install", "-Exe", str(exe), "-Wrapper", str(wrapper), "-TaskName", GEN3_TASK_NAME,
+         "-TargetGen", str(target)],
         timeout=90,
     )
     _emit_lines(text, log)
@@ -2346,9 +2513,11 @@ def install_gen3_retry(log=None) -> dict:
     chk = get_gen3_task_info()
     if gen3_task_mode(chk) != "retry":
         raise RuntimeError(f"重试包装写入后回读校验失败：execute={chk.get('execute')!r} args={chk.get('arguments')!r}")
+    goal = "仅 Gen2" if target == 2 else "Gen3"
     _log(
         log,
-        "已安装 Gen3 自动重试：登录后每 ~5 秒重试，最多 20 分钟，检测到 Gen3 立即停止"
+        f"已安装 PCIe 自动重试（目标：{goal}，常驻模式）：开机 / 登录 / 唤醒自动启动，前 20 分钟每 ~5 秒重试，"
+        "之后计划任务每 3 分钟继续兜底重试（不放弃），达到目标即停本次；之后仍每 3 分钟复查，Gen3 回退会自动重应用"
         "（日志 C:\\ProgramData\\CMP40HX-Unlock\\logs\\gen3_retry.log）。",
         "ok",
     )
@@ -2356,7 +2525,7 @@ def install_gen3_retry(log=None) -> dict:
 
 
 def restore_gen3_retry(log=None) -> dict:
-    """移除 Gen3 自动重试包装，把任务动作还原为 “40HXInstaller.exe -gen3 -silent”。"""
+    """移除 Gen3 自动重试包装，把任务动作还原为官方形式（-gen3 -silent 或 -gen2-only -silent）。"""
     require_admin()
     exe = INSTALLER_AGENT_DIR / "40HXInstaller.exe"
     info = get_gen3_task_info()
@@ -2367,9 +2536,10 @@ def restore_gen3_retry(log=None) -> dict:
         return info
     if not exe.is_file():
         raise RuntimeError(f"固定运行组件不存在：{exe}。无法还原任务动作。")
+    target = gen3_task_target(info) or 3
     rc, text = _run_ps1(
         vendor_dir() / "gen3_retry_install.ps1",
-        ["-Action", "Restore", "-Exe", str(exe), "-TaskName", GEN3_TASK_NAME],
+        ["-Action", "Restore", "-Exe", str(exe), "-TaskName", GEN3_TASK_NAME, "-TargetGen", str(target)],
         timeout=90,
     )
     _emit_lines(text, log)
@@ -2378,7 +2548,8 @@ def restore_gen3_retry(log=None) -> dict:
     chk = get_gen3_task_info()
     if gen3_task_mode(chk) != "official":
         raise RuntimeError(f"还原后回读校验失败：execute={chk.get('execute')!r} args={chk.get('arguments')!r}")
-    _log(log, "已还原 Gen3 登录任务动作为官方形式（40HXInstaller.exe -gen3 -silent）。", "ok")
+    action = "-gen2-only -silent" if target == 2 else "-gen3 -silent"
+    _log(log, f"已还原 PCIe 登录任务动作为官方形式（40HXInstaller.exe {action}）。", "ok")
     return chk
 
 
@@ -2442,7 +2613,7 @@ def gen3_report(include_esp: bool = True, log=None) -> dict:
     elif scheme != HIGH_PERF_GUID:
         notes.append(
             f"当前电源计划为“{POWER_SCHEME_NAMES.get(scheme, scheme)}”（高性能电源计划为可选项，v1.3.15 起默认不切换，不影响 Gen3；"
-            "需要时可在 ⑥ 勾选“同时切换电源计划为高性能”后单独应用）"
+            "需要时可在“常用调优”区勾选“切换高性能电源计划”后单独应用）"
         )
     if env["fast_startup"] is True:
         issues.append("Windows 快速启动仍开启（HiberbootEnabled=1）")
@@ -2928,22 +3099,130 @@ def open_path(path: Path) -> None:
         subprocess.Popen(["notepad.exe", str(path)], creationflags=CREATE_NO_WINDOW)
 
 
-def shutdown_restart(delay_seconds: int = 5) -> None:
+class _NoticePopup:
+    """置顶提示窗（独立线程 + tkinter；可由调用方随时关闭）。"""
+
+    def __init__(self, title: str, text: str, seconds: int = 0, icon: str = "info"):
+        self.title = title
+        self.text = text
+        self.seconds = int(seconds or 0)
+        self.icon = icon
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.closed = False
+
+    def start(self) -> "_NoticePopup":
+        self._thread = threading.Thread(target=self._run, daemon=True, name="40hx-notice")
+        self._thread.start()
+        return self
+
+    def close(self) -> None:
+        self.closed = True
+        self._stop.set()
+
+    def _fallback_messagebox(self) -> None:
+        try:
+            flags = 0x00040000 | 0x00010000 | 0x00001000 | 0x00000001  # TOPMOST|SETFOREGROUND|SYSTEM_FOREGROUND|OK
+            flags |= 0x30 if self.icon == "warn" else 0x40  # ICONWARNING / ICONINFORMATION
+            u32 = ctypes.windll.user32
+            fn = getattr(u32, "MessageBoxTimeoutW", None)
+            if fn is not None:
+                fn(0, self.text, self.title, flags, max(3, self.seconds or 10) * 1000, 0)
+            else:
+                u32.MessageBoxW(0, self.text, self.title, flags)
+        except Exception:
+            pass
+
+    def _run(self) -> None:
+        try:
+            import tkinter as tk
+
+            bg = "#fff7e6" if self.icon == "warn" else "#eef6ff"
+            fg_head = "#b45309" if self.icon == "warn" else "#1e3a8a"
+            head = {"warn": "⚠ ", "ok": "✔ ", "info": "ℹ "}.get(self.icon, "")
+            root = tk.Tk()
+            root.title(self.title)
+            root.configure(bg=bg)
+            root.resizable(False, False)
+            try:
+                root.attributes("-topmost", True)
+            except Exception:
+                pass
+            frm = tk.Frame(root, bg=bg, padx=26, pady=20)
+            frm.pack(fill="both", expand=True)
+            tk.Label(frm, text=head + self.title, font=("Microsoft YaHei UI", 14, "bold"),
+                     bg=bg, fg=fg_head).pack(anchor="w")
+            tk.Label(frm, text=self.text, font=("Microsoft YaHei UI", 11), justify="left",
+                     bg=bg, fg="#111827", wraplength=440).pack(anchor="w", pady=(10, 14))
+            tk.Button(frm, text="我知道了", font=("Microsoft YaHei UI", 10), width=12,
+                      command=self.close).pack(anchor="e")
+            root.update_idletasks()
+            w = max(int(root.winfo_reqwidth()), 420)
+            h = int(root.winfo_reqheight())
+            try:
+                sw = int(root.winfo_screenwidth())
+                sh = int(root.winfo_screenheight())
+                root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(30, (sh - h) // 2 - 80)}")
+            except Exception:
+                pass
+            try:
+                root.lift()
+                root.focus_force()
+            except Exception:
+                pass
+
+            def _poll() -> None:
+                if self._stop.is_set() or self.closed:
+                    try:
+                        root.destroy()
+                    except Exception:
+                        pass
+                    return
+                try:
+                    root.after(150, _poll)
+                except Exception:
+                    pass
+
+            root.after(150, _poll)
+            if self.seconds > 0:
+                root.after(self.seconds * 1000, self.close)
+            root.mainloop()
+        except Exception:
+            if not self.closed:
+                self._fallback_messagebox()
+
+
+def popup_notice(title: str, text: str, seconds: int = 0, icon: str = "info"):
+    """在用户桌面弹出置顶提示窗（不阻塞调用方；seconds>0 时自动关闭）。
+
+    返回句柄对象（调用 .close() 可立即关闭）；创建失败时回退到系统 MessageBox，
+    极端情况下返回 None，不影响主流程。
+    """
+    try:
+        return _NoticePopup(title, text, seconds=seconds, icon=icon).start()
+    except Exception:
+        return None
+
+
+def shutdown_restart(delay_seconds: int = 5, notice: str | None = None, notice_title: str = "请不要关闭电脑") -> None:
+    """发出定时重启命令；notice 非空时同时在桌面弹出置顶提示（自动在重启前关闭）。"""
     subprocess.Popen(
         ["shutdown.exe", "/r", "/t", str(delay_seconds), "/c", "CMP40HX 解锁：即将重启"],
         creationflags=CREATE_NO_WINDOW,
     )
+    if notice:
+        popup_notice(notice_title, notice, seconds=max(3, int(delay_seconds) - 1), icon="warn")
 
 
 # =========================================================================== #
-# v3.2.0 上游整合层（2026-12：官方 FULL EFI / 官方显示栈 / 高刷恒频补丁 /
+# v3.2.1 上游整合层（2026-12：官方 FULL EFI / 官方显示栈 / 高刷恒频补丁 /
 #                    电源保护 / 三级校验 / 一键续跑 / dry-run）
 # 说明：以下定义在运行时覆盖本文件前部的旧版同名实现，保留旧常量与旧解析器
-#       以兼容自检；新逻辑全部使用官方 40HXInstaller v3.2.0。
+#       以兼容自检；新逻辑全部使用官方 40HXInstaller v3.2.1。
 # =========================================================================== #
-APP_VERSION = "1.4.7"
+APP_VERSION = "1.4.8"
 
-V320_DIR_REL = "assets/vendor/v320"
+V321_DIR_REL = "assets/vendor/v321"
 ESP_EFI_PATH = r"\EFI\40HX\40HXUNLK.EFI"
 ESP_DESC = "40HX Unlock"
 ESP_LEGACY_EFI_DIR = r"\EFI\40HX-DIAG"
@@ -2952,6 +3231,9 @@ ESP_LEGACY_DESC = "40HX Display Unlock Test"
 ESP_DISPLAY_CFG = r"\EFI\40HX\DISPLAY.CFG"
 DISPLAY_CFG_ENABLED = b"CMP40HX_DISPLAY_V1=1\n"
 DISPLAY_CFG_DISABLED = b"CMP40HX_DISPLAY_V1=0\n"
+ESP_SM_CFG = r"\EFI\40HX\SM.CFG"
+SM_CFG_ENABLE = b"CMP40HX_SM_UNLOCK_V1=1\n"
+SM_CFG_DISABLE = b"CMP40HX_SM_UNLOCK_V1=0\n"
 DISPLAY_BACKUP_NAME = "CMP40HXDisplayBackupV1"
 DISPLAY_PROFILE = {
     "AdapterType": 1,
@@ -3000,47 +3282,62 @@ POWER_SNAP_FILE = POWER_SNAP_DIR / "snapshot.json"
 DRIVER_MIN_BYTES = 50 * 1024 * 1024
 
 BUNDLED_EFIS = {
-    "v320": {
-        "file": "assets/vendor/v320/efi/40HXUNLK-v3.2.0-full.efi",
-        "sha256": "f2fb02a6e8f8683e5709b4c92725b58cfda77d0dbf41825b89f59fe0c2e31c2f",
+    "v321": {
+        "file": "assets/vendor/v321/efi/40HXUNLK-v3.2.1-full.efi",
+        "sha256": "627fa2c011786562064f837a6f47c98db3143bb5ac4ae01295cd14e1f849f648",
         "size": 513024,
-        "label": "v3.2.0 官方 FULL EFI（算力 / RT / Gen3 + ASUS 显示配置 + DEVID）",
+        "label": "v3.2.1 官方 FULL EFI（算力 / RT / Gen3 + ASUS 显示配置 + DEVID）",
     },
 }
+# 自编译 v3.2.1 FULL EFI（本地补丁：支持 SM.CFG / --no-sm-unlock 运行时切换 +2 SM 解锁）
+BUNDLED_EFIS["v321_sm"] = {
+    "file": "assets/vendor/v321/efi/40HXUNLK-v3.2.1-sm.efi",
+    "sha256": "ecefa104d1509dbb85dd3ad965694da5fd12c80e91d4c476a278b507ed7d8b0a",
+    "size": 513536,
+    "label": "v3.2.1 FULL EFI（自编译 · SM 解锁可切换：SM.CFG）",
+}
 BUNDLED_INSTALLERS = {
-    "v320": {
-        "file": "assets/vendor/v320/40HXInstaller.exe",
-        "sha256": "333d8259caf204b75ada3459468eeb107f8e7082cbec4b2626d03e4030122707",
-        "size": 8244736,
-        "kind": "v3.2.0",
-        "label": "v3.2.0 官方安装器（-display-enable / -devid-swap / -gen3-enable / -y）",
+    "v321": {
+        "file": "assets/vendor/v321/40HXInstaller.exe",
+        "sha256": "ce027cf04153b1026930a8f3a6b84af4845220919a1d4210e725c2cb2904bdf9",
+        "size": 8319488,
+        "kind": "v3.2.1",
+        "label": "v3.2.1 官方安装器（-display-enable / -devid-swap / -gen3-enable / -gen2-enable / -pcie-resume / -y）",
     },
 }
 BUNDLED_CHECK = {
-    "file": "assets/vendor/v320/40HXCheck.exe",
-    "sha256": "c36291f5b21e721b63058f23d8427afc0dcd0aa557e0f8b3528d57a6f640b62d",
-    "size": 4067328,
+    "file": "assets/vendor/v321/40HXCheck.exe",
+    "sha256": "306d9a8f6768bbc648c6ae5c28320d1d0c75cf479540f3eaa69e4e5c127c9c85",
+    "size": 4231168,
 }
 BUNDLED_UNINSTALLER = {
-    "file": "assets/vendor/v320/40HXUninstaller.exe",
-    "sha256": "50c8dc3f847e57b470105a7ea04bd057d81d6711bed7fcd8c290c31def173e76",
-    "size": 3788288,
+    "file": "assets/vendor/v321/40HXUninstaller.exe",
+    "sha256": "07bfb33b5a81620f20a8d4fe8abaed97368d3f2281d5f2e09688ed913c679d61",
+    "size": 3808768,
 }
 BUNDLED_V19 = {
-    "file": "assets/vendor/v320/v19/cmp40hx_v19.bin",
+    "file": "assets/vendor/v321/v19/cmp40hx_v19.bin",
     "sha256": "dfe7ed94af32ba160c79ca43cbbfd66d9cb77dbb5741d1772b27299b0f838e84",
     "size": 327168,
 }
+# 兼容旧键名
+BUNDLED_EFIS["v320"] = BUNDLED_EFIS["v321"]
+BUNDLED_INSTALLERS["v320"] = BUNDLED_INSTALLERS["v321"]
 
 
-def vendor_v320_dir() -> Path:
-    return vendor_dir() / "v320"
+def vendor_v321_dir() -> Path:
+    return vendor_dir() / "v321"
+
+
+# 兼容旧键名（v1.4.0~v1.4.7 的配置 / 自检 / 文档仍可能引用 v320）
+V320_DIR_REL = V321_DIR_REL
+vendor_v320_dir = vendor_v321_dir
 
 
 def _vendor_module(name: str):
-    """加载上游 vendor 模块；显示脚本优先使用 v3.2.0 版本。"""
+    """加载上游 vendor 模块；显示脚本优先使用 v3.2.1 版本。"""
     vd = str(vendor_dir())
-    dv = str(vendor_dir() / "v320" / "display")
+    dv = str(vendor_dir() / "v321" / "display")
     for d in (vd, dv):
         if d not in sys.path:
             sys.path.append(d)
@@ -3064,10 +3361,15 @@ def _verify_bundled(meta: dict) -> Path | None:
         return None
 
 
-def bundled_efi_path(kind: str = "v320") -> Path | None:
-    """返回内置官方 v3.2.0 FULL EFI（缺失或哈希不符返回 None）。"""
-    if kind in ("v320", "allinone", "full"):
-        kind = "v320"
+def bundled_efi_path(kind: str = "v321") -> Path | None:
+    """返回内置 v3.2.1 FULL EFI（缺失或哈希不符返回 None）。
+
+    kind="v321"/"v320"/"allinone"/"full" → 官方原版；kind="v321_sm"/"sm"/"custom" → 自编译 SM 可切换版。
+    """
+    if kind in ("v321", "v320", "allinone", "full"):
+        kind = "v321"
+    elif kind in ("sm", "custom", "v321_sm"):
+        kind = "v321_sm"
     meta = BUNDLED_EFIS.get(kind)
     if not meta:
         return None
@@ -3075,13 +3377,13 @@ def bundled_efi_path(kind: str = "v320") -> Path | None:
 
 
 def bundled_installer_path() -> Path | None:
-    """返回内置官方 v3.2.0 40HXInstaller.exe（缺失/哈希/版本不符返回 None）。"""
-    meta = BUNDLED_INSTALLERS["v320"]
+    """返回内置官方 v3.2.1 40HXInstaller.exe（缺失/哈希/版本不符返回 None）。"""
+    meta = BUNDLED_INSTALLERS["v321"]
     p = _verify_bundled(meta)
     if p is None:
         return None
     info = detect_installer_kind(p)
-    if info.get("kind") != "v3.2.0":
+    if info.get("kind") != "v3.2.1":
         return None
     return p
 
@@ -3098,8 +3400,99 @@ def bundled_v19_path() -> Path | None:
     return _verify_bundled(BUNDLED_V19)
 
 
+# --------------------------------------------------------------------------- #
+# SM 解锁切换（自编译 v3.2.1 FULL EFI + ESP \EFI\40HX\SM.CFG）
+# --------------------------------------------------------------------------- #
+def efi_meta_for_mode(sm_unlock: bool) -> dict:
+    """sm_unlock=True 用官方原版（36 SM）；False 用自编译可切换版（SM.CFG=0 → 保持 34 SM）。"""
+    return BUNDLED_EFIS["v321"] if sm_unlock else BUNDLED_EFIS["v321_sm"]
+
+
+def efi_kind_for_mode(sm_unlock: bool) -> str:
+    return "v321" if sm_unlock else "v321_sm"
+
+
+def custom_sm_efi_sha() -> str:
+    return str(BUNDLED_EFIS.get("v321_sm", {}).get("sha256") or "")
+
+
+def official_efi_sha() -> str:
+    return str(BUNDLED_EFIS.get("v321", {}).get("sha256") or "")
+
+
+def parse_sm_cfg(raw) -> str:
+    if raw is None:
+        return "missing"
+    if raw == SM_CFG_ENABLE:
+        return "enabled"
+    if raw == SM_CFG_DISABLE:
+        return "disabled"
+    return "invalid"
+
+
+def runtime_efi_info() -> dict:
+    """检测固定运行目录里的 40HXUNLK.EFI 属于官方版还是自编译 SM 可切换版。"""
+    p = OC_INSTALL_DIR / "data" / "files" / "40HXUNLK.EFI"
+    out = {"path": str(p), "exists": p.is_file(), "mode": "missing", "sha256": ""}
+    if not out["exists"]:
+        return out
+    try:
+        sha = hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        return out
+    out["sha256"] = sha
+    if sha and sha == custom_sm_efi_sha():
+        out["mode"] = "custom"
+    elif sha and sha == official_efi_sha():
+        out["mode"] = "official"
+    else:
+        out["mode"] = "unknown"
+    return out
+
+
+def runtime_sm_unlock_mode() -> bool | None:
+    """从运行目录 EFI 推断当前模式：True=官方/开 SM，False=自编译/可关 SM，None=未知。"""
+    mode = runtime_efi_info().get("mode")
+    if mode == "custom":
+        return False
+    if mode == "official":
+        return True
+    return None
+
+
+def current_efi_mode(sm_unlock: bool | None = None) -> bool:
+    """解析本次应使用的 EFI 模式（显式参数 > 运行目录现有 EFI > 官方默认开 SM）。"""
+    if sm_unlock is not None:
+        return bool(sm_unlock)
+    det = runtime_sm_unlock_mode()
+    return True if det is None else det
+
+
+def write_sm_policy(sm_unlock: bool, log=None) -> dict:
+    """写 ESP \\EFI\\40HX\\SM.CFG（1=开 +2 SM / 0=保持 34 SM）并逐字节回读。"""
+    require_admin()
+    blob = SM_CFG_ENABLE if sm_unlock else SM_CFG_DISABLE
+    with _esp_mounted(log) as letter:
+        dir_path = Path(f"{letter}:\\EFI\\40HX")
+        dir_path.mkdir(parents=True, exist_ok=True)
+        p = Path(f"{letter}:{ESP_SM_CFG}")
+        p.write_bytes(blob)
+        got = p.read_bytes()
+        if got != blob:
+            raise RuntimeError(f"写入 {ESP_SM_CFG} 后回读内容不一致。")
+    _log(
+        log,
+        f"已写入 ESP 策略文件 {ESP_SM_CFG} = {blob.decode('ascii').strip()}（"
+        + ("SM 解锁开启：健康卡 36 SM / 2304 CUDA；官方或自编译 EFI 均生效" if sm_unlock
+           else "SM 解锁关闭：保持 34 SM / 2176 CUDA（需自编译 v3.2.1 FULL EFI）")
+        + "）",
+        "ok",
+    )
+    return {"exists": True, "enabled": bool(sm_unlock), "state": parse_sm_cfg(blob)}
+
+
 def bundled_installer_info() -> dict:
-    meta = BUNDLED_INSTALLERS["v320"]
+    meta = BUNDLED_INSTALLERS["v321"]
     p = bundled_installer_path()
     raw = resource_path(meta["file"])
     if p is None:
@@ -3110,7 +3503,7 @@ def bundled_installer_info() -> dict:
                 "path": str(raw),
                 "bundled": True,
                 "label": meta["label"],
-                "note": "内置 v3.2.0 官方安装器缺失、版本不符或 SHA256 校验失败",
+                "note": "内置 v3.2.1 官方安装器缺失、版本不符或 SHA256 校验失败",
             }
         )
         return info
@@ -3122,7 +3515,8 @@ def bundled_installer_info() -> dict:
 # 启动完整性检查项（v1.4.5）：这些文件缺失/哈希不符时，启动兜底会提示用户
 # 关闭杀毒软件 / 加排除 / 重新解压完整发布包。
 STARTUP_REQUIRED_SCRIPTS = (
-    ("assets/vendor/v320/display/verify_display_state.py", "显示状态验证脚本 verify_display_state.py"),
+    ("assets/vendor/v321/display/verify_display_state.py", "显示状态验证脚本 verify_display_state.py"),
+    ("assets/vendor/v321/display/generate_v19.py", "V19 生成表脚本 generate_v19.py"),
 )
 
 
@@ -3136,10 +3530,11 @@ def startup_integrity_report() -> dict:
     """
     items: list[dict] = []
     specs = (
-        ("installer", "官方安装器 40HXInstaller.exe（v3.2.0）", BUNDLED_INSTALLERS["v320"]),
+        ("installer", "官方安装器 40HXInstaller.exe（v3.2.1）", BUNDLED_INSTALLERS["v321"]),
         ("check", "官方状态检查器 40HXCheck.exe", BUNDLED_CHECK),
         ("uninstaller", "官方卸载器 40HXUninstaller.exe", BUNDLED_UNINSTALLER),
-        ("efi", "官方 FULL EFI 40HXUNLK-v3.2.0-full.efi", BUNDLED_EFIS["v320"]),
+        ("efi", "官方 FULL EFI 40HXUNLK-v3.2.1-full.efi", BUNDLED_EFIS["v321"]),
+        ("efi_sm", "自编译 FULL EFI（SM 解锁可切换）40HXUNLK-v3.2.1-sm.efi", BUNDLED_EFIS["v321_sm"]),
         ("v19", "官方原版 V19 镜像 cmp40hx_v19.bin", BUNDLED_V19),
     )
     for key, label, meta in specs:
@@ -3213,12 +3608,14 @@ def startup_integrity_log_text(report: dict) -> str:
 
 
 def detect_installer_kind(path) -> dict:
-    """识别 40HXInstaller.exe：v3.2.0 / v3.1.5 / v3.1.0 / legacy / unknown。"""
+    """识别 40HXInstaller.exe：v3.2.1 / v3.2.0 / v3.1.5 / v3.1.0 / legacy / unknown。"""
     p = Path(path).expanduser()
     base = {
         "exists": False, "kind": "missing", "sha256": "", "size": 0,
         "devid_aware": False, "display_aware": False, "note": "", "has_task": False,
         "has_gen3_enable": False, "has_devid_swap": False, "devid_cfg": False,
+        "has_gen2": False, "has_gsp": False, "has_pcie_resume": False,
+        "gen2_aware": False, "gsp_aware": False,
     }
     if not p.is_file():
         return base
@@ -3230,9 +3627,21 @@ def detect_installer_kind(path) -> dict:
     has_display = b"-display-enable-swap" in data and b"-display-status" in data
     devid_cfg = b"DEVID.CFG" in data
     display_cfg = b"DISPLAY.CFG" in data
-    if has_display and display_cfg and devid_cfg:
+    # v3.2.1 新能力特征：Gen2-only / V19 GSP 配置 / PCIe 暂停恢复
+    has_gen2 = b"-gen2-only" in data and b"-gen2-enable" in data
+    has_gsp = b"-display-enable-swap-gsp" in data
+    has_pcie_resume = b"-pcie-resume" in data
+    if has_display and display_cfg and devid_cfg and has_gen2 and has_gsp and has_pcie_resume:
+        kind = "v3.2.1"
+        note = (
+            "v3.2.1 官方安装器（内置 V19 生成 / V19 GSP / Gen2-only / PCIe 恢复 / "
+            "-display-enable / -devid-swap / -gen3-enable）"
+        )
+        devid_aware = True
+        display_aware = True
+    elif has_display and display_cfg and devid_cfg:
         kind = "v3.2.0"
-        note = "v3.2.0 官方安装器（-display-enable / -display-enable-swap / -display-disable / -devid-swap / -gen3-enable）"
+        note = "v3.2.0 官方安装器（-display-enable / -display-enable-swap / -display-disable / -devid-swap / -gen3-enable；无 Gen2-only / V19 GSP）"
         devid_aware = True
         display_aware = True
     elif has_gen3_enable and has_devid_swap:
@@ -3259,6 +3668,9 @@ def detect_installer_kind(path) -> dict:
         "exists": True, "kind": kind, "note": note, "sha256": sha, "size": len(data),
         "has_task": has_task, "has_gen3_enable": has_gen3_enable,
         "has_devid_swap": has_devid_swap, "devid_cfg": devid_cfg,
+        "has_gen2": has_gen2, "has_gsp": has_gsp, "has_pcie_resume": has_pcie_resume,
+        "gen2_aware": bool(has_gen2 and display_aware),
+        "gsp_aware": bool(has_gsp and display_aware),
         "devid_aware": bool(devid_aware and devid_cfg),
         "display_aware": bool(display_aware),
     }
@@ -3269,17 +3681,17 @@ def installer_devid_problem(kind: dict | None, live_dev: str | None) -> str | No
     if dev not in ("1f07", "1f06"):
         return None
     k = (kind or {}).get("kind")
-    if (kind or {}).get("devid_aware") and k in ("v3.2.0", "v3.1.5"):
+    if (kind or {}).get("devid_aware") and k in ("v3.2.1", "v3.2.0", "v3.1.5"):
         return None
     note = (kind or {}).get("note") or "未识别版本"
     return (
         f"40HXInstaller.exe 是“{note}”，不支持 DEVID 切换后的 1F07 / 1F06（-gen3 会报 "
-        "No NVIDIA CMP 40HX found）。请使用本工具内置的 v3.2.0 官方安装器（或清空安装器栏）。"
+        "No NVIDIA CMP 40HX found）。请使用本工具内置的 v3.2.1 官方安装器（或清空安装器栏）。"
     )
 
 
 def validate_efi_file(path) -> dict:
-    """校验 UEFI 解锁器并识别是否为官方 v3.2.0 FULL EFI。"""
+    """校验 UEFI 解锁器并识别是否为官方 v3.2.1 FULL EFI。"""
     p = Path(path)
     if not p.is_file():
         raise ValueError(f"文件不存在：{p}")
@@ -3304,14 +3716,19 @@ def validate_efi_file(path) -> dict:
         "display_cfg_reader": ESP_DISPLAY_CFG.encode("utf-16le") in data,
         "display_policy": b"CMPUNLOCKER-DISPLAY: POLICY file=" in data,
         "fuse_display_v2": b"FUSE_DISPLAY_V2 READY devid=" in data,
+        "image_v321": (b"version=3.2.1" in data) or (b"image_version=3.2.1" in data),
         "image_v320": (b"version=3.2.0" in data) or (b"image_version=3.2.0" in data),
         "rebar_cfg_reader": ESP_REBAR_CFG.encode("utf-16le") in data,
         "devid_cfg_reader": ESP_DEVID_CFG.encode("utf-16le") in data,
         "devid_policy": EFI_DEVID_MARKER in data,
+        "sm_cfg_reader": ESP_SM_CFG.encode("utf-16le") in data,
+        "sm_unlock_policy": EFI_SM_MARKER in data,
     }
+    image_v32x = markers["image_v321"] or markers["image_v320"]
     official_full = all(
-        markers[k] for k in ("display_cfg_reader", "display_policy", "fuse_display_v2", "image_v320")
-    )
+        markers[k] for k in ("display_cfg_reader", "display_policy", "fuse_display_v2")
+    ) and image_v32x
+    custom_sm = bool(official_full and markers["sm_cfg_reader"] and markers["sm_unlock_policy"])
     legacy_policy = (
         EFI_POLICY_MARKERS[0] in data and EFI_POLICY_MARKERS[1] in data
     )
@@ -3319,11 +3736,19 @@ def validate_efi_file(path) -> dict:
     tpc_unlock = (b"FUSE_SHADOWS" in data) or (EFI_TPC_MARKER in data)
     silent = b"UNLOCKED (SS0" not in data
     if official_full:
-        variant = "v3.2.0 官方 FULL（算力/RT/Gen3 + 官方显示配置 + DEVID）"
-        variant_note = "上游官方 v3.2.0 FULL EFI；显示由 DISPLAY.CFG 驱动，Gen3 由 RMPcieLinkSpeed + 登录任务驱动"
+        if markers["image_v321"] and custom_sm:
+            variant = "v3.2.1 自编译 FULL（SM 解锁可切换：SM.CFG）"
+            variant_note = ("基于上游官方 v3.2.1 源码的本地修改版（非上游官方发布）：SM.CFG=0 时跳过 TPC +2 SM 解锁保持 34 SM，"
+                            "其余（显示/DISPLAY.CFG/DEVID/Gen3/ReBAR）与官方一致")
+        elif markers["image_v321"]:
+            variant = "v3.2.1 官方 FULL（算力/RT/Gen3 + 官方显示配置 + DEVID）"
+            variant_note = "上游官方 v3.2.1 FULL EFI；显示由 DISPLAY.CFG 驱动，Gen3 由 RMPcieLinkSpeed + 登录任务驱动"
+        else:
+            variant = "v3.2.0 官方 FULL（旧版，建议升级到 v3.2.1）"
+            variant_note = "上游官方 v3.2.0 FULL EFI；显示由 DISPLAY.CFG 驱动，Gen3 由 RMPcieLinkSpeed + 登录任务驱动"
     elif legacy_policy or gates7:
-        variant = "旧版 / 自编译 EFI（非 v3.2.0，不推荐）"
-        variant_note = "缺少 v3.2.0 的 DISPLAY.CFG / FUSE_DISPLAY_V2 标记，可能与官方 40HXCheck / Uninstaller 不兼容"
+        variant = "旧版 / 自编译 EFI（非 v3.2.1，不推荐）"
+        variant_note = "缺少 v3.2.1 的 DISPLAY.CFG / FUSE_DISPLAY_V2 标记，可能与官方 40HXCheck / Uninstaller 不兼容"
     else:
         variant = "策略标记不完整"
         variant_note = "未检测到 7-Gate / DISPLAY.CFG 策略标记，可能不是完整解锁镜像"
@@ -3335,6 +3760,9 @@ def validate_efi_file(path) -> dict:
         "policy": markers,
         "display_cfg_reader": markers["display_cfg_reader"],
         "official_full": bool(official_full),
+        "custom_build": bool(custom_sm),
+        "sm_toggle_capable": bool(custom_sm),
+        "sm_cfg_reader": markers["sm_cfg_reader"],
         "devid_policy": markers["devid_policy"],
         "devid_cfg_reader": markers["devid_cfg_reader"],
         "devid_capable": bool(official_full or (markers["devid_policy"] and markers["devid_cfg_reader"])),
@@ -3348,7 +3776,7 @@ def validate_efi_file(path) -> dict:
 
 
 # =========================================================================== #
-# v3.2.0 整合层 · 第二部分：恒频补丁 / 官方显示栈 / ESP 策略 / 电源保护 /
+# v3.2.1 整合层 · 第二部分：恒频补丁 / 官方显示栈 / ESP 策略 / 电源保护 /
 #                            三级校验 / 一键续跑 / dry-run / 回滚
 # =========================================================================== #
 import tempfile  # noqa: E402  (整合层追加，置于文件尾部)
@@ -3398,18 +3826,22 @@ def _official_log_tail(lines: int = 6, name: str = "40HX_installer.log") -> str:
     return ""
 
 
-def install_runtime_copy(log=None) -> Path:
-    """把 v3.2.0 官方运行文件复制到固定目录 C:\\ProgramData\\40HXUnlock\\install。
+def install_runtime_copy(log=None, sm_unlock: bool | None = None) -> Path:
+    """把 v3.2.1 运行文件复制到固定目录 C:\\ProgramData\\40HXUnlock\\install。
 
     与上游布局一致：bin\\40HX*.exe · data\\files\\40HXUNLK.EFI · data\\v19\\cmp40hx_v19.bin。
+    sm_unlock=True → 官方 FULL EFI；False → 自编译 SM 可切换 FULL EFI；None → 沿用运行目录现有模式。
     每个源文件先做 SHA256 校验，复制后再回读校验。
     """
     require_admin()
+    mode = current_efi_mode(sm_unlock)
+    efi_meta = efi_meta_for_mode(mode)
+    efi_label = "官方 v3.2.1 FULL EFI" if mode else "自编译 v3.2.1 FULL EFI（SM 解锁可切换）"
     checks = [
-        (BUNDLED_INSTALLERS["v320"], "bin/40HXInstaller.exe"),
+        (BUNDLED_INSTALLERS["v321"], "bin/40HXInstaller.exe"),
         (BUNDLED_CHECK, "bin/40HXCheck.exe"),
         (BUNDLED_UNINSTALLER, "bin/40HXUninstaller.exe"),
-        (BUNDLED_EFIS["v320"], "data/files/40HXUNLK.EFI"),
+        (efi_meta, "data/files/40HXUNLK.EFI"),
         (BUNDLED_V19, "data/v19/cmp40hx_v19.bin"),
     ]
     OC_INSTALL_DIR.mkdir(parents=True, exist_ok=True)
@@ -3417,8 +3849,10 @@ def install_runtime_copy(log=None) -> Path:
         src = _verify_bundled(meta)
         if src is None:
             raise RuntimeError(
-                f"内置 v3.2.0 运行文件缺失或 SHA256 校验失败：{meta['file']}（请重新获取完整程序）。"
+                f"内置 v3.2.1 运行文件缺失或 SHA256 校验失败：{meta['file']}（请重新获取完整程序）。"
             )
+        if meta is efi_meta and mode is False and not validate_efi_file(src).get("sm_toggle_capable"):
+            raise RuntimeError("内置自编译 SM EFI 缺少 SM.CFG 策略标记，拒绝部署。")
         dst = OC_INSTALL_DIR / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         need_copy = True
@@ -3431,6 +3865,7 @@ def install_runtime_copy(log=None) -> Path:
             shutil.copyfile(src, dst)
             if hashlib.sha256(dst.read_bytes()).hexdigest() != meta["sha256"]:
                 raise RuntimeError(f"复制 {rel} 到固定运行目录后 SHA256 校验不一致。")
+    # 清理旧版可能残留的无效 EFI 载荷（上面已覆盖为所选模式，此处无需额外处理）
     # 收紧固定运行目录权限（失败不影响安装）
     try:
         icacls = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "icacls.exe")
@@ -3445,27 +3880,28 @@ def install_runtime_copy(log=None) -> Path:
             )
     except Exception:
         pass
-    _log(log, f"v3.2.0 运行副本已就绪：{OC_INSTALL_DIR}（安装器 / 检查器 / 卸载器 / FULL EFI / V19）")
+    _log(log, f"v3.2.1 运行副本已就绪：{OC_INSTALL_DIR}（安装器 / 检查器 / 卸载器 / {efi_label} / V19）")
     return OC_INSTALL_DIR / "bin" / "40HXInstaller.exe"
 
 
 def _official_installer(installer_exe=None, deploy: bool = True, log=None) -> Path:
-    """返回可用的 v3.2.0 官方安装器路径；缺省使用内置（哈希校验）并部署到固定目录。"""
+    """返回可用的 v3.2.1 官方安装器路径；缺省使用内置（哈希校验）并部署到固定目录。"""
     if installer_exe:
         p = Path(str(installer_exe)).expanduser()
         if not p.is_file():
             raise RuntimeError(f"找不到官方 40HXInstaller.exe：{p}")
         info = detect_installer_kind(p)
-        if info.get("kind") != "v3.2.0":
+        if info.get("kind") not in ("v3.2.1", "v3.2.0"):
             raise RuntimeError(
-                f"所选 40HXInstaller.exe 不是 v3.2.0（识别为 {info.get('kind')}：{info.get('note')}）。\n"
-                "本工具 v1.4.0 起的显示 / DEVID / Gen3 流程需要 v3.2.0 官方安装器（-display-enable / -display-enable-swap / -devid-swap）。"
+                f"所选 40HXInstaller.exe 不是 v3.2.1 / v3.2.0（识别为 {info.get('kind')}：{info.get('note')}）。\n"
+                "本工具 v1.4.8 的显示 / DEVID / Gen3 流程需要 v3.2.1 官方安装器"
+                "（-display-enable / -display-enable-swap / -devid-swap；Gen2-only / V19 GSP / PCIe 恢复需 v3.2.1）。"
             )
         return p.resolve()
     src = bundled_installer_path()
     if src is None:
         raise RuntimeError(
-            "内置 v3.2.0 官方 40HXInstaller.exe 缺失、版本不符或 SHA256 校验失败；"
+            "内置 v3.2.1 官方 40HXInstaller.exe 缺失、版本不符或 SHA256 校验失败；"
             "请重新获取完整的本工具程序（或清空安装器栏并确认程序完整）。"
         )
     if deploy:
@@ -3474,9 +3910,17 @@ def _official_installer(installer_exe=None, deploy: bool = True, log=None) -> Pa
 
 
 def _run_official(args, installer_exe=None, deploy: bool = True, timeout: int = 300, log=None) -> tuple[int, str]:
-    """调用官方 40HXInstaller.exe，记录日志到 WORK_DIR\\logs\\official-*.log。"""
+    """调用官方 40HXInstaller.exe，记录日志到 WORK_DIR\\logs\\official-*.log。
+
+    当前运行副本为自编译 SM 可切换 EFI 时，自动追加 `-efi <运行副本 EFI>`，保证官方安装器的
+    efiFileCurrent / verifyFuseImages 比对一致。
+    """
     exe = _official_installer(installer_exe, deploy=deploy, log=log)
-    cmd = [str(exe), *[str(a) for a in args]]
+    extra = []
+    rt = runtime_efi_info()
+    if rt.get("mode") == "custom" and not any(str(a).lower() == "-efi" for a in args):
+        extra = ["-efi", rt["path"]]
+    cmd = [str(exe), *[str(a) for a in args], *extra]
     _log(log, "运行官方安装器：" + " ".join(cmd))
     rc = -1
     out = ""
@@ -3552,16 +3996,26 @@ def _global_lock(wait_ms: int = 0):
 # 高刷闪屏修复：显存恒频补丁（V19 就地改 12 字节 + 重算 ROM[3] 校验和）
 # --------------------------------------------------------------------------- #
 def vbios_state(data) -> dict:
-    """识别注册表 vbios 镜像状态（原版 V19 / 显存恒频修复版 / 其他）。"""
+    """识别注册表 vbios 镜像状态（原版 V19 / 显存恒频修复版 / 其他）。
+
+    v3.2.1 起原版 V19 有两种（90.06.67.00.06 → dfe7ed94…；90.06.67.00.04 → b295b4ac…），
+    显存恒频补丁只适用于 0.06 变体；0.04 原版返回 original=True 且 stripe_capable=False。
+    """
     if data is None:
         return {"present": False, "length": 0, "sha": "", "is_v19": False,
-                "patched": False, "original": False}
+                "patched": False, "original": False, "variant": "", "stripe_capable": False}
     d = bytes(data)
     sha = hashlib.sha256(d).hexdigest()
-    original = len(d) == EXPECTED_V19_LEN and sha == EXPECTED_V19_SHA256
+    original = len(d) == EXPECTED_V19_LEN and sha in EXPECTED_V19_SHA256S
     patched = len(d) == EXPECTED_V19_LEN and sha == EXPECTED_V19_STRIPE_SHA256
+    variant = (
+        "0.04" if sha == V19_04_SHA256
+        else ("0.06" if (sha == EXPECTED_V19_SHA256 or sha == EXPECTED_V19_STRIPE_SHA256) else "")
+    )
     return {"present": True, "length": len(d), "sha": sha,
-            "is_v19": bool(original or patched), "patched": patched, "original": original}
+            "is_v19": bool(original or patched), "patched": patched, "original": original,
+            "variant": variant,
+            "stripe_capable": bool(patched or sha == EXPECTED_V19_SHA256)}
 
 
 def _stripe_recompute(b: bytearray) -> None:
@@ -3579,6 +4033,8 @@ def stripe_fix_bytes(data: bytes) -> bytes:
     sha = hashlib.sha256(d).hexdigest()
     if sha == EXPECTED_V19_STRIPE_SHA256:
         return d
+    if sha == V19_04_SHA256:
+        raise ValueError("90.06.67.00.04 变体的 V19 不支持显存恒频补丁（仅 90.06.67.00.06 变体支持），已跳过")
     if sha != EXPECTED_V19_SHA256:
         raise ValueError("vbios 不是原版 V19（SHA256 不符），拒绝应用显存恒频补丁")
     if d[STRIPE_PS0_OFF:STRIPE_PS0_OFF + 6] != STRIPE_PS0_ORIG or d[STRIPE_PS3_OFF:STRIPE_PS3_OFF + 6] != STRIPE_PS3_ORIG:
@@ -3639,6 +4095,14 @@ def apply_stripe_fix(log=None, key_index=None) -> dict:
         if st["patched"]:
             rows.append({"index": idx, "state": "patched", "sha": st["sha"]})
             continue
+        if not st.get("stripe_capable"):
+            rows.append({"index": idx, "state": "unsupported", "sha": st["sha"]})
+            _log(
+                log,
+                f"显示类键 {idx} 的 V19 为 {st.get('variant') or '未知'} 变体，不支持显存恒频补丁（仅 90.06.67.00.06 变体支持），已跳过。",
+                "warn",
+            )
+            continue
         new = stripe_fix_bytes(raw)
         _set_reg_binary(path, "vbios", new)
         back = _reg_query_binary(path, "vbios")
@@ -3652,7 +4116,10 @@ def apply_stripe_fix(log=None, key_index=None) -> dict:
             "未找到已写入 V19 vbios 的 40HX 显示类键：请先启用官方显示配置（-display-enable / -display-enable-swap）。"
         )
     if changed == 0:
-        _log(log, "显示类键 vbios 已是显存恒频修复版，无需重复写入。")
+        if any(r.get("state") == "unsupported" for r in rows):
+            _log(log, "当前 V19 为 90.06.67.00.04 变体，不支持显存恒频补丁；保留原版 V19。", "warn")
+        else:
+            _log(log, "显示类键 vbios 已是显存恒频修复版，无需重复写入。")
     return {"changed": changed, "present": present, "keys": rows}
 
 
@@ -3742,7 +4209,20 @@ def display_backup_info(key_index: str) -> dict:
             "has_device": has_device, "field_count": len(obj), "issues": issues}
 
 
-def display_key_checks(key_index: str, expected_dev: str | None = None) -> list[str]:
+def display_profile_for(gsp: bool = False) -> dict:
+    """返回官方显示配置期望的 RM 显示键集合。
+
+    默认 V19 配置关闭 GSP（EnableGpuFirmware=0、RmDisableGspLoad=1）；
+    v3.2.1 的“V19 启用 GSP”配置（仅 1F07 / 1F06）设置 EnableGpuFirmware=1 并移除 RmDisableGspLoad。
+    """
+    prof = dict(DISPLAY_PROFILE)
+    if gsp:
+        prof["EnableGpuFirmware"] = 1
+        prof.pop("RmDisableGspLoad", None)
+    return prof
+
+
+def display_key_checks(key_index: str, expected_dev: str | None = None, gsp: bool = False) -> list[str]:
     """核对官方 16 显示键 + vbios + 备份 + 冲突键；返回问题列表（空=通过）。"""
     path = f"{CLASS_ROOT}\\{key_index}"
     try:
@@ -3761,7 +4241,7 @@ def display_key_checks(key_index: str, expected_dev: str | None = None) -> list[
                 issues.append("缺少 vbios（V19 软件覆盖）")
             elif not vb["is_v19"]:
                 issues.append(f"vbios 非 V19（{vb['length']} B, {vb['sha'][:12]}…）")
-            for name, want in DISPLAY_PROFILE.items():
+            for name, want in display_profile_for(gsp).items():
                 val, typ = qv(name)
                 if val is None:
                     issues.append(f"缺少 {name}（应为 {want}）")
@@ -3771,6 +4251,10 @@ def display_key_checks(key_index: str, expected_dev: str | None = None) -> list[
                     continue
                 if int(val) != int(want):
                     issues.append(f"{name}={int(val)}（应为 {want}）")
+            if gsp:
+                val, _ = qv("RmDisableGspLoad")
+                if val is not None:
+                    issues.append("V19 启用 GSP 时应移除 RmDisableGspLoad（当前仍存在）")
             for hname in DISPLAY_HAZARD_KEYS:
                 val, _ = qv(hname)
                 if val is not None:
@@ -3854,7 +4338,7 @@ def reset_display_policy(log=None, installer_exe=None) -> dict:
                                         timeout=180, log=log)
         notes.append("官方 -display-disable 超时" if disable_code == -2 else f"官方 -display-disable 退出码 {disable_code}")
     else:
-        notes.append("未找到官方 v3.2.0 安装器，跳过 -display-disable")
+        notes.append("未找到官方 v3.2.1 安装器，跳过 -display-disable")
     keys_after = [k for k in _enum_display_class_keys() if k.get("cmp")]
     managed_left = [k["index"] for k in keys_after if display_backup_info(k["index"])["present"]]
     legacy_removed = 0
@@ -3886,17 +4370,54 @@ def reset_display_policy(log=None, installer_exe=None) -> dict:
             "cfg_blocking": cfg_blocking, "disable_exit": disable_code}
 
 
-def display_enable(v19_path=None, dev_id=None, log=None, installer_exe=None) -> dict:
-    """调用官方 -display-enable（1F0B）/ -display-enable-swap（1F07/1F06），随后打显存恒频补丁。"""
+def resolve_v19_for_write(v19_path=None, dump_path=None, log=None) -> tuple[Path, str, str]:
+    """返回 (V19 文件路径, SHA256, 来源说明)。
+
+    - 都未指定：使用内置原版 V19（90.06.67.00.06 变体，dfe7ed94…）；
+    - ``dump_path``：原始 ASUS VBIOS dump（90.06.67.00.06 / 90.06.67.00.04，327168 字节裸 ROM 或
+      1047040 字节整卡 dump）或已生成的 V19；原始 dump 会调用上游 v3.2.1 patch_vbios.py
+      在本地生成 V19（不需要用户安装 Python），并校验输出哈希；
+    - ``v19_path``：兼容旧调用，等价于 ``dump_path``。
+    """
+    if dump_path or v19_path:
+        src = Path(dump_path or v19_path)
+        if not src.is_file():
+            raise RuntimeError(f"找不到原始 VBIOS dump / V19 文件：{src}")
+        data = src.read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        if len(data) == EXPECTED_V19_LEN and sha in EXPECTED_V19_SHA256S:
+            variant = "90.06.67.00.04" if sha == V19_04_SHA256 else "90.06.67.00.06"
+            return src, sha, f"自定义 V19（{src.name}，{variant} 变体）"
+        # 原始 ASUS ROM / 整卡 dump：用上游 v3.2.1 patch_vbios.py 生成 V19
+        out = WORK_DIR / "v19" / f"v19_{sha[:12]}.bin"
+        generated = False
+        if not (out.is_file() and hashlib.sha256(out.read_bytes()).hexdigest() in EXPECTED_V19_SHA256S):
+            _log(log, f"检测到原始 ASUS VBIOS dump：{src}（{len(data)} 字节），调用上游 v3.2.1 patch_vbios.py 生成 V19……")
+            res = patch_vbios(src, out, profile="v19", log=log)
+            if res.get("sha256") not in EXPECTED_V19_SHA256S:
+                raise RuntimeError(
+                    f"生成的 V19 哈希不在上游校验清单内（{res.get('sha256')}），拒绝写入。"
+                )
+            generated = True
+        out_sha = hashlib.sha256(out.read_bytes()).hexdigest()
+        variant = "90.06.67.00.04" if out_sha == V19_04_SHA256 else "90.06.67.00.06"
+        return out, out_sha, (
+            f"由原始 ASUS dump 自动生成 V19（{src.name} → {out.name}，{variant} 变体"
+            + ("，本次生成" if generated else "，复用已生成文件") + "）"
+        )
+    v19 = bundled_v19_path()
+    if v19 is None:
+        raise RuntimeError("找不到内置 V19 vbios（cmp40hx_v19.bin）；内置文件缺失或校验失败。")
+    return v19, EXPECTED_V19_SHA256, "内置原版 V19（90.06.67.00.06 变体）"
+
+
+def display_enable(v19_path=None, dev_id=None, log=None, installer_exe=None,
+                   gsp: bool = False, dump_path=None) -> dict:
+    """调用官方 -display-enable（1F0B）/ -display-enable-swap（1F07/1F06）/
+    -display-enable-swap-gsp（1F07/1F06 且启用 GSP），随后打显存恒频补丁（仅 0.06 变体）。"""
     require_admin()
     exe = _official_installer(installer_exe, deploy=True, log=log)
-    v19 = Path(v19_path) if v19_path else bundled_v19_path()
-    if v19 is None or not Path(v19).is_file():
-        raise RuntimeError("找不到 V19 vbios（cmp40hx_v19.bin）；内置文件缺失或校验失败。")
-    v19 = Path(v19)
-    sha = hashlib.sha256(v19.read_bytes()).hexdigest()
-    if sha != EXPECTED_V19_SHA256:
-        raise RuntimeError(f"V19 vbios 哈希不符（{sha[:12]}…），拒绝写入。")
+    v19, v19_sha, v19_src = resolve_v19_for_write(v19_path, dump_path, log=log)
     if dev_id is None:
         key = _pick_cmp_key()
         if key is None:
@@ -3904,28 +4425,36 @@ def display_enable(v19_path=None, dev_id=None, log=None, installer_exe=None) -> 
         dev = (key.get("dev") or "1f0b").lower()
     else:
         dev = str(dev_id).lower()
-    action = "-display-enable" if dev == "1f0b" else "-display-enable-swap"
+    gsp = bool(gsp)
+    if gsp and dev == "1f0b":
+        raise RuntimeError("“V19 启用 GSP”仅支持已切换的 1F07 / 1F06（请先完成 2070 / 2060S 模式切换并装好官方驱动）。")
+    if dev == "1f0b":
+        action = "-display-enable"
+    else:
+        action = "-display-enable-swap-gsp" if gsp else "-display-enable-swap"
     rc, _ = _run_official([action, str(v19), "-silent"], installer_exe=exe, deploy=False, timeout=180, log=log)
     if rc != 0:
         tail = _official_log_tail(6)
         raise RuntimeError(
             f"官方 {action} 失败（退出码 {rc}）" + (f"：{tail}" if tail else "。")
-            + "\n请确认：设备为 ASUS CMP 40HX（SUBSYS 8804）、已装好并运行对应驱动（1F0B 用魔改驱动，1F07/1F06 用官方驱动）、已部署 v3.2.0 FULL EFI。"
+            + "\n请确认：设备为 ASUS CMP 40HX（SUBSYS 8804）、已装好并运行对应驱动（1F0B 用魔改驱动，1F07/1F06 用官方驱动）、已部署 v3.2.1 FULL EFI。"
         )
     idx = _key_index_for_dev(dev)
     if not idx:
         raise RuntimeError(f"官方 {action} 已返回成功，但找不到设备 {dev.upper()} 的显示类注册表键，无法写入显存恒频修复。")
     fix = apply_stripe_fix(log=log, key_index=idx)
-    issues = display_key_checks(idx, expected_dev=dev)
+    issues = display_key_checks(idx, expected_dev=dev, gsp=gsp)
     if issues:
         raise RuntimeError("官方显示配置回读校验失败：" + "；".join(issues[:6]))
     _log(
         log,
-        f"官方 {action} 已启用（设备 {dev.upper()}，Class 键 {idx}）：V19 vbios + 16 显示键 + 备份 "
-        f"CMP40HXDisplayBackupV1 + DISPLAY.CFG 已写入并回读一致；已应用显存恒频修复（{fix['changed']} 个键改写）。",
+        f"官方 {action} 已启用（设备 {dev.upper()}，Class 键 {idx}，GSP {'开启' if gsp else '关闭'}，"
+        f"V19 来源：{v19_src}）：V19 vbios + 显示键 + 备份 CMP40HXDisplayBackupV1 + DISPLAY.CFG 已写入并回读一致；"
+        f"显存恒频修复改写 {fix['changed']} 个键。",
         "ok",
     )
-    return {"action": action, "dev": dev, "key_index": idx, "stripe_fix": fix, "exit_code": rc, "v19": str(v19)}
+    return {"action": action, "dev": dev, "key_index": idx, "stripe_fix": fix, "exit_code": rc,
+            "v19": str(v19), "v19_sha256": v19_sha, "v19_source": v19_src, "gsp": gsp}
 
 
 def display_disable(log=None, installer_exe=None) -> dict:
@@ -3946,8 +4475,13 @@ def display_status(log=None) -> str:
     return out
 
 
-def apply_registry(vbios_path=None, log=None, force_j5: bool = False, installer_exe=None) -> str:
-    """（覆盖旧版）用官方 v3.2.0 显示配置写入 V19 + 16 显示键 + 备份 + DISPLAY.CFG + 恒频补丁。"""
+def apply_registry(vbios_path=None, log=None, force_j5: bool = False, installer_exe=None,
+                   gsp: bool = False) -> str:
+    """（覆盖旧版）用官方 v3.2.1 显示配置写入 V19 + 显示键 + 备份 + DISPLAY.CFG + 恒频补丁。
+
+    ``vbios_path``：可选，原始 ASUS VBIOS dump（v3.2.1 内置 V19 生成）或已生成的 V19；
+    留空使用内置原版 V19。``gsp``：仅 1F07 / 1F06 可用（-display-enable-swap-gsp）。
+    """
     require_admin()
     env = detect_env()
     if not env["cmp_display_keys"]:
@@ -3959,9 +4493,9 @@ def apply_registry(vbios_path=None, log=None, force_j5: bool = False, installer_
     key = _pick_cmp_key(env)
     _log(log, f"目标显示类键：{key['index']}（dev_{key.get('dev') or '?'}，{key.get('desc') or 'CMP 40HX'}）")
     if vbios_path:
-        _log(log, "提示：v3.2.0 官方 -display-enable 固定写入内置原版 V19（哈希校验），第 ② 步生成的 VBIOS 路径不参与写入。", "warn")
+        _log(log, f"使用自定义 V19 来源：{vbios_path}（原始 ASUS dump 会由上游 v3.2.1 patch_vbios.py 生成 V19）")
     if force_j5:
-        _log(log, "提示：v3.2.0 官方显示配置会删除 DevicesConnected 冲突键，不再支持强制连接 J5（已忽略）。", "warn")
+        _log(log, "提示：v3.2.1 官方显示配置会删除 DevicesConnected 冲突键，不再支持强制连接 J5（已忽略）。", "warn")
     reset = reset_display_policy(log=log, installer_exe=installer_exe)
     for n in reset["notes"]:
         _log(log, n)
@@ -3971,8 +4505,11 @@ def apply_registry(vbios_path=None, log=None, force_j5: bool = False, installer_
             + (",".join(reset["managed_left"]) or "无")
             + f"；DISPLAY.CFG 仍启用={reset['cfg_blocking']}）。请先运行“回滚全部改动”或手动执行 40HXInstaller.exe -display-disable 后再试。"
         )
-    en = display_enable(log=log, installer_exe=installer_exe)
-    return f"device={en['dev']} action={en['action']} key={en['key_index']} sha={EXPECTED_V19_STRIPE_SHA256[:12]}"
+    en = display_enable(log=log, installer_exe=installer_exe, gsp=bool(gsp), dump_path=vbios_path or None)
+    return (
+        f"device={en['dev']} action={en['action']} key={en['key_index']} "
+        f"v19={en['v19_sha256'][:12]} gsp={'on' if en['gsp'] else 'off'}"
+    )
 
 
 def rollback_registry(log=None, installer_exe=None) -> str:
@@ -3994,7 +4531,7 @@ def rollback_registry(log=None, installer_exe=None) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# 固件启动项（40HX Unlock）与 ESP 策略文件（v3.2.0：无 GEN3.CFG）
+# 固件启动项（40HX Unlock）与 ESP 策略文件（v3.2.1：无 GEN3.CFG）
 # --------------------------------------------------------------------------- #
 def _bcd_firmware_raw() -> str:
     rc, text = _run_capture(["bcdedit.exe", "/enum", "firmware"], timeout=25)
@@ -4093,26 +4630,40 @@ def remove_legacy_efi_entries(log=None) -> int:
             g3 = Path(f"{letter}:{ESP_GEN3_CFG}")
             if g3.is_file():
                 g3.unlink()
-                _log(log, "已移除旧版残留的 \\EFI\\40HX\\GEN3.CFG（v3.2.0 FULL EFI 不再读取）。")
+                _log(log, "已移除旧版残留的 \\EFI\\40HX\\GEN3.CFG（v3.2.1 FULL EFI 不再读取）。")
     return removed
 
 
-def deploy_efi(efi_path=None, log=None) -> str:
-    """（覆盖旧版）用官方 40HXInstaller.exe -y 部署 v3.2.0 FULL EFI 到双路径并注册 40HX Unlock 启动项。"""
+def deploy_efi(efi_path=None, log=None, sm_unlock: bool | None = None) -> str:
+    """部署 v3.2.1 FULL EFI 到双路径并注册 40HX Unlock 启动项。
+
+    sm_unlock=True（默认/沿用运行目录）→ 官方 FULL EFI + SM.CFG=1；
+    sm_unlock=False → 自编译 SM 可切换 FULL EFI + SM.CFG=0（保持 34 SM）。
+    """
     require_admin()
-    bundled_efi = bundled_efi_path("v320")
+    mode = current_efi_mode(sm_unlock)
+    efi_kind = efi_kind_for_mode(mode)
+    bundled_efi = bundled_efi_path(efi_kind)
     if bundled_efi is None:
-        raise RuntimeError("内置 v3.2.0 FULL EFI 缺失或 SHA256 校验失败，无法部署。")
+        raise RuntimeError(
+            ("内置 v3.2.1 FULL EFI" if mode else "内置自编译 v3.2.1 SM 可切换 EFI")
+            + " 缺失或 SHA256 校验失败，无法部署。"
+        )
     exp = validate_efi_file(bundled_efi)
-    if efi_path:
+    if mode and exp.get("custom_build"):
+        raise RuntimeError("官方模式却解析到自编译 EFI，内置资产异常。")
+    if not mode and not exp.get("sm_toggle_capable"):
+        raise RuntimeError("自编译 SM EFI 缺少 SM.CFG 策略标记，拒绝部署。")
+    if efi_path and str(efi_path).strip():
         info = validate_efi_file(efi_path)
         if not info.get("official_full"):
             raise ValueError(
-                "本工具 v1.4.0 起只使用上游官方 v3.2.0 FULL EFI（不再部署自编译 / 旧版 EFI）。"
+                "只支持上游官方 v3.2.1 FULL EFI 或本工具内置的自编译 SM 可切换 EFI（两者均需 FULL 标记）。"
             )
         if info["sha256"] != exp["sha256"]:
-            raise ValueError("所选 EFI 与内置上游官方 v3.2.0 FULL EFI 不一致；请使用内置 EFI。")
-    exe = _official_installer(None, deploy=True, log=log)
+            want = "官方 v3.2.1 FULL EFI" if mode else "自编译 SM 可切换 EFI"
+            raise ValueError(f"所选 EFI 与当前模式期望的 {want} 不一致；请使用内置 EFI 或在界面切换 SM 解锁选项。")
+    exe = install_runtime_copy(log=log, sm_unlock=mode)
     rc = -1
     last_err = ""
     for attempt in (1, 2, 3):
@@ -4124,11 +4675,17 @@ def deploy_efi(efi_path=None, log=None) -> str:
                 if not e_a.is_file():
                     raise RuntimeError(f"未部署 {ESP_EFI_PATH}（安装器退出码 {rc}；日志：{_official_log_tail(3)}）")
                 if hashlib.sha256(e_a.read_bytes()).hexdigest() != exp["sha256"]:
-                    raise RuntimeError("ESP 上的 40HXUNLK.EFI 哈希与官方 v3.2.0 FULL EFI 不一致")
+                    raise RuntimeError("ESP 上的 40HXUNLK.EFI 哈希与所选 v3.2.1 FULL EFI 不一致")
                 if not e_b.is_file():
                     raise RuntimeError("未部署 \\EFI\\Boot\\bootx64.efi")
                 if hashlib.sha256(e_b.read_bytes()).hexdigest() != exp["sha256"]:
-                    raise RuntimeError("ESP 上的 \\EFI\\Boot\\bootx64.efi 哈希与官方 v3.2.0 FULL EFI 不一致")
+                    raise RuntimeError("ESP 上的 \\EFI\\Boot\\bootx64.efi 哈希与所选 v3.2.1 FULL EFI 不一致")
+                # 写入 SM.CFG（官方 EFI 忽略；自编译 EFI 读取：0=保持 34 SM）
+                sm_blob = SM_CFG_ENABLE if mode else SM_CFG_DISABLE
+                p_sm = Path(f"{letter}:{ESP_SM_CFG}")
+                p_sm.write_bytes(sm_blob)
+                if p_sm.read_bytes() != sm_blob:
+                    raise RuntimeError("写入 SM.CFG 后回读内容不一致")
                 rb = Path(f"{letter}:{ESP_REBAR_CFG}")
                 rb_raw = rb.read_bytes() if rb.is_file() else b""
                 if rb_raw != REBAR_CFG_DISABLE:
@@ -4153,12 +4710,16 @@ def deploy_efi(efi_path=None, log=None) -> str:
                 _log(log, f"部署 EFI 第 {attempt} 次未通过：{exc}；2 秒后重试……", "warn")
                 time.sleep(2)
     else:
-        raise RuntimeError("部署 v3.2.0 FULL EFI / 启动项失败：" + last_err)
+        raise RuntimeError("部署 v3.2.1 FULL EFI / 启动项失败：" + last_err)
     be = unlock_boot_entry()
     _log(
         log,
-        f"v3.2.0 FULL EFI 已部署到 {ESP_EFI_PATH} 与 \\EFI\\Boot\\bootx64.efi（哈希校验一致；REBAR.CFG=0）；"
-        f"固件启动项 40HX Unlock 已注册（{be['guid']}）",
+        (
+            f"官方 v3.2.1 FULL EFI 已部署到 {ESP_EFI_PATH} 与 \\EFI\\Boot\\bootx64.efi（哈希校验一致；SM.CFG=1 开启 SM 解锁；REBAR.CFG=0）；"
+            if mode else
+            f"自编译 v3.2.1 FULL EFI（SM 解锁可切换）已部署到 {ESP_EFI_PATH} 与 \\EFI\\Boot\\bootx64.efi（哈希校验一致；SM.CFG=0 保持 34 SM；REBAR.CFG=0）；"
+        )
+        + f"固件启动项 40HX Unlock 已注册（{be['guid']}）",
         "ok",
     )
     return ESP_EFI_PATH
@@ -4189,7 +4750,7 @@ def boot_status(log=None) -> str:
 
 
 def arm_oneshot(log=None, efi_path: str = None, desc: str = None) -> str:
-    """（覆盖旧版）v3.2.0 不再使用一次性启动项：确保官方 40HX Unlock 已部署并置顶。"""
+    """（覆盖旧版）v3.2.1 不再使用一次性启动项：确保官方 40HX Unlock 已部署并置顶。"""
     require_admin()
     be = unlock_boot_entry()
     if not be["present"]:
@@ -4203,7 +4764,7 @@ def arm_oneshot(log=None, efi_path: str = None, desc: str = None) -> str:
 
 
 def install_daily(log=None, efi_path: str = None, desc: str = None) -> str:
-    """（覆盖旧版）v3.2.0 的 40HX Unlock 已是持久启动项；此处确保部署 + 置顶。"""
+    """（覆盖旧版）v3.2.1 的 40HX Unlock 已是持久启动项；此处确保部署 + 置顶。"""
     return arm_oneshot(log=log)
 
 
@@ -4212,7 +4773,7 @@ def cancel_next(log=None) -> str:
     n = 0
     with contextlib.suppress(Exception):
         n = remove_legacy_efi_entries(log=log)
-    return f"v3.2.0 使用持久启动项 “40HX Unlock”，无需取消下一次启动项（旧版残留清理 {n} 项）。"
+    return f"v3.2.1 使用持久启动项 “40HX Unlock”，无需取消下一次启动项（旧版残留清理 {n} 项）。"
 
 
 def remove_daily(log=None) -> str:
@@ -4224,7 +4785,7 @@ def remove_daily(log=None) -> str:
 
 
 def remove_deployed_efi(log=None) -> str:
-    """（覆盖旧版）只清理旧版 \\EFI\\40HX-DIAG 目录；v3.2.0 FULL EFI 卸载请用“回滚 / 卸载”。"""
+    """（覆盖旧版）只清理旧版 \\EFI\\40HX-DIAG 目录；v3.2.1 FULL EFI 卸载请用“回滚 / 卸载”。"""
     require_admin()
     with _esp_mounted(log) as letter:
         target = Path(f"{letter}:{ESP_LEGACY_EFI_DIR}")
@@ -4265,7 +4826,7 @@ def read_esp_policy_files(log=None) -> dict:
 
 def write_esp_policy_files(gen3_enabled: bool = True, rebar_enabled: bool = False,
                            devid_swap: bool | None = None, log=None) -> dict:
-    """（覆盖旧版）写 REBAR.CFG / DEVID.CFG 并逐字节回读；删除旧版 GEN3.CFG（v3.2.0 不使用）。
+    """（覆盖旧版）写 REBAR.CFG / DEVID.CFG 并逐字节回读；删除旧版 GEN3.CFG（v3.2.1 不使用）。
 
     DISPLAY.CFG 由官方 -display-enable(-swap) / -display-disable 管理，此处只回读不进写。
     """
@@ -4291,7 +4852,7 @@ def write_esp_policy_files(gen3_enabled: bool = True, rebar_enabled: bool = Fals
         g3 = Path(f"{letter}:{ESP_GEN3_CFG}")
         if g3.is_file():
             g3.unlink()
-            _log(log, "已移除旧版遗留的 \\EFI\\40HX\\GEN3.CFG（v3.2.0 FULL EFI 始终执行 Fuse，不再读取）。")
+            _log(log, "已移除旧版遗留的 \\EFI\\40HX\\GEN3.CFG（v3.2.1 FULL EFI 始终执行 Fuse，不再读取）。")
         out["gen3_cfg"] = {"exists": False, "state": "deprecated", "raw_b64": None}
         if "devid_cfg" not in out:
             p = Path(f"{letter}:{ESP_DEVID_CFG}")
@@ -4599,11 +5160,16 @@ def restore_power(snap: dict | None = None, log=None) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# Gen3 环境（v3.2.0：-gen3-enable + RMPcieLinkSpeed + 登录任务 + 重试包装）
+# Gen3 环境（v3.2.1：-gen3-enable + RMPcieLinkSpeed + 登录任务 + 重试包装）
 # --------------------------------------------------------------------------- #
-def register_gen3_task(installer_exe=None, log=None) -> dict:
-    """（覆盖旧版）部署 v3.2.0 固定运行副本，并注册/修复 Gen3 SYSTEM 登录任务。"""
+def register_gen3_task(installer_exe=None, log=None, target: int = 3) -> dict:
+    """（覆盖旧版）部署 v3.2.1 固定运行副本，并注册/修复 PCIe SYSTEM 登录任务。
+
+    ``target``：3 = Gen3（-gen3 -silent）；2 = 仅 Gen2（-gen2-only -silent）。
+    """
     require_admin()
+    target = 2 if int(target) == 2 else 3
+    want_arg = "-gen2-only" if target == 2 else "-gen3"
     if installer_exe:
         exe = _official_installer(installer_exe, deploy=False, log=log)
         dst = INSTALLER_AGENT_DIR
@@ -4625,45 +5191,59 @@ def register_gen3_task(installer_exe=None, log=None) -> dict:
         exe_for_task = stable
     errors: list[str] = []
     rc, text = _run_ps1(vendor_dir() / "register_gen3_task.ps1",
-                        ["-Exe", str(exe_for_task), "-TaskName", GEN3_TASK_NAME], timeout=90)
+                        ["-Exe", str(exe_for_task), "-TaskName", GEN3_TASK_NAME, "-TargetGen", str(target)],
+                        timeout=90)
     _emit_lines(text, log)
     if rc != 0:
         errors.append(f"register_gen3_task.ps1 退出码 {rc}")
     info = get_gen3_task_info()
-    if info.get("exists") is not True or "-gen3" not in (info.get("arguments") or "").lower():
+    if info.get("exists") is not True or want_arg not in (info.get("arguments") or "").lower():
         log_path = WORK_DIR / "logs" / f"official-gen3-task-{time.strftime('%Y%m%d-%H%M%S')}.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        rc2, out2 = _run_official(["-gen3-enable", "-silent"], installer_exe=exe, deploy=False, timeout=180, log=log)
+        action = "-gen2-enable" if target == 2 else "-gen3-enable"
+        rc2, out2 = _run_official([action, "-silent"], installer_exe=exe, deploy=False, timeout=180, log=log)
         if rc2 != 0:
-            errors.append(f"官方 -gen3-enable 退出码 {rc2}")
+            errors.append(f"官方 {action} 退出码 {rc2}")
         info = get_gen3_task_info()
         if info.get("exists") is True and (
             Path(info.get("execute") or "").resolve() != exe_for_task.resolve()
-            or "-gen3" not in (info.get("arguments") or "").lower()
+            or want_arg not in (info.get("arguments") or "").lower()
         ):
             rc3, text3 = _run_ps1(vendor_dir() / "register_gen3_task.ps1",
-                                  ["-Exe", str(exe_for_task), "-TaskName", GEN3_TASK_NAME], timeout=90)
+                                  ["-Exe", str(exe_for_task), "-TaskName", GEN3_TASK_NAME, "-TargetGen", str(target)],
+                                  timeout=90)
             _emit_lines(text3, log)
             info = get_gen3_task_info()
     if info.get("exists") is not True:
         raise RuntimeError(f"未能注册计划任务 “{GEN3_TASK_NAME}”" + ("：" + "；".join(errors) if errors else ""))
-    _log(log, f"Gen3 登录任务已注册并回读校验：{info.get('execute')} {info.get('arguments')}（{info.get('state')}）", "ok")
+    _log(
+        log,
+        f"PCIe 登录任务已注册并回读校验（目标 {'仅 Gen2' if target == 2 else 'Gen3'}）："
+        f"{info.get('execute')} {info.get('arguments')}（{info.get('state')}）",
+        "ok",
+    )
     out = dict(info)
-    out["installer_kind"] = "v3.2.0"
+    out["installer_kind"] = "v3.2.1"
+    out["target"] = target
     return out
 
 
 def apply_gen3_environment(enable_rebar: bool = False, include_esp: bool = True,
                            installer_exe=None, devid_swap: bool | None = None,
-                           guard: bool = True, apply_power_plan: bool = False, log=None) -> dict:
-    """（覆盖旧版）v3.2.0 Gen3 环境：-gen3-enable + 全部候选键 RMPcieLinkSpeed=0x5 + 登录任务（重试包装）+ 电源保护。"""
+                           guard: bool = True, apply_power_plan: bool = False,
+                           pcie_mode: str = "gen3", log=None) -> dict:
+    """（覆盖旧版）v3.2.1 PCIe 环境：Gen3（-gen3-enable + RMPcieLinkSpeed=0x5）或仅 Gen2
+    （-gen2-enable + 删除 0x5）+ 登录任务（重试包装）+ 电源保护。"""
     require_admin()
+    mode = "gen2" if str(pcie_mode or "gen3").lower() in ("gen2", "gen2-only", "2") else "gen3"
+    target = 2 if mode == "gen2" else 3
     env = detect_env()
     keys = env["cmp_display_keys"]
     if not keys:
         raise RuntimeError("未在注册表中找到 CMP 40HX 显示类键（10DE:1F0B / 1F07 / 1F06），无法写入 RMPcieLinkSpeed。")
     key = _pick_cmp_key(env)
     _log(log, f"目标显示类键：{key['index']}（dev_{key.get('dev') or '?'}，{key.get('desc') or 'CMP 40HX'}）")
+    _log(log, f"PCIe 目标：{'仅 Gen2（Gen2-only，登录与手动请求都不会请求 Gen3）' if mode == 'gen2' else 'Gen3（默认）'}")
     exe = _official_installer(installer_exe, deploy=True, log=log)
     snap = snapshot_power(log=log)
     esp_before = None
@@ -4673,26 +5253,43 @@ def apply_gen3_environment(enable_rebar: bool = False, include_esp: bool = True,
         except Exception as exc:
             _log(log, f"读取 ESP 原策略文件失败（继续应用，但无法备份其原内容）：{exc}", "warn")
     backup_path = _ensure_gen3_backup(key, esp_before, log=log)
-    rc, _ = _run_official(["-gen3-enable", "-silent"], installer_exe=exe, deploy=False, timeout=240, log=log)
-    if rc != 0:
-        _log(log, f"官方 -gen3-enable 返回 {rc}（可能当前无驱动键或 EFI 未部署），随后直接写 RMPcieLinkSpeed 并注册登录任务。", "warn")
-    links = _sync_linkspeed_keys(env, log=log, value=GEN3_LINK_SPEED_DWORD)
-    bad = [x for x in links if not x.get("ok")]
-    if bad:
-        raise RuntimeError("RMPcieLinkSpeed 回读失败：" + "，".join(f"{x['index']}={x['after']!r}" for x in bad))
+    if mode == "gen2":
+        rc, _ = _run_official(["-gen2-enable", "-silent"], installer_exe=exe, deploy=False, timeout=240, log=log)
+        if rc != 0:
+            _log(log, f"官方 -gen2-enable 返回 {rc}（可能当前无驱动键或 EFI 未部署），随后直接移除 0x5 并注册仅 Gen2 登录任务。", "warn")
+        links = _clear_linkspeed_keys(env, log=log)
+        bad = [x for x in links if not x.get("ok")]
+        if bad:
+            raise RuntimeError("移除 RMPcieLinkSpeed=0x5 失败：" + "，".join(f"{x['index']}={x['after']!r}" for x in bad))
+    else:
+        rc, _ = _run_official(["-gen3-enable", "-silent"], installer_exe=exe, deploy=False, timeout=240, log=log)
+        if rc != 0:
+            _log(log, f"官方 -gen3-enable 返回 {rc}（可能当前无驱动键或 EFI 未部署），随后直接写 RMPcieLinkSpeed 并注册登录任务。", "warn")
+        links = _sync_linkspeed_keys(env, log=log, value=GEN3_LINK_SPEED_DWORD)
+        bad = [x for x in links if not x.get("ok")]
+        if bad:
+            raise RuntimeError("RMPcieLinkSpeed 回读失败：" + "，".join(f"{x['index']}={x['after']!r}" for x in bad))
     esp_written = None
     if include_esp:
         esp_written = write_esp_policy_files(True, bool(enable_rebar), devid_swap=devid_swap, log=log)
-    task_info = register_gen3_task(str(exe), log=log)
-    target_exe = str(INSTALLER_AGENT_DIR / "40HXInstaller.exe")
+    task_info = register_gen3_task(str(exe), log=log, target=target)
     try:
-        task_info = install_gen3_retry(log=log)
+        task_info = install_gen3_retry(log=log, target=target)
         task_info = get_gen3_task_info()
     except Exception as exc:
-        _log(log, f"安装 Gen3“成功即停”自动重试包装失败（登录任务本身已注册）：{exc}", "warn")
+        _log(log, f"安装 PCIe“成功即停”自动重试包装失败（登录任务本身已注册）：{exc}", "warn")
     guard_info = None
     guard_error = None
-    if guard:
+    if mode == "gen2":
+        # Gen2-only 不应保留 LinkSpeed 守护（否则每次登录会把 RMPcieLinkSpeed=0x5 写回）
+        try:
+            ginfo = get_linkspeed_guard_info()
+            if ginfo.get("exists") is True:
+                remove_linkspeed_guard(log=log)
+                _log(log, "仅 Gen2 模式：已移除 RMPcieLinkSpeed 登录守护（避免把 0x5 写回）。", "warn")
+        except Exception as exc:
+            _log(log, f"移除 RMPcieLinkSpeed 登录守护失败（仅 Gen2 模式下请手动确认已移除）：{exc}", "warn")
+    elif guard:
         try:
             guard_info = install_linkspeed_guard(log=log)
         except Exception as exc:
@@ -4710,14 +5307,15 @@ def apply_gen3_environment(enable_rebar: bool = False, include_esp: bool = True,
         raise RuntimeError("Gen3 优化回读校验失败：" + "；".join(issues))
     _log(
         log,
-        "Gen3 优化已应用并回读通过：RMPcieLinkSpeed=0x5（"
+        ("仅 Gen2 模式已应用并回读通过：已移除 RMPcieLinkSpeed=0x5（" if mode == "gen2"
+         else "Gen3 优化已应用并回读通过：RMPcieLinkSpeed=0x5（")
         + f"{len(links)} 个 CMP 候选键）· REBAR.CFG={'1' if enable_rebar else '0'} · "
         + ("DEVID.CFG=" + ("1" if devid_swap else "0") + " · " if devid_swap is not None else "")
         + ("高性能电源 · " if apply_power_plan else "原电源方案不变 · ")
         + "快速启动关闭 · ASPM 关闭 · 睡眠从不 · 休眠关闭 · "
-        + f"Gen3 登录任务={task_info.get('execute')} {task_info.get('arguments')} · "
+        + f"PCIe 登录任务={task_info.get('execute')} {task_info.get('arguments')} · "
         + ("LinkSpeed 守护已安装 · " if guard_info else "LinkSpeed 守护未安装 · ")
-        + "v3.2.0 无 GEN3.CFG",
+        + "v3.2.1 无 GEN3.CFG",
         "ok",
     )
     return {
@@ -4728,6 +5326,7 @@ def apply_gen3_environment(enable_rebar: bool = False, include_esp: bool = True,
         "links": links, "guard": guard_info,
         "guard_error": str(guard_error) if guard_error is not None else None,
         "apply_power_plan": bool(apply_power_plan), "power_notes": prep.get("notes", []),
+        "pcie_mode": mode, "task_target": target,
     }
 
 
@@ -4801,18 +5400,27 @@ def restore_gen3_settings(log=None) -> dict:
 
 
 def gen3_report(include_esp: bool = True, log=None) -> dict:
-    """（覆盖旧版）只读检测 v3.2.0 Gen3 / 电源 / 模式环境（兼容旧 GUI 输出字段）。"""
+    """（覆盖旧版）只读检测 v3.2.1 Gen3 / 电源 / 模式环境（兼容旧 GUI 输出字段）。"""
     env = detect_env()
     issues: list[str] = []
     notes: list[str] = []
+    task_info = get_gen3_task_info()
+    mode = gen3_task_mode(task_info)
+    task_target = gen3_task_target(task_info) or 3
+    gen2_only = task_target == 2
     links: list[dict] = []
     for k in env.get("cmp_display_keys") or []:
         if not k.get("cmp"):
             continue
         val = k.get("rm_link")
         links.append({"index": k["index"], "dev": k.get("dev"), "rm_link": val, "ok": val == GEN3_LINK_SPEED_DWORD})
-        if val != GEN3_LINK_SPEED_DWORD:
+        if not gen2_only and val != GEN3_LINK_SPEED_DWORD:
             issues.append(f"显示类键 {k['index']} 的 RMPcieLinkSpeed={'缺失' if val is None else hex(int(val))}（应为 0x5）")
+        if gen2_only and val == GEN3_LINK_SPEED_DWORD:
+            issues.append(f"仅 Gen2 模式：显示类键 {k['index']} 仍残留 RMPcieLinkSpeed=0x5（Gen2-only 应移除）")
+    pauses = pcie_pauses()
+    for p in pauses:
+        issues.append(p["text"])
     scheme = get_active_power_scheme()
     hb = _reg_query(POWER_KEY, "HiberbootEnabled")
     if hb != 0:
@@ -4826,12 +5434,12 @@ def gen3_report(include_esp: bool = True, log=None) -> dict:
             issues.append(f"{label}={val} 秒（应为 0=从不）")
     if pw.get("hibernate") not in (0, None):
         notes.append("休眠仍开启（建议关闭，避免误休眠丢失易失解锁）")
-    task_info = get_gen3_task_info()
-    mode = gen3_task_mode(task_info)
     if mode not in ("official", "retry"):
         issues.append(f"Gen3 登录任务 “{GEN3_TASK_NAME}” 状态异常（{mode}）")
+    elif gen2_only:
+        notes.append(f"PCIe 登录任务目标：仅 Gen2（-gen2-only -silent，共 {len(links)} 个 CMP 候选键）")
     guard = linkspeed_guard_mode()
-    if guard != "installed":
+    if guard != "installed" and not gen2_only:
         notes.append("RMPcieLinkSpeed 登录守护未安装（可选）")
     esp: dict = {}
     devid_state = "unknown"
@@ -4842,7 +5450,7 @@ def gen3_report(include_esp: bool = True, log=None) -> dict:
             if (esp.get("rebar_cfg") or {}).get("state") != "disabled":
                 notes.append("REBAR.CFG 非默认关闭值 0（实验性 ReBAR 开启）")
             if (esp.get("legacy_gen3_cfg") or {}).get("exists"):
-                notes.append("ESP 上仍残留旧版 GEN3.CFG（v3.2.0 不使用，可删除）")
+                notes.append("ESP 上仍残留旧版 GEN3.CFG（v3.2.1 不使用，可删除）")
             dc = esp.get("display_cfg") or {}
             if dc.get("state") == "enabled":
                 notes.append("官方显示配置已启用：DISPLAY.CFG=" + str(dc.get("text") or ""))
@@ -4854,15 +5462,21 @@ def gen3_report(include_esp: bool = True, log=None) -> dict:
     for x in notes:
         _log(log, f"Gen3/电源/模式检测：{x}")
     if ok:
+        link_txt = (
+            f"仅 Gen2 模式（已移除 RMPcieLinkSpeed=0x5，共 {len(links)} 个 CMP 候选键）"
+            if gen2_only else f"RMPcieLinkSpeed=0x5（全部 {len(links)} 个 CMP 候选键）"
+        )
         _log(
             log,
-            f"Gen3 环境正常：RMPcieLinkSpeed=0x5（全部 {len(links)} 个 CMP 候选键）、"
-            + "快速启动关闭、ASPM 关闭、睡眠从不、Gen3 登录任务正常（v3.2.0 无 GEN3.CFG）。",
+            f"Gen3 环境正常：{link_txt}、"
+            + "快速启动关闭、ASPM 关闭、睡眠从不、PCIe 登录任务正常（v3.2.1 无 GEN3.CFG）。",
             "ok",
         )
     return {
         "ok": ok, "issues": issues, "notes": notes, "scheme": scheme,
         "power_plan": scheme, "task_mode": mode, "guard_mode": guard,
+        "pcie_mode": "gen2" if gen2_only else "gen3", "task_target": task_target,
+        "pcie_pauses": pauses,
         "devid_cfg": devid_state, "rebar_cfg": (esp.get("rebar_cfg") or {}).get("state", "missing"),
         "display_cfg": (esp.get("display_cfg") or {}).get("state", "missing"),
         "esp": esp, "links": links, "info": env,
@@ -4920,9 +5534,12 @@ def _latest_efi_log(letter: str) -> dict | None:
         disp_dev = dm.group(1).lower()
         disp_sms = int(dm.group(2))
         disp_swap = dm.group(3).lower() == "true"
+    smm = re.search(r"CMPUNLOCKER-SM: POLICY .*?requested=(true|false)", n)
+    sm_req = (smm.group(1).lower() == "true") if smm else None
     return {
         "name": f.name, "mtime": mt, "gates": gates, "result_ok": result_ok,
         "fuse_full": fuse_full, "version": version, "tpc_unlk": tpc, "sm": sm,
+        "sm_policy_req": sm_req,
         "devid_swap": swap, "devid": devid,
         "gpu_tls": "gpu_tls=true" in n, "port_tls": "port_tls=true" in n,
         "display_ready": disp_ready, "display_devid": disp_dev, "display_sms": disp_sms,
@@ -4936,7 +5553,18 @@ def _gen3_status_fresh() -> dict:
     bt = _boot_time_epoch()
     fresh = bool(st.get("exists") and st.get("state") == "success"
                  and (not bt or float(st.get("mtime") or 0) >= bt - 120))
-    return {**st, "fresh_success": fresh, "success": st.get("state") == "success"}
+    reached = int(st.get("reached_gen") or 0)
+    return {**st, "fresh_success": fresh, "success": st.get("state") == "success", "reached_gen": reached}
+
+
+def _gen3_target_met(gs: dict, target: int = 3) -> bool:
+    """本次开机状态文件成功且达到目标代数（Gen2-only 时 Gen2 即算达标）。"""
+    if not gs.get("fresh_success"):
+        return False
+    if int(target or 3) <= 2:
+        return True
+    # 状态文件若明确写的是 "reached PCIe Gen2 or higher"（Gen2-only 任务写的），不算 Gen3 达标
+    return int(gs.get("reached_gen") or 0) != 2
 
 
 def _check_json(headless_json: bool = True) -> dict | None:
@@ -5034,23 +5662,27 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
     boot_t = _boot_time_epoch()
 
     # 1) 内置资产 / 运行副本
-    missing_assets = [m["file"] for m in (BUNDLED_INSTALLERS["v320"], BUNDLED_CHECK, BUNDLED_UNINSTALLER,
-                                          BUNDLED_EFIS["v320"], BUNDLED_V19) if _verify_bundled(m) is None]
-    exp_efi = bundled_efi_path("v320")
+    missing_assets = [m["file"] for m in (BUNDLED_INSTALLERS["v321"], BUNDLED_CHECK, BUNDLED_UNINSTALLER,
+                                          BUNDLED_EFIS["v321"], BUNDLED_EFIS["v321_sm"], BUNDLED_V19)
+                      if _verify_bundled(m) is None]
+    exp_efi = bundled_efi_path("v321")
+    exp_efi_sm = bundled_efi_path("v321_sm")
     if missing_assets:
         items.append(_vitem("pkg_core", "内置文件完整性", "fail",
                             "以下内置文件缺失或 SHA256 不符：" + "、".join(missing_assets),
                             "请重新获取完整的本工具程序（不要在压缩包里直接运行，确认杀毒软件未隔离文件）。"))
     else:
         items.append(_vitem("pkg_core", "内置文件完整性", "ok",
-                            "v3.2.0 安装器 / 检查器 / 卸载器 / FULL EFI / V19 哈希全部匹配"))
+                            "v3.2.1 安装器 / 检查器 / 卸载器 / FULL EFI（官方 + 自编译 SM 可切换）/ V19 哈希全部匹配"))
     rt_inst = OC_INSTALL_DIR / "bin" / "40HXInstaller.exe"
     if rt_inst.is_file():
         rt_bad = []
-        for meta, rel in ((BUNDLED_INSTALLERS["v320"], "bin/40HXInstaller.exe"),
+        rt_efi = runtime_efi_info()
+        if rt_efi.get("mode") not in ("official", "custom"):
+            rt_bad.append("data/files/40HXUNLK.EFI 哈希既不是官方也不是自编译 SM 版本")
+        for meta, rel in ((BUNDLED_INSTALLERS["v321"], "bin/40HXInstaller.exe"),
                           (BUNDLED_CHECK, "bin/40HXCheck.exe"),
                           (BUNDLED_UNINSTALLER, "bin/40HXUninstaller.exe"),
-                          (BUNDLED_EFIS["v320"], "data/files/40HXUNLK.EFI"),
                           (BUNDLED_V19, "data/v19/cmp40hx_v19.bin")):
             p = OC_INSTALL_DIR / rel
             if not p.is_file():
@@ -5062,13 +5694,18 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                                 "运行“一键安装 / 修复”重建固定运行目录。"))
         else:
             items.append(_vitem("runtime_copy", "固定运行目录", "ok",
-                                f"{OC_INSTALL_DIR} 完整（不依赖本工具所在位置）"))
+                                f"{OC_INSTALL_DIR} 完整（不依赖本工具所在位置；EFI："
+                                + ("自编译 SM 可切换" if rt_efi.get("mode") == "custom" else "官方 v3.2.1")
+                                + "）"))
     else:
         items.append(_vitem("runtime_copy", "固定运行目录", "warn",
                             f"尚未建立 {OC_INSTALL_DIR}", "运行“一键安装 / 修复”可建立固定运行目录。"))
 
     target = _verify_target(route, env)
     gpus = env.get("live_cmp") or []
+    ti = get_gen3_task_info()
+    pcie_target = gen3_task_target(ti) or 3
+    pcie_goal = "Gen2" if pcie_target == 2 else "Gen3"
 
     # 2) ESP / EFI / 策略文件 / 启动项
     esp_letter = None
@@ -5079,6 +5716,9 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
         items.append(_vitem("esp", "EFI 系统分区", "fail", f"无法挂载 ESP：{exc}",
                             "请确认 UEFI 启动；若开启 BitLocker，请先暂停保护后再试。"))
     efi_log_info = None
+    sm_off_expected = False
+    sm_cfg_state = "missing"
+    deployed_efi_mode = ""
     if esp_letter:
         items.append(_vitem("esp", "EFI 系统分区", "ok", f"已挂载到 {esp_letter}: 并读取"))
         try:
@@ -5088,23 +5728,61 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                 e_bak = Path(f"{letter}:\\EFI\\Boot\\bootx64.efi.40hx.bak")
                 sha_a = hashlib.sha256(e_a.read_bytes()).hexdigest() if e_a.is_file() else ""
                 sha_b = hashlib.sha256(e_b.read_bytes()).hexdigest() if e_b.is_file() else ""
-                exp_sha = validate_efi_file(exp_efi)["sha256"] if exp_efi else ""
+                exp_sha_off = validate_efi_file(exp_efi)["sha256"] if exp_efi else ""
+                exp_sha_custom = validate_efi_file(exp_efi_sm)["sha256"] if exp_efi_sm else ""
+                if sha_a and exp_sha_custom and sha_a == exp_sha_custom:
+                    exp_sha, deployed_efi_mode = exp_sha_custom, "custom"
+                elif sha_a and exp_sha_off and sha_a == exp_sha_off:
+                    exp_sha, deployed_efi_mode = exp_sha_off, "official"
+                else:
+                    exp_sha = exp_sha_off or exp_sha_custom
+                sm_p = Path(f"{letter}:{ESP_SM_CFG}")
+                sm_raw = sm_p.read_bytes() if sm_p.is_file() else None
+                sm_cfg_state = parse_sm_cfg(sm_raw)
+                sm_off_expected = (deployed_efi_mode == "custom") or (sm_cfg_state == "disabled")
                 esp_issues = []
                 if not sha_a:
                     esp_issues.append(f"缺少 {ESP_EFI_PATH}")
                 if not sha_b:
                     esp_issues.append("缺少 \\EFI\\Boot\\bootx64.efi")
-                if exp_sha:
+                if exp_sha and not deployed_efi_mode:
+                    esp_issues.append(f"{ESP_EFI_PATH} 哈希不符（{sha_a[:12]}…，既不是官方也不是自编译 SM 版本）")
+                if deployed_efi_mode and exp_sha:
                     if sha_a and sha_a != exp_sha:
                         esp_issues.append(f"{ESP_EFI_PATH} 哈希不符（{sha_a[:12]}…）")
                     if sha_b and sha_b != exp_sha:
                         esp_issues.append(f"\\EFI\\Boot\\bootx64.efi 哈希不符（{sha_b[:12]}…）")
                 if esp_issues:
                     items.append(_vitem("efi_deployed", "解锁 EFI 部署", "fail", "；".join(esp_issues),
-                                        "运行“一键安装 / 修复”或“部署 EFI / 启动项”重装官方 v3.2.0 FULL EFI。"))
+                                        "运行“一键安装 / 修复”或“部署 EFI / 启动项”重装对应 v3.2.1 FULL EFI。"))
                 elif exp_sha:
+                    efi_desc = ("自编译 v3.2.1 FULL EFI（SM 解锁可切换）" if deployed_efi_mode == "custom"
+                                else "上游官方 v3.2.1 FULL EFI")
                     items.append(_vitem("efi_deployed", "解锁 EFI 部署", "ok",
-                                        f"双路径均已部署且哈希一致（{exp_sha[:12]}…，上游 v3.2.0 FULL EFI）"))
+                                        f"双路径均已部署且哈希一致（{exp_sha[:12]}…，{efi_desc}）"))
+                if deployed_efi_mode == "custom":
+                    if sm_cfg_state == "disabled":
+                        items.append(_vitem("cfg_sm", "SM 解锁策略 (SM.CFG)", "ok",
+                                            "CMP40HX_SM_UNLOCK_V1=0（自编译 EFI：跳过 +2 SM 解锁，保持 34 SM / 2176 CUDA）"))
+                    else:
+                        cur = re.sub(r"\s+", " ", decode_bytes(sm_raw)).strip() if sm_raw else "（缺失）"
+                        items.append(_vitem("cfg_sm", "SM 解锁策略 (SM.CFG)", "fail",
+                                            f"已部署自编译 EFI，但 SM.CFG 期望 CMP40HX_SM_UNLOCK_V1=0，实际：{cur}",
+                                            "运行“一键安装 / 修复”自动修正（或改回“SM 解锁开启”使用官方 EFI）。"))
+                elif deployed_efi_mode == "official":
+                    if sm_cfg_state == "disabled":
+                        items.append(_vitem("cfg_sm", "SM 解锁策略 (SM.CFG)", "fail",
+                                            "SM.CFG=0 但 ESP 上是官方 v3.2.1 FULL EFI（官方固件不支持关闭 +2 SM，仍会解锁到 36 SM）",
+                                            "如要关闭 +2 SM 保持 34 SM：勾选“保持 34 SM（关闭 +2 SM）”后重新运行一键安装；"
+                                            "如要开启：把 SM.CFG 改回 =1 或重新运行一键安装。"))
+                    elif sm_cfg_state == "enabled":
+                        items.append(_vitem("cfg_sm", "SM 解锁策略 (SM.CFG)", "ok",
+                                            "CMP40HX_SM_UNLOCK_V1=1（官方 EFI：+2 SM 解锁开启，健康卡 36 SM / 2304 CUDA）"))
+                    else:
+                        cur = re.sub(r"\s+", " ", decode_bytes(sm_raw)).strip() if sm_raw else "（缺失）"
+                        items.append(_vitem("cfg_sm", "SM 解锁策略 (SM.CFG)", "warn",
+                                            f"官方 EFI 模式下 SM.CFG 异常：{cur}（官方固件忽略该文件，仍会解锁 +2 SM）",
+                                            "运行“一键安装 / 修复”会写回 CMP40HX_SM_UNLOCK_V1=1。"))
                 items.append(_vitem("efi_backup", "原 bootx64 备份", "ok" if e_bak.is_file() else "warn",
                                     "已保留 bootx64.efi.40hx.bak（卸载时自动还原）" if e_bak.is_file()
                                     else "未找到 .40hx.bak（若本机原本就用该 EFI 可忽略）"))
@@ -5178,7 +5856,7 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                                 "运行“一键安装 / 修复”或“部署 EFI / 启动项”。"))
         ti = get_gen3_task_info()
         if ti.get("exists") is not True:
-            items.append(_vitem("task_gen3", "Gen3 登录任务", "fail",
+            items.append(_vitem("task_gen3", "PCIe 登录任务", "fail",
                                 f"计划任务 “{GEN3_TASK_NAME}” 不存在",
                                 "运行“一键安装 / 修复”或“应用 Gen3 优化”重新注册。"))
         else:
@@ -5189,21 +5867,22 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                 if not wrap:
                     wrap = str(INSTALLER_AGENT_DIR / "gen3_retry_run.ps1")
                 if Path(wrap).is_file():
-                    items.append(_vitem("task_gen3", "Gen3 登录任务", "ok", f"已注册，自动重试包装有效（{wrap}）"))
+                    items.append(_vitem("task_gen3", "PCIe 登录任务", "ok",
+                                        f"已注册，自动重试包装有效（{wrap}，目标 {pcie_goal}）"))
                 else:
-                    items.append(_vitem("task_gen3", "Gen3 登录任务", "fail",
+                    items.append(_vitem("task_gen3", "PCIe 登录任务", "fail",
                                         f"任务指向的重试脚本不存在：{wrap}", "运行“一键安装 / 修复”重建任务。"))
-            elif "40hxinstaller.exe" in (ti.get("execute") or "").lower() and "-gen3" in args:
+            elif "40hxinstaller.exe" in (ti.get("execute") or "").lower() and ("-gen3" in args or "-gen2-only" in args):
                 exe_path = (ti.get("execute") or "").strip().strip('"')
                 if exe_path and Path(exe_path).is_file():
-                    items.append(_vitem("task_gen3", "Gen3 登录任务", "warn",
-                                        "任务存在，但未装“成功即停”的自动重试包装（个别机器开机早期会 0x56 失败）",
-                                        "运行“应用 Gen3 优化”或“安装 Gen3 重试”安装自动重试。"))
+                    items.append(_vitem("task_gen3", "PCIe 登录任务", "warn",
+                                        f"任务存在（目标 {pcie_goal}），但未装“成功即停”的自动重试包装（个别机器开机早期会 0x56 失败）",
+                                        "运行“应用 Gen3 优化”或“安装 Gen3 自动重试”安装自动重试。"))
                 else:
-                    items.append(_vitem("task_gen3", "Gen3 登录任务", "fail",
+                    items.append(_vitem("task_gen3", "PCIe 登录任务", "fail",
                                         "任务指向的安装器不存在：" + exe_path, "运行“一键安装 / 修复”修复。"))
             else:
-                items.append(_vitem("task_gen3", "Gen3 登录任务", "fail",
+                items.append(_vitem("task_gen3", "PCIe 登录任务", "fail",
                                     f"任务动作异常：{ti.get('execute')} {ti.get('arguments')}", "运行“一键安装 / 修复”重建任务。"))
         if not pre_reboot:
             lf = efi_log_info
@@ -5219,12 +5898,12 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                     l_issues.append("EFI 未报告 CMPUNLOCKER-FUSE: RESULT Ok(())")
                 if not lf["fuse_full"]:
                     l_issues.append("EFI 未以 FULL 模式运行 Fuse（CMPUNLOCKER-FUSE: FULL=true 缺失）")
-                if lf["version"] and lf["version"] != "3.2.0":
-                    l_issues.append(f"EFI 日志版本为 {lf['version']}，不是 v3.2.0（ESP 可能仍是旧 EFI）")
+                if lf["version"] and lf["version"] not in ("3.2.0", "3.2.1"):
+                    l_issues.append(f"EFI 日志版本为 {lf['version']}，不是 v3.2.1（ESP 可能仍是旧 EFI）")
                 elif not lf["version"]:
                     l_issues.append("EFI 日志缺少 LOG_FORMAT image_version（可能是旧版合并 EFI）")
                 if lf["gates"] < 4:
-                    l_issues.append(f"FUSE_GATE 数量异常：{lf['gates']}（v3.2.0 至少 4 条）")
+                    l_issues.append(f"FUSE_GATE 数量异常：{lf['gates']}（v3.2.1 至少 4 条）")
                 if not lf["gpu_tls"] or not lf["port_tls"]:
                     l_issues.append("TLS 结果异常（gpu_tls/port_tls 非 true）")
                 exp_disp_swap = route == "A"
@@ -5246,6 +5925,15 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                         l_issues.append(f"DEVID 结果异常：devid={lf['devid']}")
                     if 0 <= lf["sm"] < 34:
                         l_issues.append(f"SM 数异常：{lf['sm']}")
+                if sm_off_expected:
+                    if lf["sm"] == 36:
+                        l_issues.append("SM.CFG=0 期望保持 34 SM，但本次开机实际为 36 SM（可能未走自编译 SM EFI，或尚未重启生效）")
+                    elif lf["sm"] == 34 and lf["tpc_unlk"] == 0 and lf.get("sm_policy_req") is not False:
+                        if lf.get("sm_policy_req") is None:
+                            l_issues.append("本次开机未记录 CMPUNLOCKER-SM 策略行，但期望保持 34 SM（可能仍为官方 EFI 且本卡 TPC 本身有缺陷）")
+                else:
+                    if lf["sm"] == 34 and lf.get("sm_policy_req") is False:
+                        l_issues.append("本次开机按 SM.CFG=0 保持 34 SM，但当前期望开启 SM 解锁（请重新运行一键安装或检查 ESP）")
                 if lf["gates"] != 7:
                     l_issues.append(f"本次开机 FUSE_GATE={lf['gates']}（启用 ASUS 显示解锁应为 7 条；4 条说明 DISPLAY.CFG 未生效或仍为旧 EFI）")
                 if not lf["display_ready"]:
@@ -5260,6 +5948,8 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                         l_issues.append(f"显示 READY 的 SM 数不一致：{lf['display_sms']} vs {lf['sm']}")
                 if lf["sm"] == 36 and lf["tpc_unlk"] == 1:
                     sm_note = "36 SM（+2 SM 解锁成功）"
+                elif lf["sm"] == 34 and lf.get("sm_policy_req") is False:
+                    sm_note = "34 SM（SM.CFG=0：已关闭 +2 SM 解锁，保持 34 SM；规格等同 2060 SUPER）"
                 elif lf["sm"] == 34:
                     sm_note = "34 SM（本卡 2 个 TPC 已熔断，属硬件差异，规格等同 2060 SUPER）"
                 else:
@@ -5272,7 +5962,7 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                     items.append(_vitem("efi_log", "EFI 运行日志", "ok", log_text))
                 else:
                     items.append(_vitem("efi_log", "EFI 运行日志", "fail", log_text + "；" + "；".join(l_issues),
-                                        "确认已重启并走 40HX Unlock 启动、ESP 已部署 v3.2.0 FULL EFI 且 DISPLAY.CFG 生效；仍失败请重新运行“一键安装 / 修复”。"))
+                                        "确认已重启并走 40HX Unlock 启动、ESP 已部署 v3.2.1 FULL EFI 且 DISPLAY.CFG 生效；仍失败请重新运行“一键安装 / 修复”。"))
 
     # 3) 设备 / 驱动 / 注册表 / 显示键
     expect_ids = ("1f07", "1f06") if route == "A" else ("1f0b",)
@@ -5283,7 +5973,7 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                             f"重启前预检：当前设备 {dev_txt}（重启后按 {'/'.join(expect_ids)} 校验）"))
         items.append(_vitem("efi_log", "EFI 运行日志", "skip", "重启前预检不检查（重启后自动校验）"))
         items.append(_vitem("compute", "算力解锁", "skip", "重启前预检不测试（重启后自动校验）"))
-        items.append(_vitem("pcie", "PCIe Gen3 链路", "skip", "重启前预检不测试（重启后自动校验）"))
+        items.append(_vitem("pcie", f"PCIe {pcie_goal} 链路", "skip", "重启前预检不测试（重启后自动校验）"))
         items.append(_vitem("display", "DP 显示输出", "skip", "重启前预检不检查（重启后自动校验）"))
     else:
         if not gpus:
@@ -5382,7 +6072,8 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
         checks["check_json"] = cj
         gs = _gen3_status_fresh()
         checks["gen3_status"] = {"exists": gs.get("exists"), "state": gs.get("state"),
-                                 "fresh_success": gs["fresh_success"], "text": (gs.get("text") or "").strip()}
+                                 "fresh_success": gs["fresh_success"], "reached_gen": gs.get("reached_gen"),
+                                 "target": pcie_target, "text": (gs.get("text") or "").strip()}
         if cj:
             comp = cj.get("compute") if isinstance(cj.get("compute"), dict) else {}
             if comp.get("unlocked") is True:
@@ -5402,15 +6093,24 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
             gen = int(pcie.get("link_speed_gen") or 0)
             width = int(pcie.get("link_width") or 0)
             verdict_status = (cj.get("verdict") or {}).get("status") if isinstance(cj.get("verdict"), dict) else ""
-            if gen == 3 and width == 16 and verdict_status == "unlock_ok":
-                note = "" if gs["fresh_success"] else "（状态文件未反映本次开机成功，可能为手动触发 -gen3；建议保留 Gen3 自动重试任务）"
-                items.append(_vitem("pcie", "PCIe Gen3 链路", "ok",
-                                    f"RM 读数 cur=Gen3 x16，max=Gen3（verdict=unlock_ok）{note}"))
+            try:
+                if pcie.get("logon_target_gen") is not None:
+                    checks["logon_target_gen"] = int(pcie.get("logon_target_gen") or 0)
+            except (TypeError, ValueError):
+                pass
+            met = _gen3_target_met(gs, pcie_target)
+            link_ok = (gen >= pcie_target) and width == 16 and verdict_status == "unlock_ok"
+            title = f"PCIe {pcie_goal} 链路"
+            if link_ok:
+                note = "" if met else f"（状态文件未反映本次开机成功，可能为手动触发 -gen{pcie_target}；建议保留自动重试任务）"
+                items.append(_vitem("pcie", title, "ok",
+                                    f"RM 读数 cur=Gen{gen} x{width}，目标 Gen{pcie_target}（verdict=unlock_ok）{note}"))
             else:
                 st_txt = re.sub(r"\s+", " ", (gs.get("text") or "").strip()) or "无 gen3_status.txt"
-                items.append(_vitem("pcie", "PCIe Gen3 链路", "fail",
-                                    f"RM 读数 cur=Gen{gen} x{width}（未到 Gen3 x16）；{st_txt}",
-                                    "先运行 40HXInstaller.exe -gen3（管理员）手动补一次；仍不行请确认 Gen3 自动重试任务与 621.40/621.47 驱动。"))
+                manual = "-gen2-only" if pcie_target == 2 else "-gen3"
+                items.append(_vitem("pcie", title, "fail",
+                                    f"RM 读数 cur=Gen{gen} x{width}（未到 Gen{pcie_target} x16）；{st_txt}",
+                                    f"先运行 40HXInstaller.exe {manual}（管理员）手动补一次；仍不行请确认 PCIe 自动重试任务与 621.40/621.47 驱动。"))
             rebar = cj.get("rebar") if isinstance(cj.get("rebar"), dict) else None
             if rebar is not None:
                 items.append(_vitem("rebar", "ReBAR 状态", "ok",
@@ -5421,15 +6121,23 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                 items.append(_vitem("compute", "算力解锁", "warn",
                                     "无法运行 40HXCheck.exe（缺少文件或非管理员），仅凭状态文件判断",
                                     "以管理员身份运行校验获取完整结果。"))
-                items.append(_vitem("pcie", "PCIe Gen3 链路", "ok",
+                items.append(_vitem("pcie", f"PCIe {pcie_goal} 链路", "ok",
                                     "gen3_status.txt 本次开机 SUCCESS：" + re.sub(r"\s+", " ", (gs.get("text") or "").strip())))
             else:
                 items.append(_vitem("compute", "算力解锁", "fail",
                                     "无法运行 40HXCheck.exe，且 gen3_status.txt 本次开机未成功",
                                     "以管理员身份运行校验，或重新运行“一键安装 / 修复”。"))
-                items.append(_vitem("pcie", "PCIe Gen3 链路", "fail",
+                items.append(_vitem("pcie", f"PCIe {pcie_goal} 链路", "fail",
                                     "gen3_status.txt：" + (re.sub(r"\s+", " ", (gs.get("text") or "").strip()) or "不存在"),
                                     "运行 40HXInstaller.exe -gen3，或重新安装后在重启时自动重试。"))
+        pauses = pcie_pauses()
+        checks["pcie_pauses"] = pauses
+        if pauses:
+            pcie_item = next((x for x in items if x["id"] == "pcie"), None)
+            lvl = "warn" if (pcie_item and pcie_item["level"] == "ok") else "fail"
+            items.append(_vitem("pcie_pause", "PCIe 暂停保护", lvl,
+                                "；".join(p["text"] for p in pauses),
+                                "先彻底断开显卡电源（拔电源线，等待 30 秒）再开机；恢复后运行“清除 PCIe 暂停”，或管理员执行 40HXInstaller.exe -pcie-resume <BDF>。"))
         smi = _nvidia_smi_info()
         checks["nvidia_smi"] = smi
         if smi.get("available"):
@@ -5465,6 +6173,11 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
         items.append(_vitem("pending_reboot", "待重启项", "warn", "系统存在挂起的重启 / 文件替换（Windows 更新或驱动安装）",
                             "建议先重启一次，再运行校验确认。"))
 
+    checks["sm_unlock"] = {
+        "cfg_state": sm_cfg_state,
+        "deployed_efi": deployed_efi_mode,
+        "expected_off": bool(sm_off_expected),
+    }
     fails = [x for x in items if x["level"] == "fail"]
     warns = [x for x in items if x["level"] == "warn"]
     oks = [x for x in items if x["level"] == "ok"]
@@ -5484,7 +6197,7 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
         if it.get("fix") and it["level"] in ("warn", "fail"):
             lines.append("        建议：" + it["fix"])
     lines.append("说明：RM 报 cur=Gen3 存在误报个例；最硬的判定是 GPU 与主机 H2D 带宽（≈12–13 GB/s 为真 Gen3）。")
-    lines.append("说明：v3.2.0 显示解锁由官方 -display-enable / -display-enable-swap 写入（CMP40HXDisplayBackupV1 + 16 显示键 + V19 + DISPLAY.CFG）；EFI 日志 FUSE_DISPLAY_V2 READY 确认本次开机 PDISP 已运行。")
+    lines.append("说明：v3.2.1 显示解锁由官方 -display-enable / -display-enable-swap 写入（CMP40HXDisplayBackupV1 + 16 显示键 + V19 + DISPLAY.CFG）；EFI 日志 FUSE_DISPLAY_V2 READY 确认本次开机 PDISP 已运行。")
     lines.append(f"统计：通过 {len(oks)} 项，提醒 {len(warns)} 项，未通过 {len(fails)} 项，跳过 {len(skips)} 项")
     for ln in lines[:1]:
         _log(log, ln, "ok" if passed else "err")
@@ -6026,6 +6739,83 @@ def unregister_resume_task(log=None) -> dict:
     return {"removed": removed}
 
 
+def _nvidia_display_adapters() -> list[str]:
+    """列出在位 NVIDIA 显示适配器（PCI VEN_10DE），用于清理旧驱动前的单卡安全检查。"""
+    ps = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "Get-CimInstance Win32_VideoController | Where-Object { $_.PNPDeviceID -like 'PCI\\VEN_10DE*' } | "
+        "ForEach-Object { $_.PNPDeviceID + '|' + $_.Name }"
+    )
+    rc, out = _run_capture(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=40
+    )
+    if rc != 0:
+        return []
+    return [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+
+
+def _nvidia_driver_packages() -> list[dict]:
+    """解析 pnputil /enum-drivers，返回 NVIDIA 显示类驱动包（oemNN.inf）。"""
+    rc, out = _run_capture(["pnputil.exe", "/enum-drivers"], timeout=45)
+    if rc != 0:
+        return []
+    pkgs: list[dict] = []
+    for block in re.split(r"\r?\n\s*\r?\n", out or ""):
+        m = re.search(r"oem\d+\.inf", block, re.IGNORECASE)
+        if not m:
+            continue
+        if not re.search(r"nvidia", block, re.IGNORECASE):
+            continue
+        if not re.search(r"display|显示", block, re.IGNORECASE):
+            continue
+        pkgs.append({"inf": m.group(0), "raw": block})
+    return pkgs
+
+
+def clean_nvidia_driver_residue(log=None, force: bool = False) -> dict:
+    """装官方驱动前清理旧 NVIDIA 显示驱动残留（保守策略：仅单张 NVIDIA 显示适配器时执行）。"""
+    res: dict = {"ok": True, "skipped": False, "reason": "", "removed": [], "failed": []}
+    try:
+        adapters = _nvidia_display_adapters()
+        if not adapters and not force:
+            res.update(skipped=True, reason="未查询到在位 NVIDIA 显示适配器，跳过清理以免误删驱动")
+            _log(log, "驱动清理：" + res["reason"], "warn")
+            return res
+        if len(adapters) > 1 and not force:
+            res.update(
+                skipped=True,
+                reason=f"检测到 {len(adapters)} 个 NVIDIA 显示适配器（可能存在其它 N 卡），跳过清理以免影响其它显卡",
+            )
+            _log(log, "驱动清理：" + res["reason"], "warn")
+            return res
+        pkgs = _nvidia_driver_packages()
+        if not pkgs:
+            _log(log, "驱动清理：没有发现可清理的旧 NVIDIA 显示驱动包（oem*.inf），继续安装官方驱动。")
+            return res
+        for pkg in pkgs:
+            inf = pkg["inf"]
+            rc, out = _run_capture(
+                ["pnputil.exe", "/delete-driver", inf, "/uninstall", "/force"], timeout=120
+            )
+            if rc == 0:
+                res["removed"].append(inf)
+                _log(log, f"驱动清理：已卸载旧驱动包 {inf}")
+            else:
+                tail = re.sub(r"\s+", " ", (out or "").strip())[:120]
+                res["failed"].append(inf)
+                _log(log, f"驱动清理：{inf} 未能卸载（退出码 {rc}，可能仍在使用）：{tail}", "warn")
+        _log(
+            log,
+            f"驱动清理完成：成功 {len(res['removed'])} 个、失败 {len(res['failed'])} 个"
+            "（随后由 NVIDIA 官方驱动安装程序覆盖安装，失败项不影响继续安装）",
+            "ok" if not res["failed"] else "warn",
+        )
+    except Exception as exc:
+        res.update(ok=False, reason=str(exc))
+        _log(log, f"驱动清理异常（已忽略，继续安装驱动）：{exc}", "warn")
+    return res
+
+
 def _unregister_task(name: str) -> bool:
     rc, _ = _run_capture(["schtasks.exe", "/delete", "/tn", name, "/f"], timeout=25)
     return rc == 0
@@ -6039,6 +6829,11 @@ ONE_CLICK_DEFAULTS = {
     "enable_rebar": False,
     "driver_exe": "",
     "auto_reboot": False,
+    "pcie_mode": "gen3",      # gen3（默认）| gen2（仅 Gen2：-gen2-only，移除 RMPcieLinkSpeed=0x5）
+    "display_gsp": False,     # True：V19 启用 GSP（-display-enable-swap-gsp，仅 1F07/1F06）
+    "vbios_dump": "",         # 可选：原始 VBIOS 文件（原 ROM / 整卡 dump），自动生成 V19
+    "sm_unlock": True,        # True：官方 EFI，+2 SM 解锁开启（36 SM）；False：自编译 EFI + SM.CFG=0，保持 34 SM
+    "clean_driver": True,     # 方案 A 装官方驱动前：若仅单张 NVIDIA 显卡，清理旧驱动残留（pnputil）
 }
 
 
@@ -6055,6 +6850,12 @@ def _norm_opts(opts: dict | None = None) -> dict:
     out["resume"] = bool(out.get("resume", True))
     out["guard"] = bool(out.get("guard", True))
     out["enable_rebar"] = bool(out.get("enable_rebar", False))
+    pm = str(out.get("pcie_mode") or "gen3").lower()
+    out["pcie_mode"] = "gen2" if pm in ("gen2", "gen2-only", "2", "g2") else "gen3"
+    out["display_gsp"] = bool(out.get("display_gsp", False))
+    out["vbios_dump"] = str(out.get("vbios_dump") or "").strip()
+    out["sm_unlock"] = bool(out.get("sm_unlock", True))
+    out["clean_driver"] = bool(out.get("clean_driver", True))
     return out
 
 
@@ -6065,21 +6866,45 @@ def _official_path_text(rel: str) -> str:
 def oneclick_plan_commands(opts: dict | None = None) -> list[str]:
     """返回一键流程将调用/写入的步骤命令（供 dry-run 展示，不含实际执行）。"""
     o = _norm_opts(opts)
-    exe = _official_path_text("bin/40HXInstaller.exe")
+    sm_on = bool(o["sm_unlock"])
+    efi_path = _official_path_text("data/files/40HXUNLK.EFI")
+    exe = _official_path_text("bin/40HXInstaller.exe") + ("" if sm_on else f' -efi "{efi_path}"')
     v19 = _official_path_text("data/v19/cmp40hx_v19.bin")
     route = o["route"]
+    gen2 = o["pcie_mode"] == "gen2"
+    gsp = bool(o["display_gsp"]) and route == "A"
+    dump = o["vbios_dump"]
+    pcie_cmd = (
+        f"{exe} -gen2-enable -silent           # 仅 Gen2：登录任务改为 -gen2-only -silent，并移除 RMPcieLinkSpeed=0x5"
+        if gen2 else
+        f"{exe} -gen3-enable -silent           # 写 RMPcieLinkSpeed=0x5 + Gen3 登录任务（随后改为自动重试包装）"
+    )
+    v19_src = (f"（由原始 VBIOS 自动生成 V19：{dump}）" if dump else "（内置 V19）")
+    if gsp:
+        disp_a = f"{exe} -display-enable-swap-gsp \"{v19}\" -silent   # V19 + GSP 开（EnableGpuFirmware=1、移除 RmDisableGspLoad）{v19_src}"
+    elif route == "A":
+        disp_a = f"{exe} -display-enable-swap \"{v19}\" -silent   # V19 + 16 显示键 + 备份 + DISPLAY.CFG（GSP 关）{v19_src}"
+    else:
+        disp_a = f"{exe} -display-enable \"{v19}\" -silent   # V19 + 16 显示键 + 备份 CMP40HXDisplayBackupV1 + DISPLAY.CFG=V1=1（GSP 关）{v19_src}"
+    efi_comment = (
+        f"部署官方 v3.2.1 FULL EFI（40HXUNLK.EFI + bootx64.efi）+ SM.CFG=1（开启 +2 SM）并注册 40HX Unlock"
+        if sm_on else
+        f"部署自编译 v3.2.1 FULL EFI（SM 解锁可切换：-efi \"{efi_path}\"）+ SM.CFG=0（保持 34 SM）并注册 40HX Unlock"
+    )
     cmds = [
-        f"{exe} -y -silent -lang zh            # 部署 v3.2.0 FULL EFI（40HXUNLK.EFI + bootx64.efi）并注册 40HX Unlock",
-        f"{exe} -gen3-enable -silent            # 写 RMPcieLinkSpeed=0x5 + Gen3 登录任务（随后改为自动重试包装）",
+        f"{exe} -y -silent -lang zh            # {efi_comment}",
+        pcie_cmd,
         f"{exe} -display-disable -silent        # 先复位已有官方显示配置/旧版残留（Undo 恒频补丁后）",
         (f"{exe} -devid-swap -silent             # DEVID.CFG=1（36 SM→1F07 RTX 2070 / 34 SM→1F06 RTX 2060 SUPER）"
          if route == "A" else
          f"{exe} -nodevid-swap -silent            # DEVID.CFG=0（保持原生 1F0B）"),
-        ("（显示解锁延后：首次重启装好官方驱动后由续跑执行 " + f"{exe} -display-enable-swap \"{v19}\" -silent)"
-         if route == "A" else
-         f"{exe} -display-enable \"{v19}\" -silent   # V19 + 16 显示键 + 备份 CMP40HXDisplayBackupV1 + DISPLAY.CFG=V1=1"),
+        ("（显示解锁延后：首次重启装好官方驱动后由续跑执行 " + disp_a.split("   #")[0] + "）"
+         if route == "A" else disp_a),
     ]
     if route == "A":
+        if o["clean_driver"]:
+            cmds.append("（可选）装官方驱动前清理旧 NVIDIA 驱动残留：pnputil /enum-drivers → /delete-driver <oemNN.inf> /uninstall /force"
+                        "（仅单张 NVIDIA 显示适配器时执行；多 N 卡自动跳过）")
         cmds.append("NVIDIA驱动安装包.exe -s -noreboot（需要时第 2 次 -s -clean -noreboot；若当前 1F07/1F06 无官方驱动则立即执行，否则重启后由续跑执行）")
     if o["stripe_fix"]:
         cmds.append("注册表 vbios（V19）就地改 12 字节 PS[0]/PS[3] 显存 7001 + 重算 ROM[3] 校验和 → 3f943584…")
@@ -6088,8 +6913,11 @@ def oneclick_plan_commands(opts: dict | None = None) -> list[str]:
     cmds.extend([
         "ESP \\EFI\\40HX\\REBAR.CFG = CMP40HX_REBAR_V1=0（实验性 ReBAR 关闭）" + ("；旧版 GEN3.CFG 删除" ),
         "电源：保存快照 (.pow + /q) → 切回安装前原方案 · ASPM=0 · 睡眠从不 · 快速启动关 · powercfg /h off",
-        "注册表：HiberbootEnabled=0 · 全部 CMP 候选键 RMPcieLinkSpeed=0x5",
-        "任务：40HX PCIe Gen3 Bring-up（-gen3 -silent + 自动重试包装）· 40HX RMPcieLinkSpeed Guard · 40HX OneClick Resume（登录后 25 秒续跑）",
+        ("注册表：HiberbootEnabled=0 · 移除全部 CMP 候选键 RMPcieLinkSpeed=0x5（仅 Gen2 模式）"
+         if gen2 else "注册表：HiberbootEnabled=0 · 全部 CMP 候选键 RMPcieLinkSpeed=0x5"),
+        (("任务：40HX PCIe Gen3 Bring-up（-gen2-only -silent + 自动重试包装，目标仅 Gen2）· 40HX OneClick Resume（登录后 25 秒续跑）")
+         if gen2 else
+         "任务：40HX PCIe Gen3 Bring-up（-gen3 -silent + 自动重试包装）· 40HX RMPcieLinkSpeed Guard · 40HX OneClick Resume（登录后 25 秒续跑）"),
         "bcdedit /set {fwbootmgr} displayorder <40HX Unlock GUID> /addfirst",
         f"{exe} -display-status",
         "校验：verify_all（预检 + 重启后完整校验）；失败自动回滚",
@@ -6101,19 +6929,42 @@ def oneclick_plan(opts: dict | None = None) -> list[str]:
     """一键流程的人类可读计划（供确认弹窗 / dry-run 使用）。"""
     o = _norm_opts(opts)
     route = o["route"]
+    gen2 = o["pcie_mode"] == "gen2"
+    sm_on = bool(o["sm_unlock"])
+    efi_plan = (
+        "部署上游官方 v3.2.1 FULL EFI（算力/RT/Gen3 + ASUS 显示解锁 + +2 SM）到 \\EFI\\40HX\\40HXUNLK.EFI 与 \\EFI\\Boot\\bootx64.efi，"
+        "写 SM.CFG=1，注册 “40HX Unlock” 启动项并设为第一启动项"
+        if sm_on else
+        "部署自编译 v3.2.1 FULL EFI（基于上游源码，仅新增 SM.CFG 运行时开关；非上游官方发布）到 \\EFI\\40HX\\40HXUNLK.EFI 与 "
+        "\\EFI\\Boot\\bootx64.efi，写 SM.CFG=0（跳过 TPC 解锁，保持 34 SM / 2176 CUDA；DEVID 自动 → 1F06 RTX 2060 SUPER），"
+        "注册 “40HX Unlock” 启动项并设为第一启动项"
+    )
     plan = [
         "备份电源设置快照（.pow + /q + 睡眠/ASPM/快速启动/休眠原值）；失败自动回滚（EFI/注册表/任务/电源，不恢复显卡驱动）",
-        f"复制 v3.2.0 运行文件到 {OC_INSTALL_DIR}（之后可删除或移动本工具）",
-        "部署上游 v3.2.0 FULL EFI（算力/RT/Gen3 + ASUS 显示解锁）到 \\EFI\\40HX\\40HXUNLK.EFI 与 \\EFI\\Boot\\bootx64.efi，注册 “40HX Unlock” 启动项并设为第一启动项",
-        "写入 REBAR.CFG=0（实验性 ReBAR 关闭）、RMPcieLinkSpeed=0x5（全部 CMP 候选键），注册 Gen3 登录任务（-gen3 -silent + 成功即停自动重试，最长 20 分钟）",
+        f"复制 v3.2.1 运行文件到 {OC_INSTALL_DIR}（之后可删除或移动本工具；EFI：{'官方原版' if sm_on else '自编译 SM 可切换版'}）",
+        efi_plan,
+        (
+            "写入 REBAR.CFG=0（实验性 ReBAR 关闭），移除 RMPcieLinkSpeed=0x5，注册“仅 Gen2”登录任务（-gen2-only -silent + 常驻自动重试：前 20 分钟每 ~5 秒、之后每 3 分钟兜底）"
+            if gen2 else
+            "写入 REBAR.CFG=0（实验性 ReBAR 关闭）、RMPcieLinkSpeed=0x5（全部 CMP 候选键），注册 Gen3 登录任务（-gen3 -silent + 常驻自动重试：前 20 分钟每 ~5 秒、之后每 3 分钟兜底）"
+        ),
     ]
+    if o["vbios_dump"]:
+        plan.append(f"原始 VBIOS 自动生成 V19：{o['vbios_dump']}（SHA256 校验后由官方安装器写入）")
+    if o["display_gsp"]:
+        plan.append("V19 启用 GSP（仅 1F07/1F06）：官方 -display-enable-swap-gsp（EnableGpuFirmware=1 并移除 RmDisableGspLoad）")
     if route == "A":
         plan += [
             "启用 DEVID 自动切换（DEVID.CFG=1：36 SM→RTX 2070 / 34 SM→RTX 2060 SUPER）",
             "准备 NVIDIA 官方驱动安装包（621.40 / 621.47）：启动时可选择自动下载到系统“下载”文件夹（"
             + str(driver_download_dir()) + "），也可手动放入该目录或 " + driver_dir_hint(),
             "调用官方显示解锁：重启后设备变为 1F07/1F06 并装好官方驱动时，由续跑调用 -display-enable-swap（V19 + 16 显示键 + 备份 + DISPLAY.CFG）",
-            "重启后自动静默安装官方驱动（-s -noreboot；必要时 -s -clean -noreboot）→ 写注册表 → 官方显示解锁 → 再次重启 → 最终校验",
+            (
+                "重启后自动静默安装官方驱动（安装前如仅单张 NVIDIA 卡，先清理旧 NVIDIA 驱动残留；-s -noreboot；必要时 -s -clean -noreboot）"
+                " → 写注册表 → 官方显示解锁 → 再次重启 → 最终校验"
+                if o["clean_driver"] else
+                "重启后自动静默安装官方驱动（-s -noreboot；必要时 -s -clean -noreboot）→ 写注册表 → 官方显示解锁 → 再次重启 → 最终校验"
+            ),
             "注意：显卡驱动不在自动回滚范围内（回滚只还原 EFI/注册表/任务/电源；驱动需手动重装）",
         ]
     else:
@@ -6142,7 +6993,7 @@ def _current_boot_unlocked(route: str) -> bool:
     bt = _boot_time_epoch()
     if bt and log["mtime"] < bt - 120:
         return False
-    if not (log["result_ok"] and log["fuse_full"] and log["version"] == "3.2.0" and log["gates"] == 7
+    if not (log["result_ok"] and log["fuse_full"] and log["version"] in ("3.2.0", "3.2.1") and log["gates"] == 7
             and log["display_ready"] and log["display_ran"] and log["gpu_tls"] and log["port_tls"]):
         return False
     if route == "A":
@@ -6160,7 +7011,7 @@ def _current_boot_unlocked(route: str) -> bool:
         if log["sm"] < 34:
             return False
     gs = _gen3_status_fresh()
-    return bool(gs["fresh_success"])
+    return _gen3_target_met(gs, gen3_task_target() or 3)
 
 
 def _official_driver_bound(dev_id: str | None = None) -> dict | None:
@@ -6199,7 +7050,7 @@ def _cleanup_legacy_tasks(log=None) -> None:
 
 
 def oneclick_run(opts: dict | None = None, log=None) -> dict:
-    """一键安装 / 修复主流程（v3.2.0 官方栈；失败自动回滚）。"""
+    """一键安装 / 修复主流程（v3.2.1 官方栈；失败自动回滚）。"""
     require_admin()
     o = _norm_opts(opts)
     route = o["route"]
@@ -6242,6 +7093,9 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
         "version": APP_VERSION, "route": route, "phase": "installing", "stage": "pre-reboot",
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "driver_exe": o.get("driver_exe") or "", "stripe_fix": bool(o["stripe_fix"]),
+        "pcie_mode": o["pcie_mode"], "display_gsp": bool(o["display_gsp"]),
+        "vbios_dump": o.get("vbios_dump") or "",
+        "sm_unlock": bool(o["sm_unlock"]), "clean_driver": bool(o["clean_driver"]),
         "needs_reboot": False, "last_error": "",
     }
     snap = None
@@ -6249,7 +7103,7 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
     display_changed = False
     try:
         state_save(state)
-        exe = install_runtime_copy(log=log)
+        exe = install_runtime_copy(log=log, sm_unlock=o["sm_unlock"])
         snap = snapshot_power(log=log)
         device_snapshot = {
             "key_index": key["index"] if key else None,
@@ -6265,25 +7119,35 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
         state["device_snapshot"] = device_snapshot
         state_save(state)
 
-        # 1) 部署 v3.2.0 FULL EFI + 40HX Unlock 启动项
-        deploy_efi(None, log=log)
+        # 1) 部署 v3.2.1 FULL EFI（官方 v3.2.1 或自编译 SM 可切换版，并写 SM.CFG）+ 40HX Unlock 启动项
+        deploy_efi(None, log=log, sm_unlock=o["sm_unlock"])
 
-        # 2) Gen3：官方 -gen3-enable + 写全部候选键 + 登录任务（重试包装）+ 守护
-        rc, _ = _run_official(["-gen3-enable", "-silent"], installer_exe=exe, deploy=False, timeout=240, log=log)
+        # 2) PCIe：Gen3（默认 -gen3-enable + RMPcieLinkSpeed=0x5）或仅 Gen2（-gen2-enable + 移除 0x5）
+        gen2 = o["pcie_mode"] == "gen2"
+        target_gen = 2 if gen2 else 3
+        en_action = "-gen2-enable" if gen2 else "-gen3-enable"
+        rc, _ = _run_official([en_action, "-silent"], installer_exe=exe, deploy=False, timeout=240, log=log)
         if rc != 0:
-            _log(log, f"官方 -gen3-enable 返回 {rc}（当前可能无驱动键），随后直接写 RMPcieLinkSpeed 并注册任务。", "warn")
-        links = _sync_linkspeed_keys(env, log=log, value=GEN3_LINK_SPEED_DWORD)
+            _log(log, f"官方 {en_action} 返回 {rc}（当前可能无驱动键），随后直接同步 RMPcieLinkSpeed 并注册任务。", "warn")
+        if gen2:
+            _clear_linkspeed_keys(env, log=log)
+        else:
+            _sync_linkspeed_keys(env, log=log, value=GEN3_LINK_SPEED_DWORD)
         write_esp_policy_files(True, bool(o["enable_rebar"]), None, log=log)
-        register_gen3_task(str(exe), log=log)
+        register_gen3_task(str(exe), log=log, target=target_gen)
         try:
-            install_gen3_retry(log=log)
+            install_gen3_retry(log=log, target=target_gen)
         except Exception as exc:
-            _log(log, f"安装 Gen3 自动重试包装失败（任务本身已注册）：{exc}", "warn")
-        if o["guard"]:
+            _log(log, f"安装 PCIe 自动重试包装失败（任务本身已注册）：{exc}", "warn")
+        if o["guard"] and not gen2:
             try:
                 install_linkspeed_guard(log=log)
             except Exception as exc:
                 _log(log, f"安装 RMPcieLinkSpeed 守护失败（不影响安装）：{exc}", "warn")
+        elif gen2:
+            with contextlib.suppress(Exception):
+                if get_linkspeed_guard_info().get("exists") is True:
+                    remove_linkspeed_guard(log=log)
 
         # 3) 复位显示策略 → 切换 DEVID
         reset = reset_display_policy(log=None, installer_exe=exe)
@@ -6314,18 +7178,34 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
         if needs_driver_now:
             drv = Path(o["driver_exe"])
             _log(log, f"当前设备已是切换后的 {primary_dev.upper()} 但尚未绑定官方驱动，开始静默安装：{drv.name}")
-            res = install_driver_silently(drv, target_dev=primary_dev, log=log)
+            notice = popup_notice(
+                "请不要关闭电脑",
+                "正在自动安装 NVIDIA 官方显卡驱动……\n\n"
+                "安装期间屏幕可能闪烁或黑屏数次，请勿关机、勿重启、勿断电，也不要强制结束本程序。\n"
+                "安装完成后会自动继续下一步（可能需要再次自动重启）。",
+                icon="warn",
+            )
+            try:
+                if o.get("clean_driver", True):
+                    clean_nvidia_driver_residue(log=log)
+                res = install_driver_silently(drv, target_dev=primary_dev, log=log)
+            finally:
+                if notice is not None:
+                    notice.close()
             if not res.get("ok"):
                 raise RuntimeError("NVIDIA 官方驱动静默安装失败：" + str(res.get("reason"))
                 + "。可尝试用 DDU 清理旧驱动后重跑，或改用方案 B。")
             _log(log, f"官方驱动已生效：{res['device']['desc']}（{res['device']['dev'].upper()}，Class 键 {res['device']['index']}）", "ok")
             env2 = detect_env()
-            _sync_linkspeed_keys(env2, log=log, value=GEN3_LINK_SPEED_DWORD)
+            if gen2:
+                _clear_linkspeed_keys(env2, log=log)
+            else:
+                _sync_linkspeed_keys(env2, log=log, value=GEN3_LINK_SPEED_DWORD)
             try:
-                register_gen3_task(str(exe), log=log)
-                install_gen3_retry(log=log)
+                register_gen3_task(str(exe), log=log, target=target_gen)
+                install_gen3_retry(log=log, target=target_gen)
             except Exception as exc:
-                _log(log, f"驱动就绪后重建 Gen3 任务失败：{exc}", "warn")
+                _log(log, f"驱动就绪后重建 PCIe 任务失败：{exc}", "warn")
             official_bound_now = _official_driver_bound()
 
         # 5) 官方显示解锁（当前目标可用则立即写入，否则延后到重启后续跑）
@@ -6340,13 +7220,18 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
             reset2 = reset_display_policy(log=None, installer_exe=exe)
             if not reset2["ok"]:
                 raise RuntimeError("复位显示策略失败，无法重新启用官方显示配置。")
-            en = display_enable(dev_id=target_dev, log=log, installer_exe=exe)
+            use_gsp = bool(o["display_gsp"]) and target_dev != "1f0b"
+            en = display_enable(dev_id=target_dev, log=log, installer_exe=exe,
+                                gsp=use_gsp, dump_path=(o["vbios_dump"] or None))
             if not o["stripe_fix"]:
                 undo_stripe_fix(log=log)
                 _log(log, "未勾选显存恒频修复：保留原版 V19（高刷时可能出现局部白条纹）。", "warn")
             display_changed = True
-            action_txt = "-display-enable-swap" if target_dev != "1f0b" else "-display-enable"
-            _log(log, f"官方 {action_txt} 已启用：V19 vbios + 16 显示键 + 备份 CMP40HXDisplayBackupV1 + DISPLAY.CFG 已写入 Class 键 {en['key_index']} 并回读一致。", "ok")
+            if use_gsp:
+                action_txt = "-display-enable-swap-gsp"
+            else:
+                action_txt = "-display-enable-swap" if target_dev != "1f0b" else "-display-enable"
+            _log(log, f"官方 {action_txt} 已启用：V19 vbios（{'GSP 开' if use_gsp else 'GSP 关'}）+ 16 显示键 + 备份 CMP40HXDisplayBackupV1 + DISPLAY.CFG 已写入 Class 键 {en['key_index']} 并回读一致。", "ok")
         else:
             display_deferred = True
             _log(log, "当前设备尚未切换到目标 ID / 未绑定官方驱动：显示解锁将在重启装好驱动后由官方 -display-enable-swap 自动写入（重启后自动续跑）。", "warn")
@@ -6458,6 +7343,14 @@ def _auto_rollback(state: dict, log=None) -> dict:
     except Exception as exc:
         errors.append(f"写回 DEVID.CFG=0 失败：{exc}")
     try:
+        # 自动回滚后恢复默认行为：SM 解锁开启（SM.CFG=1），避免停留在 34 SM 模式
+        with _esp_mounted(None) as letter:
+            p_sm = Path(f"{letter}:{ESP_SM_CFG}")
+            if p_sm.is_file() and p_sm.read_bytes() != SM_CFG_ENABLE:
+                p_sm.write_bytes(SM_CFG_ENABLE)
+    except Exception as exc:
+        errors.append(f"写回 SM.CFG=1 失败：{exc}")
+    try:
         if POWER_SNAP_FILE.is_file():
             rp = restore_power(log=None)
             errors.extend(rp.get("errors") or [])
@@ -6538,7 +7431,11 @@ def oneclick_resume(log=None, opts: dict | None = None) -> dict:
                 register_resume_task(log=log)
             except Exception:
                 pass
-            shutdown_restart(15)
+            shutdown_restart(15, notice=(
+                "当前还没有真正重启（注销 / 重新登录不算）。\n"
+                "15 秒后电脑将自动重启；重启登录后会自动继续安装 / 校验。\n\n"
+                "请不要关闭电脑，也不要断电。\n（如需取消重启：管理员命令行执行 shutdown /a）"
+            ))
             _log(log, "15 秒后自动重启（如需取消：管理员命令行 shutdown /a）。", "warn")
             return {"ok": True, "reboot": True, "stage": stage}
 
@@ -6549,29 +7446,33 @@ def oneclick_resume(log=None, opts: dict | None = None) -> dict:
         return _fail_resume(state, f"未知的续跑阶段：{stage}", "重新运行“一键安装 / 修复”。", log)
 
 
-def _wait_gen3_reached(max_seconds: int = 240, log=None) -> bool:
+def _wait_gen3_reached(max_seconds: int = 240, log=None, target: int = 3) -> bool:
+    target = 2 if int(target or 3) == 2 else 3
+    goal = "Gen2" if target == 2 else "Gen3"
     deadline = time.time() + max_seconds
     last = 0.0
     while True:
         gs = _gen3_status_fresh()
-        if gs["fresh_success"]:
+        if _gen3_target_met(gs, target):
             return True
         if log is not None and time.time() - last > 20:
             last = time.time()
             txt = re.sub(r"\s+", " ", (gs.get("text") or "").strip()) or ("等待状态文件……" if not gs.get("exists") else "尚未成功")
-            _log(log, "等待 Gen3 自动重试…… " + txt)
+            _log(log, f"等待 PCIe {goal} 自动重试…… " + txt)
         if time.time() >= deadline:
             return False
         time.sleep(5)
 
 
 def _resume_final(state: dict, route: str, log=None) -> dict:
-    _log(log, "等待 PCIe Gen3 自动重试完成（开机后每 ~5 秒重试一次，最长 20 分钟；到 Gen3 即停）……")
-    if _wait_gen3_reached(240, log):
-        _log(log, "已检测到 Gen3 状态成功（gen3_status.txt SUCCESS）。", "ok")
+    target = 2 if str(state.get("pcie_mode") or "gen3").lower() == "gen2" else 3
+    goal = "Gen2" if target == 2 else "Gen3"
+    _log(log, f"等待 PCIe {goal} 自动重试完成（开机 / 登录后每 ~5 秒重试一次，常驻不放弃；到 {goal} 即停）……")
+    if _wait_gen3_reached(240, log, target):
+        _log(log, f"已检测到 {goal} 状态成功（gen3_status.txt SUCCESS）。", "ok")
     else:
         gs = _gen3_status_fresh()
-        _log(log, "等待 240 秒仍未看到成功状态：" + (re.sub(r"\s+", " ", (gs.get("text") or "").strip()) or "无 gen3_status.txt")
+        _log(log, f"等待 240 秒仍未看到 {goal} 成功状态：" + (re.sub(r"\s+", " ", (gs.get("text") or "").strip()) or "无 gen3_status.txt")
              + "；将先做完整校验。", "warn")
     res = verify_all(route=route, pre_reboot=False, log=log)
     state["phase"] = "completed" if res["passed"] else "failed"
@@ -6645,7 +7546,20 @@ def _resume_driver(state: dict, log=None) -> dict:
         if drv is None:
             return _fail_resume(state, "缺少 NVIDIA 官方驱动安装包，无法继续安装驱动。", driver_manual_hint(), log)
         _log(log, f"使用驱动安装包：{drv}")
-        res = install_driver_silently(drv, target_dev=dev_id, log=log)
+        notice = popup_notice(
+            "请不要关闭电脑",
+            "正在自动安装 NVIDIA 官方显卡驱动……\n\n"
+            "安装期间屏幕可能闪烁或黑屏数次，请勿关机、勿重启、勿断电，也不要强制结束本程序。\n"
+            "安装完成后会自动写入显示解锁并再次重启。",
+            icon="warn",
+        )
+        try:
+            if state.get("clean_driver", True):
+                clean_nvidia_driver_residue(log=log)
+            res = install_driver_silently(drv, target_dev=dev_id, log=log)
+        finally:
+            if notice is not None:
+                notice.close()
         if not res.get("ok"):
             return _fail_resume(state, "NVIDIA 官方驱动静默安装失败（" + str(res.get("reason")) + "）。",
                                 "可能是旧魔改驱动残留或待重启：请重启一次后再运行“一键安装 / 修复”；仍失败请用 DDU 清理 NVIDIA 驱动后重跑，或改用方案 B。", log)
@@ -6655,13 +7569,21 @@ def _resume_driver(state: dict, log=None) -> dict:
         _log(log, f"官方驱动已就绪：{official['desc']}（Class 键 {official['index']}）", "ok")
 
     env = detect_env()
-    exe = install_runtime_copy(log=log)
-    _sync_linkspeed_keys(env, log=log, value=GEN3_LINK_SPEED_DWORD)
+    exe = install_runtime_copy(log=log, sm_unlock=bool(state.get("sm_unlock", True)))
+    sm_on = bool(state.get("sm_unlock", True))
+    _log(log, "本次续跑 EFI 模式：" + ("官方 v3.2.1 FULL（+2 SM 解锁开启）" if sm_on
+                                     else "自编译 v3.2.1 FULL（SM.CFG=0：保持 34 SM）"))
+    gen2 = str(state.get("pcie_mode") or "gen3").lower() == "gen2"
+    target_gen = 2 if gen2 else 3
+    if gen2:
+        _clear_linkspeed_keys(env, log=log)
+    else:
+        _sync_linkspeed_keys(env, log=log, value=GEN3_LINK_SPEED_DWORD)
     try:
-        register_gen3_task(str(exe), log=log)
-        install_gen3_retry(log=log)
+        register_gen3_task(str(exe), log=log, target=target_gen)
+        install_gen3_retry(log=log, target=target_gen)
     except Exception as exc:
-        _log(log, f"重建 Gen3 任务失败（不阻断续跑）：{exc}", "warn")
+        _log(log, f"重建 PCIe 任务失败（不阻断续跑）：{exc}", "warn")
 
     reset = reset_display_policy(log=None, installer_exe=exe)
     for n in reset["notes"]:
@@ -6672,11 +7594,14 @@ def _resume_driver(state: dict, log=None) -> dict:
     target = _verify_target("A", detect_env())
     if target is None:
         return _fail_resume(state, "驱动装好后仍找不到已绑定驱动的 1F07/1F06 目标设备。", "重新运行“一键安装 / 修复”。", log)
-    en = display_enable(dev_id=target["dev"], log=log, installer_exe=exe)
+    use_gsp = bool(state.get("display_gsp"))
+    en = display_enable(dev_id=target["dev"], log=log, installer_exe=exe,
+                        gsp=use_gsp, dump_path=(state.get("vbios_dump") or None))
     if not state.get("stripe_fix", True):
         undo_stripe_fix(log=log)
         _log(log, "本次安装未勾选显存恒频修复：保留原版 V19。", "warn")
-    _log(log, f"官方 -display-enable-swap 已启用：V19 + 16 显示键 + 备份 CMP40HXDisplayBackupV1 + "
+    act = "-display-enable-swap-gsp" if use_gsp else "-display-enable-swap"
+    _log(log, f"官方 {act} 已启用：V19（{'GSP 开' if use_gsp else 'GSP 关'}）+ 16 显示键 + 备份 CMP40HXDisplayBackupV1 + "
               f"DISPLAY.CFG=CMP40HX_DISPLAY_V2={target['dev'].upper()} 并回读一致（Class 键 {en['key_index']}）。", "ok")
     with _esp_mounted(log) as letter:
         g3 = Path(f"{letter}:{ESP_GEN3_CFG}")
@@ -6705,7 +7630,11 @@ def _resume_driver(state: dict, log=None) -> dict:
     _log(log, "官方驱动与官方显示解锁已全部写入，预检通过；需要再重启一次，让 EFI / 驱动完成 Gen3 切换与 DP 点亮。", "warn")
     _log(log, "重启时同样走 40HX Unlock（已设为第一启动项）；登录后会自动做最终校验（约 15-60 秒）。"
               "重启后请把主屏 DP 线插到 40HX 的 J1 口（不是 DVI/HDMI 口）。")
-    shutdown_restart(15)
+    shutdown_restart(15, notice=(
+        "新的显卡驱动与显示解锁已经写入完成。\n"
+        "15 秒后电脑将自动重启，让驱动完成切换并点亮显示输出。\n\n"
+        "请不要关闭电脑，也不要断电。\n（如需取消重启：管理员命令行执行 shutdown /a）"
+    ))
     _log(log, "15 秒后自动重启（如需取消：管理员命令行 shutdown /a）。", "warn")
     return {"ok": True, "reboot": True, "stage": "reboot2", "result": pre, "state": state}
 
@@ -6727,6 +7656,19 @@ def dry_run(log=None, opts: dict | None = None) -> dict:
     admin = is_admin()
     add("admin", "管理员权限", "ok" if admin else "warn",
         "已以管理员身份运行（将可执行安装）" if admin else "当前非管理员：预演仅做只读检测（实际安装需要管理员）")
+    if o["sm_unlock"]:
+        add("sm_unlock", "SM 解锁（+2 SM）", "ok",
+            "开启：部署官方 v3.2.1 FULL EFI + SM.CFG=1（健康卡 36 SM / 2304 CUDA；DEVID 自动 → 1F07 RTX 2070）")
+    else:
+        sm_ok = bundled_efi_path("v321_sm") is not None and custom_sm_efi_sha() not in ("", "PENDING_SM_EFI_SHA256")
+        add("sm_unlock", "SM 解锁（+2 SM）", "ok" if sm_ok else "fail",
+            ("关闭：部署自编译 v3.2.1 FULL EFI（非上游官方发布）+ SM.CFG=0，跳过 TPC 解锁保持 34 SM / 2176 CUDA"
+             "（DEVID 自动 → 1F06 RTX 2060 SUPER）") if sm_ok else
+            "关闭需要内置自编译 v3.2.1 SM 可切换 EFI，但该文件缺失或哈希不符；请重新获取完整程序或改用开启")
+    if o["clean_driver"]:
+        add("clean_driver", "装驱动前清理旧驱动残留", "ok" if o["route"] == "A" else "skip",
+            "方案 A 安装官方驱动前：仅单张 NVIDIA 显示适配器时用 pnputil 卸载旧 NVIDIA 显示驱动包并清残留；多 N 卡自动跳过"
+            if o["route"] == "A" else "仅方案 A 涉及安装官方驱动，当前方案 B 跳过")
     env = detect_env()
     gpus = env.get("live_cmp") or []
     if not gpus:
@@ -6734,18 +7676,21 @@ def dry_run(log=None, opts: dict | None = None) -> dict:
     else:
         devs = ",".join(sorted({g["dev"] for g in gpus}))
         add("device", "CMP 40HX 设备", "ok", f"在位设备 ID：{devs}；候选显示类键 {len(env.get('cmp_display_keys') or [])} 个")
-    miss = [m["file"] for m in (BUNDLED_INSTALLERS["v320"], BUNDLED_CHECK, BUNDLED_UNINSTALLER,
-                                BUNDLED_EFIS["v320"], BUNDLED_V19) if _verify_bundled(m) is None]
+    sm_want = bool(o["sm_unlock"])
+    sm_meta = BUNDLED_EFIS["v321"] if sm_want else BUNDLED_EFIS["v321_sm"]
+    miss = [m["file"] for m in (BUNDLED_INSTALLERS["v321"], BUNDLED_CHECK, BUNDLED_UNINSTALLER,
+                                sm_meta, BUNDLED_V19) if _verify_bundled(m) is None]
     if miss:
-        add("assets", "内置 v3.2.0 文件", "fail", "缺失或哈希不符：" + "、".join(miss))
+        add("assets", "内置 v3.2.1 文件", "fail", "缺失或哈希不符：" + "、".join(miss))
     else:
-        add("assets", "内置 v3.2.0 文件", "ok", "安装器 / 检查器 / 卸载器 / FULL EFI / V19 哈希全部匹配")
+        add("assets", "内置 v3.2.1 文件", "ok",
+            "安装器 / 检查器 / 卸载器 / " + ("官方 FULL EFI" if sm_want else "自编译 SM 可切换 FULL EFI") + " / V19 哈希全部匹配")
     inst = bundled_installer_path()
     if inst is None:
-        add("installer", "v3.2.0 官方安装器", "fail", "内置安装器不可用")
+        add("installer", "v3.2.1 官方安装器", "fail", "内置安装器不可用")
     else:
         info = detect_installer_kind(inst)
-        add("installer", "v3.2.0 官方安装器", "ok" if info.get("kind") == "v3.2.0" else "fail",
+        add("installer", "v3.2.1 官方安装器", "ok" if info.get("kind") == "v3.2.1" else "fail",
             f"{info.get('kind')}：{info.get('note')}；SHA256={info.get('sha256', '')[:16]}…")
     v19 = bundled_v19_path()
     add("v19", "V19 原版镜像", "ok" if v19 is not None else "fail",
@@ -6795,16 +7740,26 @@ def dry_run(log=None, opts: dict | None = None) -> dict:
             with _esp_mounted(log) as letter:
                 e_a = Path(f"{letter}:{ESP_EFI_PATH}")
                 cur_sha = hashlib.sha256(e_a.read_bytes()).hexdigest() if e_a.is_file() else ""
-                exp_sha = validate_efi_file(bundled_efi_path("v320"))["sha256"] if bundled_efi_path("v320") else ""
-                add("efi", "ESP 当前 EFI", "ok" if cur_sha == exp_sha and exp_sha else "warn",
-                    f"{ESP_EFI_PATH} " + (f"已是 v3.2.0 FULL（{cur_sha[:12]}…）" if cur_sha == exp_sha and exp_sha
-                                         else ("未部署" if not cur_sha else f"非 v3.2.0 FULL（{cur_sha[:12]}…）")))
+                exp_mode = sm_want
+                exp_path = bundled_efi_path("v321" if exp_mode else "v321_sm")
+                exp_sha = validate_efi_file(exp_path)["sha256"] if exp_path else ""
+                if not cur_sha:
+                    efi_txt = "未部署"
+                elif cur_sha == exp_sha and exp_sha:
+                    efi_txt = "已是本次将部署的 " + ("官方 v3.2.1 FULL" if exp_mode else "自编译 SM 可切换 v3.2.1 FULL") + f"（{cur_sha[:12]}…）"
+                else:
+                    efi_txt = f"当前为其他 EFI（{cur_sha[:12]}…），安装时会替换为 " + ("官方 v3.2.1 FULL" if exp_mode else "自编译 SM 可切换 v3.2.1 FULL")
+                add("efi", "ESP 当前 EFI", "ok" if cur_sha == exp_sha and exp_sha else "warn", f"{ESP_EFI_PATH} {efi_txt}")
+                smp = Path(f"{letter}:{ESP_SM_CFG}")
+                sm_st = parse_sm_cfg(smp.read_bytes() if smp.is_file() else None)
+                add("sm_cfg", "ESP SM.CFG", "ok",
+                    f"当前：{sm_st}（安装时将写入 {('1（开启 +2 SM）' if sm_want else '0（保持 34 SM）')}）")
                 dp = Path(f"{letter}:{ESP_DISPLAY_CFG}")
                 st = display_cfg_state(dp.read_bytes() if dp.is_file() else None)
                 add("display_cfg", "ESP DISPLAY.CFG", "ok", f"当前：{st['state']}（{st['text'] or '缺失'}）")
                 gp = Path(f"{letter}:{ESP_GEN3_CFG}")
                 if gp.is_file():
-                    add("legacy_gen3", "旧版 GEN3.CFG", "warn", "ESP 上残留旧版 GEN3.CFG（v3.2.0 不使用，安装时会删除）")
+                    add("legacy_gen3", "旧版 GEN3.CFG", "warn", "ESP 上残留旧版 GEN3.CFG（v3.2.1 不使用，安装时会删除）")
         except Exception as exc:
             add("efi", "ESP 状态", "warn", f"无法挂载 ESP 读取（{exc}）")
     else:
@@ -6822,6 +7777,33 @@ def dry_run(log=None, opts: dict | None = None) -> dict:
     else:
         add("boot_entry", "固件启动项 40HX Unlock", "warn", "尚未注册（安装时由官方 -y 注册并置顶）")
 
+    # PCIe 目标 / 暂停保护
+    ti = get_gen3_task_info()
+    cur_tgt = gen3_task_target(ti)
+    want_tgt = 2 if o["pcie_mode"] == "gen2" else 3
+    add("pcie_target", "PCIe 目标与登录任务", "ok",
+        f"计划目标：Gen{want_tgt}（" + ("仅 Gen2：-gen2-only -silent，移除 RMPcieLinkSpeed=0x5" if want_tgt == 2
+                                       else "Gen3：-gen3 -silent + RMPcieLinkSpeed=0x5") + "）；"
+        f"当前登录任务目标：{('Gen%d' % cur_tgt) if cur_tgt else '未注册'}")
+    pauses = pcie_pauses()
+    if pauses:
+        add("pcie_pause", "PCIe 暂停保护", "warn", "；".join(p["text"] for p in pauses))
+    if o["vbios_dump"]:
+        dp = Path(o["vbios_dump"])
+        if not dp.is_file():
+            add("vbios_dump", "原始 VBIOS 文件", "fail", f"找不到文件：{dp}")
+        else:
+            try:
+                vb = validate_vbios_file(dp)
+                if vb.get("sha256") in EXPECTED_V19_SHA256S:
+                    add("vbios_dump", "原始 VBIOS 文件", "ok", f"已是 V19（{vb.get('sha256', '')[:12]}…）")
+                elif vb.get("exact_stock"):
+                    add("vbios_dump", "原始 VBIOS 文件", "ok",
+                        f"原厂 ROM {vb.get('stock_variant') or ''}（{vb.get('sha256', '')[:12]}…）→ 将自动生成对应 V19")
+                else:
+                    add("vbios_dump", "原始 VBIOS 文件", "warn", "无法识别为受支持的原厂 ROM / V19，安装时会报错")
+            except Exception as exc:
+                add("vbios_dump", "原始 VBIOS 文件", "fail", f"校验失败：{exc}")
     plan = oneclick_plan(o)
     commands = oneclick_plan_commands(o)
     for c in commands:
@@ -6861,7 +7843,7 @@ def rollback_all(log=None, installer_exe=None) -> dict:
             if rc != 0:
                 notes.append(f"官方 -nodevid-swap 返回 {rc}")
         else:
-            notes.append("未找到 v3.2.0 安装器，跳过 -nodevid-swap")
+            notes.append("未找到 v3.2.1 安装器，跳过 -nodevid-swap")
     except Exception as exc:
         errors.append(f"写回 DEVID.CFG=0 失败：{exc}")
     with contextlib.suppress(Exception):
@@ -6877,6 +7859,10 @@ def rollback_all(log=None, installer_exe=None) -> dict:
             if g3.is_file():
                 g3.unlink()
                 notes.append("已移除旧版 GEN3.CFG")
+            sp = Path(f"{letter}:{ESP_SM_CFG}")
+            if sp.is_file() and sp.read_bytes() != SM_CFG_ENABLE:
+                sp.write_bytes(SM_CFG_ENABLE)
+                notes.append("已把 SM.CFG 恢复为 1（SM 解锁开启，36 SM 默认行为）")
     # 旧版显示残留
     for k in _enum_display_class_keys():
         if k.get("cmp") and not display_backup_info(k["index"])["present"]:

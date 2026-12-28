@@ -57,6 +57,7 @@ def main() -> int:
         "--icon", str(ASSETS / "icon.ico"),
         "--hidden-import", "ctypes.wintypes",
         "--hidden-import", "core",
+        "--hidden-import", "reset_all",
         "--paths", str(SRC),
         "--add-data", f"{ASSETS};assets",
         "--distpath", str(DIST),

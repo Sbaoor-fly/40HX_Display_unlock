@@ -1,0 +1,272 @@
+diff --git a/windows/efi-rust/app/src/fuse.rs b/windows/efi-rust/app/src/fuse.rs
+index 6338d26..f20796c 100644
+--- a/windows/efi-rust/app/src/fuse.rs
++++ b/windows/efi-rust/app/src/fuse.rs
+@@ -124,6 +124,7 @@ pub fn execute(
+     mmio: &mut Mmio,
+     snapshot: &GateSnapshot,
+     devid_swap: bool,
++    sm_unlock: bool,
+     output: &mut Output,
+ ) -> Result<(), Status> {
+     let roots = RebarRoots::collect(pci).ok();
+@@ -152,7 +153,7 @@ pub fn execute(
+         roots,
+         trace,
+     };
+-    let report = fuse::run(&mut backend, snapshot, shadows, devid_swap);
++    let report = fuse::run_with_sm_unlock(&mut backend, snapshot, shadows, devid_swap, sm_unlock);
+     if report.result.is_err() {
+         output.diagnostic();
+     }
+diff --git a/windows/efi-rust/app/src/policy.rs b/windows/efi-rust/app/src/policy.rs
+index 66504b5..d725cc8 100644
+--- a/windows/efi-rust/app/src/policy.rs
++++ b/windows/efi-rust/app/src/policy.rs
+@@ -85,6 +85,29 @@ pub fn devid_swap_requested() -> bool {
+     enabled
+ }
+ 
++#[cfg(feature = "unlock")]
++pub fn sm_unlock_requested() -> bool {
++    let Ok(image) = protocol::<LoadedImage>(boot::image_handle()) else {
++        return true;
++    };
++    let policy = read_policy(
++        &image,
++        cstr16!("\\EFI\\40HX\\SM.CFG"),
++        cmp40_efi_core::fuse::sm_unlock_file_policy,
++    );
++    let file_policy = policy.ok().flatten();
++    let enabled = cmp40_efi_core::fuse::sm_unlock_requested(
++        image.load_options_as_bytes().unwrap_or(&[]),
++        file_policy,
++    );
++    crate::cprintln!(
++        "CMPUNLOCKER-SM: POLICY file={:?} requested={}",
++        policy,
++        enabled
++    );
++    enabled
++}
++
+ #[cfg(feature = "unlock")]
+ pub fn display_requested(swap: bool) -> cmp40_efi_core::fuse::Profile {
+     use cmp40_efi_core::fuse::{self, Profile};
+diff --git a/windows/efi-rust/app/src/unlock.rs b/windows/efi-rust/app/src/unlock.rs
+index f99d824..d41c6f6 100644
+--- a/windows/efi-rust/app/src/unlock.rs
++++ b/windows/efi-rust/app/src/unlock.rs
+@@ -27,6 +27,7 @@ struct RunOptions {
+     rebar: bool,
+     fuse: Option<Profile>,
+     devid_swap: bool,
++    sm_unlock: bool,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -132,6 +133,7 @@ fn entry_variant(image: ComputeImage) -> Status {
+     // when both binaries retain the same shared Fuse logging code.
+     crate::cprintln!("{}", image.fuse_banner);
+     let devid_swap = full && policy::devid_swap_requested();
++    let sm_unlock = full && policy::sm_unlock_requested();
+     let display = if full {
+         policy::display_requested(devid_swap)
+     } else {
+@@ -142,6 +144,7 @@ fn entry_variant(image: ComputeImage) -> Status {
+         rebar: rebar_requested,
+         fuse: full.then_some(Profile::Standard),
+         devid_swap,
++        sm_unlock,
+     };
+     // Resolve all targets without any writes. No-device QEMU exits here.
+     let mut gpus = match Pci::discover_all() {
+@@ -441,7 +444,14 @@ fn unlock_one(
+         }
+         output.checkpoint(format_args!("CMPUNLOCKER: NATIVE_READY {:?}\n", control))?;
+         if let Some(ref gates) = fuse_gates {
+-            fuse::execute(pci, &mut io.mmio, gates, options.devid_swap, output)
++            fuse::execute(
++                pci,
++                &mut io.mmio,
++                gates,
++                options.devid_swap,
++                options.sm_unlock,
++                output,
++            )
+         } else {
+             output.write(format_args!("CMPUNLOCKER-FUSE: SKIPPED ZERO control\n"))
+         }
+diff --git a/windows/efi-rust/core/src/fuse.rs b/windows/efi-rust/core/src/fuse.rs
+index 331cb40..7623bea 100644
+--- a/windows/efi-rust/core/src/fuse.rs
++++ b/windows/efi-rust/core/src/fuse.rs
+@@ -269,6 +269,28 @@ pub fn devid_swap_requested(options: &[u8], file_policy: Option<bool>) -> bool {
+     file_policy.unwrap_or(false)
+ }
+ 
++/// Runtime policy for the volatile +2 SM (TPC) unlock. A local addition used
++/// by the custom SM-toggle build: missing or malformed `SM.CFG` keeps the
++/// official default (unlock enabled); `CMP40HX_SM_UNLOCK_V1=0` or
++/// `--no-sm-unlock` keeps the stock 34 SM and lets DEVID swap pick 1F06.
++pub fn sm_unlock_file_policy(bytes: &[u8]) -> Option<bool> {
++    match bytes {
++        b"CMP40HX_SM_UNLOCK_V1=1\n" => Some(true),
++        b"CMP40HX_SM_UNLOCK_V1=0\n" => Some(false),
++        _ => None,
++    }
++}
++
++pub fn sm_unlock_requested(options: &[u8], file_policy: Option<bool>) -> bool {
++    if has_load_option(options, "no-sm-unlock") || has_load_option(options, "--no-sm-unlock") {
++        return false;
++    }
++    if has_load_option(options, "sm-unlock") || has_load_option(options, "--sm-unlock") {
++        return true;
++    }
++    file_policy.unwrap_or(true)
++}
++
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum PayloadError {
+     HandshakeMismatch,
+@@ -645,6 +667,19 @@ pub fn run(
+     snapshot: &GateSnapshot,
+     shadows: &mut [u32; FUSE_SHADOW_COUNT],
+     devid_swap: bool,
++) -> Report {
++    run_with_sm_unlock(io, snapshot, shadows, devid_swap, true)
++}
++
++/// Same as [`run`] with an explicit volatile TPC (+2 SM) unlock switch.
++/// `sm_unlock == false` leaves the stock TPC disable bits untouched so a
++/// healthy die stays at 34 SM (and DEVID swap selects 1F06).
++pub fn run_with_sm_unlock(
++    io: &mut impl Io,
++    snapshot: &GateSnapshot,
++    shadows: &mut [u32; FUSE_SHADOW_COUNT],
++    devid_swap: bool,
++    sm_unlock: bool,
+ ) -> Report {
+     let mut report = Report {
+         result: Ok(()),
+@@ -680,7 +715,14 @@ pub fn run(
+         display: DisplayProbeReport::default(),
+     };
+ 
+-    let work_result = execute_body(io, shadows, devid_swap, snapshot.profile, &mut report);
++    let work_result = execute_body(
++        io,
++        shadows,
++        devid_swap,
++        sm_unlock,
++        snapshot.profile,
++        &mut report,
++    );
+ 
+     let (gates, gates_ok) = restore_gates(&mut PcieMmio(io), snapshot);
+     report.gates = gates;
+@@ -733,6 +775,7 @@ fn execute_body(
+     io: &mut impl Io,
+     shadows: &mut [u32; FUSE_SHADOW_COUNT],
+     devid_swap: bool,
++    sm_unlock: bool,
+     profile: Profile,
+     report: &mut Report,
+ ) -> Result<(), Error> {
+@@ -832,19 +875,23 @@ fn execute_body(
+     }
+ 
+     // Unlock only non-defective, non-CP-disabled TPCs across GPC0..2.
++    // When the local SM-unlock policy is off, leave every TPC disable bit as
++    // stock so a healthy die keeps 34 SM (DEVID swap then selects 1F06).
+     let mut tpc_unlocked = 0u32;
+-    for &(opt_dis, defective, dis_cp, ctrl_off, _) in &TPC_REGS {
+-        let dis = io.mmio_read(opt_dis);
+-        let def = io.mmio_read(defective);
+-        let cp = io.mmio_read(dis_cp);
+-        if bad(dis) || bad(def) || bad(cp) {
+-            continue;
+-        }
+-        let safe = dis & (def | cp);
+-        if safe != dis {
+-            io.mmio_write(opt_dis, safe);
+-            io.mmio_write(ctrl_off, 0);
+-            tpc_unlocked += ((dis & !safe) & TU106_TPC_MASK).count_ones();
++    if sm_unlock {
++        for &(opt_dis, defective, dis_cp, ctrl_off, _) in &TPC_REGS {
++            let dis = io.mmio_read(opt_dis);
++            let def = io.mmio_read(defective);
++            let cp = io.mmio_read(dis_cp);
++            if bad(dis) || bad(def) || bad(cp) {
++                continue;
++            }
++            let safe = dis & (def | cp);
++            if safe != dis {
++                io.mmio_write(opt_dis, safe);
++                io.mmio_write(ctrl_off, 0);
++                tpc_unlocked += ((dis & !safe) & TU106_TPC_MASK).count_ones();
++            }
+         }
+     }
+     io.delay_us(100);
+diff --git a/windows/efi-rust/core/tests/fuse.rs b/windows/efi-rust/core/tests/fuse.rs
+index c15c96a..744097c 100644
+--- a/windows/efi-rust/core/tests/fuse.rs
++++ b/windows/efi-rust/core/tests/fuse.rs
+@@ -605,6 +605,55 @@ fn fuse_devid_swap_auto_selects_2070_for_36sm_and_2060s_for_defective_34sm() {
+     );
+ }
+ 
++#[test]
++fn fuse_sm_unlock_toggle_keeps_34sm_and_pairs_with_2060s_display() {
++    assert_eq!(
++        fuse::sm_unlock_file_policy(b"CMP40HX_SM_UNLOCK_V1=0\n"),
++        Some(false)
++    );
++    assert_eq!(
++        fuse::sm_unlock_file_policy(b"CMP40HX_SM_UNLOCK_V1=1\n"),
++        Some(true)
++    );
++    assert_eq!(fuse::sm_unlock_file_policy(b""), None);
++    assert!(fuse::sm_unlock_requested(&[], None));
++    assert!(!fuse::sm_unlock_requested(&[], Some(false)));
++    assert!(fuse::sm_unlock_requested(&utf16("--sm-unlock"), Some(false)));
++    assert!(!fuse::sm_unlock_requested(
++        &utf16("--sm-unlock --no-sm-unlock"),
++        Some(true)
++    ));
++
++    let snapshot = GateSnapshot::capture(Profile::AsusDisplay2060S, |_| 0xffff_ff8f);
++    let mut shadows = [0u32; FUSE_SHADOW_COUNT];
++
++    let mut hw = FakeHardware::new();
++    let report = fuse::run_with_sm_unlock(&mut hw, &snapshot, &mut shadows, true, false);
++    assert_eq!(report.result, Ok(()));
++    assert_eq!(report.tpc_unlocked, 0);
++    assert_eq!(report.active_sms, 34);
++    assert!(report.devid_swapped);
++    assert_eq!(report.active_devid, 0x1f06);
++    assert_eq!(hw.gpu_cfg[&0], 0x1f06_10de);
++    assert_eq!(
++        *hw.mmio.get(&fuse::FUSE_OPT_TPC_GPC0_DISABLE).unwrap(),
++        1
++    );
++    assert!(report.display.ran);
++
++    let mut hw_on = FakeHardware::new();
++    let report_on = fuse::run_with_sm_unlock(&mut hw_on, &snapshot, &mut shadows, true, true);
++    assert_eq!(report_on.result, Ok(()));
++    assert_eq!(report_on.tpc_unlocked, 1);
++    assert_eq!(report_on.active_sms, 36);
++    assert_eq!(report_on.active_devid, 0x1f07);
++    assert!(!report_on.display.ran);
++    assert_eq!(
++        *hw_on.mmio.get(&fuse::FUSE_OPT_TPC_GPC0_DISABLE).unwrap(),
++        0
++    );
++}
++
+ #[test]
+ fn fuse_unlock_closes_gates_on_sense_timeout_and_debug_failure() {
+     let snapshot = GateSnapshot {
