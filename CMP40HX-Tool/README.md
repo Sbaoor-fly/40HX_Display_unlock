@@ -1,10 +1,57 @@
-# CMP40HX 显示解锁一键工具（源码与构建说明）
+# 小小怪40HX一键解锁工具（源码与构建说明）
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
 图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程，发布形态为**单文件 exe**（assets 内嵌，启动时自动解压释放到临时目录）。
-当前工具版本 **`v1.4.8`**，同步上游官方 **v3.2.1** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
+当前工具版本 **`v1.4.9`**，同步上游官方 **v3.2.1** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
 `40HXUninstaller.exe`、官方 FULL EFI `40HXUNLK-v3.2.1-full.efi`、`cmp40hx_v19.bin`、`generate_v19.py`），
 并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
+
+**v1.4.9 变更（改名小小怪40HX一键解锁工具 + 下载前查询官方最新版驱动 + 一键运行页 + 卸载显卡驱动 + 动画步骤弹窗 / 安装结果弹窗 / 桌面安装日志）**
+- 改名：`core.APP_NAME` = **小小怪40HX一键解锁工具**（窗口标题、顶栏标题、作者 / 风险弹窗文案同步；exe 文件名不变）。
+- **下载前查询 NVIDIA 官方最新版驱动链接**：`core.py` 新增 `NVIDIA_DRIVER_LOOKUP_ENDPOINTS` / `NVIDIA_DRIVER_LOOKUP_PRODUCTS`
+  （psid=107 GeForce RTX 20 Series；pfid=880 RTX 2070 / 902 RTX 2060 SUPER）/ `NVIDIA_DRIVER_LOOKUP_OS`（135 Win11 / 57 Win10）/
+  `MIN_DRIVER_VERSION=(621, 40)` / `driver_version_tuple()` / `is_supported_driver_filename()` / `_driver_mirror_variants()` /
+  `_lookup_latest_driver_uncached()` / `nvidia_latest_driver()` / `driver_download_mirrors()`：
+  下载前先请求 `AjaxDriverService.php?func=DriverManualLookup` 取最新 WHQL DCH 版本与 `DownloadURL`，自动展开
+  `us.download.nvidia.com` / `international.download.nvidia.com` / `cn.download.nvidia.cn` 三个镜像并追加内置 621.40 / 621.47 备用镜像；
+  查询结果缓存 6 小时（失败缓存 10 分钟），`CMP40HX_DRIVER_LOOKUP_DISABLE=1` 可禁用联网查询、`CMP40HX_DRIVER_LOOKUP_URL` 可替换接口（自检用）。
+  `download_driver_package(..., log=None)` 新增 `lookup` / `lookup_done` 进度事件；复用与 `find_driver_package()` 判断改为
+  `is_supported_driver_filename()`（Win10/11 64bit DCH WHQL 且 ≥ 621.40，忽略 621.40 以下旧驱动）。
+  `app.py` 下载窗口新增“正在查询 NVIDIA 官方最新驱动链接…”→“已找到官方最新版：版本 · 发布日期”提示，确认弹窗文案同步。
+- `src/app.py`：标签页“1 · 写入并试跑”改名“1 · 一键运行”（页内提示文案同步）；一键卡片右侧“回滚全部改动”下方新增
+  **“卸载显卡驱动”**（`btn_uninstall_driver` / `_do_uninstall_driver` / `_after_uninstall_driver`，与“清除所有改动”同一列）：
+  确认弹窗列出 5 项清理范围与风险，后台调用 `core.uninstall_nvidia_driver()`，完成后提示摘要与备份位置并询问是否立即重启（5 秒）。
+  `App.log()` 同步调用 `core.install_log_append()` 把本次安装日志写入桌面文件。
+- `src/core.py`：新增 `NVIDIA_UNINSTALL_SERVICES`、`parse_pnputil_drivers()`（兼容中英文 pnputil 输出）、
+  `_all_nvidia_driver_packages()`、`_nvidia_display_class_keys()`、`uninstall_nvidia_driver()`（移植第三方整合包
+  “显卡驱动卸载（加强版）”）：① `sc stop` 停止 NVDisplay.ContainerLocalSystem / NvContainerLocalSystem /
+  NvTelemetryContainer / nvlddmkm；② `pnputil /enum-drivers` 枚举全部 NVIDIA 驱动包（显示 / 音频 / 虚拟等）；
+  ③ 逐个 `pnputil /delete-driver <oemNN.inf> /uninstall /force`；④ 复检残留并再删一轮；⑤ 导出 `.reg` 备份后
+  `reg delete` 删除 NVIDIA 显示类键残留（只按 NVIDIA / ven_10de / 40HX 专属值判定，不误删 Intel 核显类键）；
+  ⑥ 清理残留 nvlddmkm 服务、NVIDIA 安装缓存（`NVIDIA Corporation\Downloader`、`Installer2`、`C://NVIDIA`），
+  最后 `pnputil /scan-devices`。返回 `{ok, summary, removed, left, class_removed, backup_dir, ...}`。
+- `_NoticePopup` / `popup_notice()` 重做：浅色卡片风 + 顶部色条 + 图标徽章；`set_app_user_model_id()` 配合
+  `iconbitmap(assets/icon.ico)` 让标题栏左上角与任务栏都显示工具图标；新增 `progress` 时显示**流动光带**
+  动画进度条（不再显示百分比数字），`step`（当前步骤）显示在进度条上方，`text` 为说明文字；`set_progress(percent, text, title, step)`
+  线程安全更新；`items` 列表用于结果清单弹窗（每项 title / level / detail → 成功 / 提醒 / 未通过 / 跳过）；
+  `set_close_after(seconds)` 延时关闭、`daemon=False`（非守护线程，`--resume` 进程在弹窗关闭/重启前保持存活）。
+  弹窗线程结束前在自身线程 `gc.collect()` 回收 Tk 引用环，避免主线程 GC 触发 `Tcl_AsyncDelete` 崩溃。
+- 重启提示：`app._after_one_click` 第一次重启改为 `core.shutdown_restart(15)`（用户刚确认过重启，不再弹提示框）；
+  `_resume_driver` 第二阶段从开始就显示动画进度弹窗（标题“请不要关闭电脑”，`step="步骤 1 / 4 · …"` 起）：4 步
+  （① 检查新设备 → ② 安装 NVIDIA 官方显卡驱动 → ③ 写入显示解锁并预检 → ④ 第 2 次重启）；第 2 次重启时
+  `set_progress(100, text=restart_txt, step=restart_step)` 让进度条填满并保留 18 秒（可查看或 `shutdown /a` 取消）。
+- **安装结果弹窗**：`result_report_rows()` 把 `verify_all` 条目按部分汇总（解锁固件与启动项 / 显卡与官方驱动 /
+  显示解锁配置 / 算力解锁 / PCIe 链路与任务 / 电源保护设置 / 内置文件与运行目录 / 其他检查），
+  `popup_result_report()` 在 `_resume_final` 校验完成后于桌面弹出清单窗口（`daemon=False`，5 分钟后自动关闭），
+  逐项显示 成功 / 提醒 / 未通过 / 跳过 及未通过原因。
+- **桌面安装日志**：`user_desktop_dir()` / `desktop_install_log_path()` / `begin_install_log()` / `set_install_log()` /
+  `install_log_append()` / `finish_install_log()`：每次一键安装在桌面生成 `40HX安装日志-YYYYMMDD-HHMMSS.log`，
+  初始阶段与重启后续跑共用同一文件（状态文件记录 `state["install_log"]`），`run_resume()` 的日志回调同样写入桌面日志；
+  桌面不可写时退回 `%LOCALAPPDATA%\CMP40HX-Unlock\logs\`。
+- 自检：新增 `t_driver_lookup` 与第 27 项 `t_driver_uninstall_progress`（中英文 pnputil 解析、卸载入口与常量、动画步骤弹窗、结果清单汇总、
+  桌面日志写入、第一次重启无提示、第二次重启动画步骤、按钮位置与标签页断言，共 28 项）；`--gui-selftest` 增加标题 `title_ok`、
+  `tab1=1 · 一键运行` / `uninstall_driver_button=卸载显卡驱动` / `same_parent_as_clear_all=True`。
+- 文档：`使用说明.txt`、`README.md`、`CHANGELOG.md`、`一键还原使用说明.md`、`assets/docs/08-上游v3.2.1-修复指南.md` 同步。
 
 **v1.4.8 变更（同步上游 v3.2.1：Gen2-only / V19 启用 GSP / PCIe 暂停清除 / 原始 VBIOS + “请不要关闭电脑”弹窗
 + SM 34/36 切换 + 驱动残留清理 + Gen3 常驻重试）**
@@ -169,7 +216,7 @@
     `%LOCALAPPDATA%\CMP40HX-Unlock\logs\startup-integrity.log`。
 - `src/main.py`：
   - 新增 `startup_integrity_gate()`：普通 GUI 启动前先做完整性检查；失败时弹出错误框（标题
-    “CMP40HX 显示解锁工具 · 启动失败”），列出缺失组件与日志路径，并给出兜底指引：
+    “小小怪40HX一键解锁工具 · 启动失败”），列出缺失组件与日志路径，并给出兜底指引：
     关闭杀毒软件 / 将程序目录、`C:\ProgramData\40HXUnlock`、`C:\ProgramData\CMP40HX-Unlock` 加入排除；
     重新解压完整 zip（必须保留同级 `assets`）；从 Defender“保护历史记录”还原 / 允许；向微软提交误报；
     确认后进程以退出码 2 退出。环境变量 `CMP40HX_INTEGRITY_NO_DIALOG=1` 可禁用弹窗（自动化测试用）。
@@ -193,7 +240,7 @@
 **v1.4.3 变更（界面精简：移除“1 · 准备 EFI / VBIOS”页）**
 - `src/app.py`：
   - 删除第 1 页“1 · 准备 EFI / VBIOS”整页（原 ① 原始 VBIOS、② 生成补丁 VBIOS、③ UEFI 解锁程序及源码构建入口）；
-  - 界面改为 3 个标签页：**1 · 写入并试跑 / 2 · 验证与文档 / 3 · 关于作者**；
+  - 界面改为 3 个标签页：**1 · 一键运行 / 2 · 验证与文档 / 3 · 关于作者**；
   - 一键流程、部署与回滚固定使用内置官方 v3.2.0 FULL EFI 与内置原版 V19，无需界面选择 EFI 或准备 VBIOS；
   - 清理 `efi_path` / `efi_builtin` / `src_dir` 等界面状态与 `config.json` 写入（旧配置中的这些键自动忽略）；
   - `_refresh_devid_hint()` 固定提示“EFI：内置官方 v3.2.0 FULL（支持 DEVID）”。
@@ -378,20 +425,20 @@ CMP40HX-Tool/
 ## 界面功能
 
 > 顶部标题栏（深色）：左侧为标题，右侧为设备徽标与“风险说明”（`btn_risk`）；“↑ 回到顶部”“关于作者”快捷按钮已于 v1.4.7 删除；
-> 3 个标签页：**1 · 写入并试跑 / 2 · 验证与文档 / 3 · 关于作者**；
-> 状态栏显示 `v1.4.8 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.1 FULL EFI`。
+> 3 个标签页：**1 · 一键运行 / 2 · 验证与文档 / 3 · 关于作者**；
+> 状态栏显示 `v1.4.9 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.1 FULL EFI`。
 
 1. **启动风险弹窗（每次启动）**：提示操作风险（注册表 / ESP / UEFI 启动项 / 电源与 PCIe 设置；
    需备份 ESP、准备核显/远程桌面/恢复 U 盘、关闭 Secure Boot）与接口点不亮原因（氧化锈死、积灰、
    接触不良、线材/转接头、EDID、睡眠 S3 等），点“我已知晓，继续”进入。
    - **启动模式选择（v1.4.7）**：风险弹窗关闭后，若没有可用的官方驱动包，弹出“选择本次运行模式”窗口
      （`_startup_mode_dialog`）：`2070 / 2060S 模式（方案 A）` / `保持原生 1F0B（方案 B）` / `稍后再说`。
-     选方案 A 且仍无驱动包时，`messagebox.askyesno` 询问是否自动下载 NVIDIA 官方驱动（621.40，约 1.0 GB）；
-     选“是”弹出下载窗口（`_start_driver_download`）：进度条 + “已下载 xx / xx MB（xx%） · 速度 xx MB/s · 剩余 xx”，
-     支持随时“取消下载”（清理 `.part`）；下载完成自动识别驱动包并写入日志。
+     选方案 A 且仍无驱动包时，`messagebox.askyesno` 询问是否自动下载 NVIDIA 官方最新驱动（约 1.0 GB；下载前先查询官网最新版链接）；
+     选“是”弹出下载窗口（`_start_driver_download`）：先显示“正在查询 NVIDIA 官方最新驱动链接…”→“已找到官方最新版：621.47 · 发布日期”，
+     再显示进度条 + “已下载 xx / xx MB（xx%） · 速度 xx MB/s · 剩余 xx”，支持随时“取消下载”（清理 `.part`）；下载完成自动识别驱动包并写入日志。
 2. **浅色扁平界面 + 环境检测（只读）**：管理员 / 固件 / Secure Boot / 设备 `1F0B` `1F07` `1F06`
    在位与驱动绑定 / 显示类键 / 电源与 ASPM / Gen3 登录任务等；`--gui-selftest` 校验控件与默认值。
-3. **1 · 写入并试跑**：
+3. **1 · 一键运行**：
    - 顶部为自动“一键安装 / 修复”卡片；其下以“手 动 安 装”分隔标题 + 浅黄提示条（`lbl_manual_sep`：
      “无特殊情况不需要手动安装”）与手动操作区（注册表覆盖 / 部署与启动项 / 常用调优）隔开；
      手动区卡片标题不再带 ④⑤⑥ 编号（v1.4.8）。
@@ -402,13 +449,14 @@ CMP40HX-Tool/
      - **2070 / 2060S 模式**（`devid_swap`）默认勾选；单选 **驱动路线**（`driver_route`）：**方案 A · 切官方驱动（2070 / 2060S）**（默认） /
        **方案 B · 保留现有魔改驱动（1F0B）**；方案 A 可填驱动安装包路径（“选择…”→`_pick_driver`），
        `lbl_driver` 实时提示：找到时“方案 A 驱动包已就绪：…”，找不到时黄色提示
-       “方案 A 需要 NVIDIA 官方驱动安装包（621.40 或 621.47）：启动时会询问是否自动下载，也可手动放入。”+ 路径；
-     - 右侧按钮：`▶ 一键执行（含永久解锁）`、`清除所有改动`（`btn_clear_all`，调用 `reset_all.run_reset()`
+       “方案 A 需要 NVIDIA 官方驱动安装包（Win10/11 64bit DCH WHQL，621.40 及以上）：启动时会询问是否自动下载，也可手动放入。”+ 路径；
+     - 右侧按钮（从上到下）：`▶ 一键执行（含永久解锁）`、`清除所有改动`（`btn_clear_all`，调用 `reset_all.run_reset()`
        执行完整重置，等同独立 `CMP40HX_Reset_All.exe`；确认弹窗列出清除范围，完成后提示备份位置并需手动重启）、
-       `回滚全部改动`；
+       `回滚全部改动`、`卸载显卡驱动`（`btn_uninstall_driver`，v1.4.9 从手动区移到这里）；
      - 启动（风险弹窗关闭后）、勾选 2070 模式、选方案 A、一键执行时若缺驱动包都会弹窗提醒；确认弹窗列出 `oneclick_plan()` 全部步骤；
        完成后按 `needs_reboot` 询问是否 `shutdown /r /t 15` 重启（`state.resume_task_registered` 时由
-       `40HX OneClick Resume` 自动续跑）；自动重启前弹出置顶提示 **“请不要关闭电脑”**。
+       `40HX OneClick Resume` 自动续跑）；第一次重启不弹提示（用户刚在确认弹窗里确认重启）；重启后自动续跑/驱动安装与
+       第 2 次重启用“请不要关闭电脑”动画步骤弹窗（v1.4.9 起；流动进度条 + 当前步骤，不显示百分比数字）。
    - 一键流程（`core.oneclick_run`，返回 `ok/route/needs_reboot/stage/deferred/installer/state/result/display_enabled`）：
      固定运行目录 `C:\ProgramData\40HXUnlock\install`（复制后本工具可移动/删除）→ 电源快照 →
      `40HXInstaller.exe -y -silent -lang zh` 部署官方 FULL EFI 并注册置顶 `40HX Unlock` →
@@ -419,7 +467,10 @@ CMP40HX-Tool/
      （可选 `-display-enable-swap-gsp`）→ 恒频补丁（勾选时）→
      `REBAR.CFG=0`（清理旧 `GEN3.CFG`）→ 电源保护 → `40HX OneClick Resume` 任务 →
      重启前 `verify_all(pre_reboot=True)`；任一步失败自动 `rollback_all()`。
-     静默安装 NVIDIA 官方驱动期间弹出置顶提示 **“请不要关闭电脑”**（安装完成自动关闭）。
+     v1.4.9 起第二阶段续跑（`_resume_driver`）自驱动安装开始即弹出动画步骤弹窗 **“请不要关闭电脑”**
+     （进度条上方显示 4 步当前步骤，流动光带不显示数字；第 2 次重启时填满并保留 18 秒自动关闭）；
+     `_resume_final` 校验完成后弹出 **安装结果弹窗** 逐项显示各部分是否修改成功，并在桌面保留
+     `40HX安装日志-日期-时间.log`。
    - **预演（只读，命令行保留）**：界面不再提供预演按钮；命令行 `--dry-run` 与 `core.dry_run()` 仍保留：
      输出检查项（ok/warn/fail/skip）、将执行命令与计划，`wrote=False`；不写注册表 / ESP / 电源 / 任务，
      非管理员也可运行；等价于 `--dry-run B`。
@@ -528,21 +579,26 @@ release\CMP40HX_DisplayUnlock_Tool.exe --gui-selftest 3 st.txt :: 打包后界�
 
 `--gui-selftest <秒> <输出文件> [标签页索引0-3]`。
 
-v1.4.8 自检项（共 26 项）：`t_assets`（v321 共 22 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
+v1.4.9 自检项（共 28 项）：`t_assets`（v321 共 22 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
 `t_efi_validation`（v3.2.1 FULL 官方特征、兼容 v3.2.0、拒绝 ZERO/ARM64/非 EFI）、`t_installer_kind`
 （v3.2.1 新参数 / v3.2.0 / v3.1.5 / v3.1.0 / legacy 识别与内置安装器哈希）、`t_stripe_fix`（恒频补丁
 SHA `3f943584…`、幂等、Undo 逐字节还原、篡改拒绝）、`t_dry_run_plan`（B/A 计划与命令、`_norm_opts`、
 `wrote=False`）、`t_verify_schema`（三级校验 schema / items / lines / counts）、`t_default_choices`
 （默认 v321 / 恒频 / 续跑 / 2070 模式方案 A；顶栏无 `btn_top` / `btn_header_author`）、`t_startup_integrity`
 （内嵌 6 组件 + 验证脚本 ok）、`t_resource_path_embedded`（冻结后只读 `_MEIPASS`，exe 同级旧 `assets/`
-不被读取，缺失文件也不回退外部）、`t_driver_download`（本地 HTTP 模拟驱动包：镜像列表 / 进度与速度回调 /
+不被读取，缺失文件也不回退外部）、`t_driver_lookup`（官方最新驱动接口解析：选 621.47、忽略非官方域名、us/intl/cn 镜像、
+失败回退内置镜像、环境变量禁用开关）、`t_driver_download`（本地 HTTP 模拟驱动包：镜像列表 / 进度与速度回调 /
 复用 / 取消清理 `.part` / 全失败报错）、`t_driver_download_dir`（下载目录为系统“下载”文件夹；Downloads
-只认 621.4x、忽略其它版本；复用逻辑）、`t_v321_features`（V19 0.04 变体映射、GSP profile、Gen2-only
+只认 ≥621.40 的 DCH WHQL 官方包、忽略其它版本；复用逻辑）、`t_v321_features`（V19 0.04 变体映射、GSP profile、Gen2-only
 计划与命令、`PCIE_SLOT_RE` / `pcie_pauses` / `resume_pcie`、`_gen3_target_met`、`popup_notice` /
 `_NoticePopup` 与“请不要关闭电脑”文案、app 新选项与按钮）、`t_sm_toggle`（自编译 SM EFI 校验与标记、
 `SM.CFG` 解析、34/36 SM 计划与 dry-run 项、驱动残留清理、Gen3 常驻重试脚本与 `-efi` 注入、app 选项接线）、
 `t_clear_all`（`reset_all` 模块函数 / `run_reset` 参数 / `TASK_NAMES`、界面无预演按钮且 `btn_clear_all` 与
-`_do_clear_all` / `_suppress_cfg_save` / `include_self=False` 接线、根目录脚本与 `reset_all` 共用实现）。
+`_do_clear_all` / `_suppress_cfg_save` / `include_self=False` 接线、根目录脚本与 `reset_all` 共用实现）、
+`t_driver_uninstall_progress`（中英文 `pnputil /enum-drivers` 解析与 NVIDIA 驱动包筛选、`uninstall_nvidia_driver`
+入口与 NVIDIA 服务常量、`_NoticePopup` 动画步骤/文本/延时关闭、结果清单 `result_report_rows` / `popup_result_report`、
+桌面安装日志写入与结束、第一次重启无提示框、第二次重启动画步骤弹窗、标签页“一键运行”、
+`btn_uninstall_driver` 移到右侧并与 `btn_clear_all` 同列）。
 
 只读检查 / 命令行打补丁（同样支持 NVGI(IFR) 整卡转储自动提取）：
 
@@ -599,8 +655,9 @@ CMP40HX_DisplayUnlock_Tool.exe --resume resume.txt
 - 本工具**不包含**任何 NVIDIA / ASUS 专有驱动文件；内置的官方 v3.2.1 组件（安装器 / 检查器 / 卸载器 /
   FULL EFI / V19 镜像 / 显示工具）版权归原作者所有，仅用于一键流程。来源清单与 SHA256 见
   `assets/vendor/README-来源.txt`。
-- **驱动自动下载**：方案 A 需要 NVIDIA 官方 621.40 / 621.47 驱动安装包。启动时可选自动下载（v1.4.7 起，
-  默认依次尝试美国站 / 国际站 / 国内镜像，自动校验大小与 `MZ` 头），下载保存到**系统“下载”文件夹**；
+- **驱动自动下载**：方案 A 需要 NVIDIA 官方驱动安装包（Win10/11 64bit DCH WHQL，621.40 及以上）。启动时可选自动下载
+  （v1.4.7 起；v1.4.9 起**先查 NVIDIA 官网最新版链接**，再按 美国站 / 国际站 / 国内镜像 尝试，自动校验大小与 `MZ` 头），
+  下载保存到**系统“下载”文件夹**；
   也可手动放到系统“下载”文件夹、`C:\ProgramData\40HXUnlock\driver\`（或程序目录的 `drivers\`），再点“选择…”或直接执行。
 - 部署目标：`\EFI\40HX\40HXUNLK.EFI` 与 `\EFI\Boot\bootx64.efi`（原文件备份
   `bootx64.efi.40hx.bak`），UEFI 启动项名称 `40HX Unlock`；旧版自建 EFI 启动项

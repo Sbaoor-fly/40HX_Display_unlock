@@ -1,4 +1,4 @@
-"""CMP40HX 显示解锁一键工具 —— 核心逻辑（与界面无关）。
+"""小小怪40HX一键解锁工具 —— 核心逻辑（与界面无关）。
 
 所有真正改动系统的动作都委托给 cat3399/cmp40hx-display-unlock 仓库中的
 官方 PoC 脚本（随工具一起打包于 assets/vendor/），本文件只负责：
@@ -22,6 +22,7 @@ import hashlib
 import importlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -33,8 +34,8 @@ import time
 import winreg
 from pathlib import Path
 
-APP_NAME = "CMP40HX 显示解锁一键工具"
-APP_VERSION = "1.4.8"
+APP_NAME = "小小怪40HX一键解锁工具"
+APP_VERSION = "1.4.9"
 REPO_URL = "https://github.com/cat3399/cmp40hx-display-unlock"
 UPSTREAM_URL = "https://github.com/Cyridd/cmpunlocker"
 COMMUNITY_PACKAGE = "40HX-Silent-Boot-v3.1.0"
@@ -163,6 +164,19 @@ def _default_work_dir() -> Path:
 
 WORK_DIR = _default_work_dir()
 BACKUP_DIR = WORK_DIR / "backups"
+
+# 任务栏 / 弹窗统一的应用标识（配合 assets/icon.ico 显示任务栏图标）
+APP_USER_MODEL_ID = "Sbaoor.40HXDisplayUnlock.Tool"
+
+
+def set_app_user_model_id() -> None:
+    """让任务栏把主窗口 / 提示弹窗归到同一个应用并使用我们的图标。"""
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            ctypes.c_wchar_p(APP_USER_MODEL_ID)
+        )
+    except Exception:
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -1166,7 +1180,7 @@ def installer_devid_problem(kind: dict | None, live_dev: str | None) -> str | No
         f"40HXInstaller.exe 是“{note}”，只匹配原生 1F0B；DEVID 切换（dev_{dev}，RTX 2070 / 2060 SUPER 模式）后 "
         "-gen3 会报 “No NVIDIA CMP 40HX found via nvlddmkm RM escapes”，PCIe 链路停在 Gen1（GPU-Z 显示 1.1）。"
         "请改用支持 DEVID 的官方安装器（v3.1.5 及以上；本工具已内置 v3.2.1，"
-        "清空“1 · 写入并试跑”页“常用调优”区的安装器栏并重新“应用 Gen3 优化”即可自动部署内置版）。"
+        "清空“1 · 一键运行”页“常用调优”区的安装器栏并重新“应用 Gen3 优化”即可自动部署内置版）。"
     )
 
 
@@ -3100,19 +3114,75 @@ def open_path(path: Path) -> None:
 
 
 class _NoticePopup:
-    """置顶提示窗（独立线程 + tkinter；可由调用方随时关闭）。"""
+    """置顶提示窗（独立线程 + tkinter；支持步骤 / 流动动画进度条 / 结果清单 / 自动关闭）。
 
-    def __init__(self, title: str, text: str, seconds: int = 0, icon: str = "info"):
+    - progress 非 None 时显示“流动光带”动画进度条（不显示百分比数字，避免长时间停在
+      同一数字被误认为卡死）；进度值只用于判断是否已完成（>=100 时显示满条）。
+    - step 显示在进度条上方（当前步骤）；text 为下方说明文字。
+    - items 非 None 时显示结果清单（每项 title / level / detail），用于安装完成后的
+      各部分检查结果弹窗。
+    """
+
+    _PALETTES = {
+        "warn": ("#b45309", "#fef3c7", "⚠", "#fde68a", "#f59e0b", "#b45309"),
+        "info": ("#1d4ed8", "#dbeafe", "ℹ", "#bfdbfe", "#60a5fa", "#1d4ed8"),
+        "ok": ("#15803d", "#dcfce7", "✔", "#bbf7d0", "#4ade80", "#15803d"),
+        "err": ("#b91c1c", "#fee2e2", "✖", "#fecaca", "#f87171", "#b91c1c"),
+    }
+
+    def __init__(self, title: str, text: str, seconds: int = 0, icon: str = "info",
+                 progress: int | None = None, daemon: bool = True,
+                 step: str | None = None, items: list | None = None,
+                 width: int = 600, button_text: str = "我知道了"):
         self.title = title
         self.text = text
         self.seconds = int(seconds or 0)
-        self.icon = icon
+        self.icon = icon if icon in self._PALETTES else "info"
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.closed = False
+        self._daemon = bool(daemon)
+        self._lock = threading.Lock()
+        self._progress = None if progress is None else self._clamp(progress)
+        self.step = str(step or "")
+        self.items = list(items) if items else None
+        self.button_text = str(button_text or "我知道了")
+        self.width = max(480, int(width or 600))
+        # seconds>0 时创建即开始自动关闭倒计时；也可用 set_close_after() 稍后指定
+        self._close_at = (time.time() + self.seconds) if self.seconds > 0 else None
+
+    @staticmethod
+    def _clamp(value) -> int:
+        try:
+            return max(0, min(100, int(round(float(value)))))
+        except Exception:
+            return 0
+
+    @property
+    def progress(self):
+        with self._lock:
+            return self._progress
+
+    def set_progress(self, percent=None, text: str | None = None, title: str | None = None,
+                     step: str | None = None) -> None:
+        """线程安全地更新进度值 / 当前步骤 / 说明文字 / 标题；界面线程下一次轮询时刷新。"""
+        with self._lock:
+            if percent is not None:
+                self._progress = self._clamp(percent)
+            if text is not None:
+                self.text = str(text)
+            if title is not None:
+                self.title = str(title)
+            if step is not None:
+                self.step = str(step)
+
+    def set_close_after(self, seconds: float | None) -> None:
+        """设置多少秒后自动关闭；None 取消自动关闭。"""
+        with self._lock:
+            self._close_at = None if seconds is None else (time.time() + max(0.0, float(seconds)))
 
     def start(self) -> "_NoticePopup":
-        self._thread = threading.Thread(target=self._run, daemon=True, name="40hx-notice")
+        self._thread = threading.Thread(target=self._run, daemon=self._daemon, name="40hx-notice")
         self._thread.start()
         return self
 
@@ -3122,86 +3192,378 @@ class _NoticePopup:
 
     def _fallback_messagebox(self) -> None:
         try:
+            with self._lock:
+                title, text, secs = self.title, self.text, self.seconds
+                items = list(self.items or [])
+            if items:
+                tag = {"ok": "[成功]", "warn": "[提醒]", "fail": "[未通过]", "skip": "[跳过]"}
+                text = text + "\n\n" + "\n".join(
+                    f"{tag.get(str(it.get('level')), '[?]')} {it.get('title', '')}"
+                    + (f"：{it.get('detail')}" if it.get("detail") else "") for it in items
+                )
             flags = 0x00040000 | 0x00010000 | 0x00001000 | 0x00000001  # TOPMOST|SETFOREGROUND|SYSTEM_FOREGROUND|OK
             flags |= 0x30 if self.icon == "warn" else 0x40  # ICONWARNING / ICONINFORMATION
             u32 = ctypes.windll.user32
             fn = getattr(u32, "MessageBoxTimeoutW", None)
+            # 无倒计时（如进度弹窗）时回退框最多显示 30 秒，避免阻塞/拖住进程退出
+            timeout_s = secs if secs > 0 else 30
             if fn is not None:
-                fn(0, self.text, self.title, flags, max(3, self.seconds or 10) * 1000, 0)
+                fn(0, text, title, flags, max(3, timeout_s) * 1000, 0)
             else:
-                u32.MessageBoxW(0, self.text, self.title, flags)
+                u32.MessageBoxW(0, text, title, flags)
         except Exception:
             pass
 
-    def _run(self) -> None:
+    @staticmethod
+    def _apply_window_icon(root, tk) -> None:
+        """标题栏左上角 + 任务栏图标统一使用 assets/icon.ico（失败再退回 icon.png）。"""
         try:
-            import tkinter as tk
+            set_app_user_model_id()
+        except Exception:
+            pass
+        try:
+            ico = resource_path("assets/icon.ico")
+            if ico.is_file():
+                root.iconbitmap(default=str(ico))
+                return
+        except Exception:
+            pass
+        try:
+            png = resource_path("assets/icon.png")
+            if png.is_file():
+                img = tk.PhotoImage(file=str(png))
+                root.iconphoto(True, img)
+                root._cmp_icon_ref = img  # 挂在 root 上（同一线程对象）保持引用
+        except Exception:
+            pass
 
-            bg = "#fff7e6" if self.icon == "warn" else "#eef6ff"
-            fg_head = "#b45309" if self.icon == "warn" else "#1e3a8a"
-            head = {"warn": "⚠ ", "ok": "✔ ", "info": "ℹ "}.get(self.icon, "")
-            root = tk.Tk()
+    def _run_ui(self) -> None:
+        import tkinter as tk
+
+        self._apply_window_icon_prepare()
+        with self._lock:
+            icon = self.icon
+            progress = self._progress
+            step = self.step
+            items = list(self.items) if self.items else None
+            button_text = self.button_text
+        accent, soft, glyph, band1, band2, band3 = self._PALETTES.get(icon, self._PALETTES["info"])
+        white = "#ffffff"
+        ink = "#0f172a"
+        muted = "#475569"
+        border = "#e2e8f0"
+
+        root = tk.Tk()
+        # 不要把 Tk root 挂到 self 上：否则会被别的线程（主线程 / GC）回收，触发
+        # Tcl_AsyncDelete: async handler deleted by the wrong thread 崩溃。root 只在弹窗线程内使用并销毁。
+        self._apply_window_icon(root, tk)
+        with self._lock:
             root.title(self.title)
-            root.configure(bg=bg)
-            root.resizable(False, False)
-            try:
-                root.attributes("-topmost", True)
-            except Exception:
-                pass
-            frm = tk.Frame(root, bg=bg, padx=26, pady=20)
-            frm.pack(fill="both", expand=True)
-            tk.Label(frm, text=head + self.title, font=("Microsoft YaHei UI", 14, "bold"),
-                     bg=bg, fg=fg_head).pack(anchor="w")
-            tk.Label(frm, text=self.text, font=("Microsoft YaHei UI", 11), justify="left",
-                     bg=bg, fg="#111827", wraplength=440).pack(anchor="w", pady=(10, 14))
-            tk.Button(frm, text="我知道了", font=("Microsoft YaHei UI", 10), width=12,
-                      command=self.close).pack(anchor="e")
-            root.update_idletasks()
-            w = max(int(root.winfo_reqwidth()), 420)
-            h = int(root.winfo_reqheight())
-            try:
-                sw = int(root.winfo_screenwidth())
-                sh = int(root.winfo_screenheight())
-                root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(30, (sh - h) // 2 - 80)}")
-            except Exception:
-                pass
-            try:
-                root.lift()
-                root.focus_force()
-            except Exception:
-                pass
+        root.configure(bg=white)
+        root.resizable(False, False)
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        tk.Frame(root, bg=accent, height=5).pack(fill="x")
+        frm = tk.Frame(root, bg=white, padx=28, pady=22)
+        frm.pack(fill="both", expand=True)
+        wrap_w = max(380, self.width - 110)
 
-            def _poll() -> None:
-                if self._stop.is_set() or self.closed:
+        head = tk.Frame(frm, bg=white)
+        head.pack(fill="x")
+        badge = tk.Canvas(head, width=44, height=44, bg=white, highlightthickness=0, bd=0)
+        badge.pack(side="left")
+        badge.create_oval(2, 2, 42, 42, fill=soft, outline="")
+        badge.create_text(22, 21, text=glyph, fill=accent, font=("Microsoft YaHei UI", 17, "bold"))
+        lbl_head = tk.Label(head, text=self.title, font=("Microsoft YaHei UI", 15, "bold"),
+                            bg=white, fg=ink, justify="left", anchor="w",
+                            wraplength=max(320, wrap_w - 64))
+        lbl_head.pack(side="left", padx=(12, 0), fill="x", expand=True)
+
+        lbl_step = None
+        lbl_text = None
+        cv = None
+        anim_items: list = []
+        fill_line = None
+        bar_w = max(420, self.width - 96)
+        bar_h = 20
+        x0 = x1 = y = 0
+
+        def _build_rows(parent, rows) -> None:
+            styles = {
+                "ok": ("✔", "#15803d", "#dcfce7", "成功"),
+                "warn": ("▲", "#b45309", "#fde68a", "提醒"),
+                "fail": ("✖", "#b91c1c", "#fee2e2", "未通过"),
+                "skip": ("–", "#64748b", "#e2e8f0", "跳过"),
+            }
+            for it in rows:
+                lv = str(it.get("level") or "skip").lower()
+                g, fg, badge_bg, label = styles.get(lv, styles["skip"])
+                outer = tk.Frame(parent, bg="#f8fafc", highlightthickness=1, highlightbackground=border)
+                outer.pack(fill="x", pady=(0, 5))
+                line = tk.Frame(outer, bg="#f8fafc")
+                line.pack(fill="x", padx=10, pady=5)
+                tk.Label(line, text=label, font=("Microsoft YaHei UI", 9, "bold"), bg=badge_bg, fg=fg,
+                         padx=8, pady=1).pack(side="right")
+                tk.Label(line, text=g, font=("Microsoft YaHei UI", 12, "bold"), bg="#f8fafc", fg=fg,
+                         width=2).pack(side="left")
+                tk.Label(line, text=str(it.get("title") or ""), font=("Microsoft YaHei UI", 10, "bold"),
+                         bg="#f8fafc", fg=ink, anchor="w").pack(side="left", padx=(2, 8))
+                detail = str(it.get("detail") or "").strip()
+                if detail and lv in ("warn", "fail"):
+                    if len(detail) > 160:
+                        detail = detail[:157] + "…"
+                    tk.Label(outer, text=detail, font=("Microsoft YaHei UI", 9), bg="#f8fafc", fg=muted,
+                             justify="left", anchor="w", wraplength=wrap_w - 24).pack(
+                        fill="x", padx=(34, 10), pady=(0, 7))
+
+        if items is not None:
+            lbl_text = tk.Label(frm, text=self.text, font=("Microsoft YaHei UI", 11), justify="left",
+                                bg=white, fg=muted, wraplength=wrap_w, anchor="w")
+            lbl_text.pack(fill="x", anchor="w", pady=(14, 12))
+            rows_box = tk.Frame(frm, bg=white)
+            rows_box.pack(fill="x", pady=(0, 8))
+            _build_rows(rows_box, items)
+        else:
+            if progress is not None:
+                lbl_step = tk.Label(frm, text=step or "正在处理……",
+                                    font=("Microsoft YaHei UI", 11, "bold"), bg=white, fg=accent,
+                                    justify="left", anchor="w", wraplength=wrap_w)
+                lbl_step.pack(fill="x", anchor="w", pady=(16, 9))
+                cv = tk.Canvas(frm, width=bar_w, height=bar_h, bg=white, highlightthickness=0, bd=0)
+                cv.pack(fill="x", anchor="w", pady=(0, 12))
+                y = bar_h // 2
+                x0, x1 = bar_h // 2, bar_w - bar_h // 2
+                cv.create_line(x0, y, x1, y, width=bar_h - 6, capstyle=tk.ROUND, fill="#e2e8f0")
+                fill_line = cv.create_line(x0, y, x1, y, width=bar_h - 6, capstyle=tk.ROUND,
+                                           fill=band3, state="hidden")
+                anim_items = [
+                    cv.create_line(x0, y, x0 + 8, y, width=bar_h - 6, capstyle=tk.ROUND, fill=band1),
+                    cv.create_line(x0, y, x0 + 8, y, width=bar_h - 6, capstyle=tk.ROUND, fill=band2),
+                    cv.create_line(x0, y, x0 + 8, y, width=bar_h - 6, capstyle=tk.ROUND, fill=band3),
+                ]
+            lbl_text = tk.Label(frm, text=self.text, font=("Microsoft YaHei UI", 11), justify="left",
+                                bg=white, fg=muted, wraplength=wrap_w, anchor="w")
+            lbl_text.pack(fill="x", anchor="w", pady=(12, 16) if progress is not None else (14, 18))
+
+        foot = tk.Frame(frm, bg=white)
+        foot.pack(fill="x")
+        tk.Button(foot, text=button_text, command=self.close, font=("Microsoft YaHei UI", 10, "bold"),
+                  bg=accent, fg="#ffffff", activebackground=accent,
+                  activeforeground="#ffffff", relief="flat", bd=0, padx=22, pady=7,
+                  cursor="hand2", highlightthickness=0).pack(side="right")
+
+        root.update_idletasks()
+        w = max(int(root.winfo_reqwidth()), self.width)
+        h = int(root.winfo_reqheight())
+        try:
+            sw = int(root.winfo_screenwidth())
+            sh = int(root.winfo_screenheight())
+            root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(24, (sh - h) // 2 - 40)}")
+        except Exception:
+            pass
+        try:
+            root.lift()
+            root.focus_force()
+        except Exception:
+            pass
+
+        anim_start = [time.time()]
+
+        def _draw_bar(pct) -> None:
+            if cv is None or fill_line is None:
+                return
+            pct_v = 0 if pct is None else max(0, min(100, int(pct)))
+            done = pct_v >= 100
+            cv._cmp_done = done
+            if done:
+                for item in anim_items:
+                    cv.itemconfigure(item, state="hidden")
+                cv.itemconfigure(fill_line, state="normal")
+            else:
+                cv.itemconfigure(fill_line, state="hidden")
+                for item in anim_items:
+                    cv.itemconfigure(item, state="normal")
+
+        def _anim_tick() -> None:
+            if cv is None or getattr(cv, "_cmp_done", False):
+                return
+            now = time.time() - anim_start[0]
+            period = 2.2
+            pos = (math.sin(now * 2.0 * math.pi / period) + 1.0) / 2.0  # 0..1 平滑往返
+            total = (x1 - x0)
+            band_len = min(170.0, max(70.0, total * 0.42))
+            start = x0 + max(0.0, total - band_len) * pos
+            b1 = band_len
+            b2 = band_len * 0.56
+            b3 = band_len * 0.24
+            o2 = (b1 - b2) / 2.0
+            o3 = (b1 - b3) / 2.0
+            coords = (
+                (anim_items[0], start, y, start + b1, y),
+                (anim_items[1], start + o2, y, start + o2 + b2, y),
+                (anim_items[2], start + o3, y, start + o3 + b3, y),
+            )
+            for item, ax, ay, bx, by in coords:
+                cv.coords(item, ax, ay, bx, by)
+
+        _draw_bar(progress)
+        state = {"text": self.text, "title": self.title, "step": self.step, "progress": progress}
+
+        def _poll() -> None:
+            if self._stop.is_set() or self.closed:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                return
+            try:
+                with self._lock:
+                    txt, title, prog, stp, close_at = (
+                        self.text, self.title, self._progress, self.step, self._close_at)
+                if txt != state["text"] and lbl_text is not None:
+                    lbl_text.configure(text=txt)
+                    state["text"] = txt
+                if title != state["title"]:
+                    root.title(title)
+                    lbl_head.configure(text=title)
+                    state["title"] = title
+                if lbl_step is not None and stp != state["step"]:
+                    lbl_step.configure(text=stp or "正在处理……")
+                    state["step"] = stp
+                if prog is not None and prog != state["progress"]:
+                    _draw_bar(prog)
+                    state["progress"] = prog
+                if close_at is not None and time.time() >= close_at:
+                    self.close()
                     try:
                         root.destroy()
                     except Exception:
                         pass
                     return
-                try:
-                    root.after(150, _poll)
-                except Exception:
-                    pass
+                _anim_tick()
+            except Exception:
+                pass
+            try:
+                root.after(33, _poll)
+            except Exception:
+                pass
 
-            root.after(150, _poll)
-            if self.seconds > 0:
-                root.after(self.seconds * 1000, self.close)
-            root.mainloop()
+        root.after(33, _poll)
+        root.mainloop()
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+    def _apply_window_icon_prepare(self) -> None:
+        try:
+            set_app_user_model_id()
+        except Exception:
+            pass
+
+    def _run(self) -> None:
+        try:
+            self._run_ui()
         except Exception:
             if not self.closed:
                 self._fallback_messagebox()
+        finally:
+            # 在弹窗线程内回收 Tk 引用环（root <-> _poll 闭包）；否则主线程 GC 回收 root 时
+            # 会触发 Tcl_AsyncDelete: async handler deleted by the wrong thread 导致进程崩溃
+            try:
+                import gc
+                gc.collect()
+            except Exception:
+                pass
 
 
-def popup_notice(title: str, text: str, seconds: int = 0, icon: str = "info"):
+def popup_notice(title: str, text: str, seconds: int = 0, icon: str = "info",
+                 progress: int | None = None, daemon: bool = True,
+                 step: str | None = None, items: list | None = None,
+                 width: int = 600, button_text: str = "我知道了"):
     """在用户桌面弹出置顶提示窗（不阻塞调用方；seconds>0 时自动关闭）。
 
-    返回句柄对象（调用 .close() 可立即关闭）；创建失败时回退到系统 MessageBox，
-    极端情况下返回 None，不影响主流程。
+    progress 非 None 时显示流动动画进度条（不显示百分比数字）；step 为进度条上方当前步骤文本；
+    items 非 None 时显示结果清单（[{'title','level','detail'}]，用于安装结果弹窗）。
+    daemon=False 时该线程会拖住进程直到弹窗关闭（供 --resume 后台进程在重启前持续显示进度）。
+    返回句柄对象（调用 .close() 可立即关闭；可用 set_progress(percent, text, step, title) 更新）；
+    创建失败时回退到系统 MessageBox，极端情况下返回 None，不影响主流程。
     """
+    if os.environ.get("CMP40HX_NO_POPUP") == "1":
+        return None
     try:
-        return _NoticePopup(title, text, seconds=seconds, icon=icon).start()
+        return _NoticePopup(title, text, seconds=seconds, icon=icon,
+                            progress=progress, daemon=daemon, step=step, items=items,
+                            width=width, button_text=button_text).start()
     except Exception:
         return None
+
+
+RESULT_GROUP_DEFS = (
+    ("efi", "解锁固件与启动项",
+     ("efi_deployed", "boot_entry", "cfg_sm", "cfg_devid", "cfg_rebar", "cfg_display",
+      "efi_log", "efi_backup", "esp")),
+    ("device", "显卡与官方驱动", ("device_live",)),
+    ("display", "显示解锁配置", ("display_registry", "display")),
+    ("compute", "算力解锁", ("compute",)),
+    ("pcie", "PCIe 链路与任务", ("pcie", "registry_link", "task_gen3", "pcie_pause")),
+    ("power", "电源保护设置", ("power",)),
+    ("runtime", "内置文件与运行目录", ("pkg_core", "runtime_copy")),
+)
+
+
+def result_report_rows(res: dict) -> list[dict]:
+    """把 verify_all 结果按“部分”汇总为结果弹窗清单（成功 / 提醒 / 未通过 / 跳过）。"""
+    items = list(res.get("items") or [])
+    used: set = set()
+    rank = {"skip": 0, "ok": 1, "warn": 2, "fail": 3}
+
+    def _lv(rows: list) -> tuple:
+        lv = max((str(x.get("level") or "skip") for x in rows), key=lambda s: rank.get(s, 0))
+        detail = ""
+        if lv in ("fail", "warn"):
+            bad = [x for x in rows if x.get("level") == lv]
+            detail = "；".join(f"{x.get('title')}: {x.get('detail')}" for x in bad[:2])
+        return lv, detail
+
+    rows: list[dict] = []
+    for _gid, title, ids in RESULT_GROUP_DEFS:
+        got = [x for x in items if x.get("id") in ids]
+        if not got:
+            continue
+        used.update(x.get("id") for x in got)
+        lv, detail = _lv(got)
+        rows.append({"title": title, "level": lv, "detail": detail})
+    rest = [x for x in items if x.get("id") not in used]
+    if rest:
+        lv, detail = _lv(rest)
+        rows.append({"title": "其他检查", "level": lv, "detail": detail})
+    return rows
+
+
+def popup_result_report(res: dict, log=None) -> "_NoticePopup | None":
+    """第二次重启进入桌面后校验完成时弹出：逐项显示各部分是否修改成功。"""
+    if os.environ.get("CMP40HX_NO_POPUP") == "1":
+        return None
+    rows = result_report_rows(res)
+    counts = res.get("counts") or {}
+    passed = bool(res.get("passed"))
+    nf = int(counts.get("fail", 0) or 0)
+    nw = int(counts.get("warn", 0) or 0)
+    if passed and not nw:
+        title, icon = "安装完成 · 全部修改成功", "ok"
+        text = "以下各部分均已生效（重启后自动校验通过）。"
+    elif passed:
+        title, icon = "安装完成 · 各部分已生效", "warn"
+        text = f"核心部分全部成功，另有 {nw} 项提醒（详见下方及桌面安装日志）。"
+    else:
+        title, icon = f"安装结果 · {nf} 项未通过", "err"
+        text = "标红的项目未通过，请查看详情并按建议处理，或重新运行“一键执行”。"
+    _log(log, f"在桌面弹出安装结果：{title}（成功 {counts.get('ok', 0)} / 提醒 {nw} / 未通过 {nf}）")
+    return popup_notice(title, text, icon=icon, items=rows, width=620,
+                        daemon=False, seconds=300, button_text="关闭")
 
 
 def shutdown_restart(delay_seconds: int = 5, notice: str | None = None, notice_title: str = "请不要关闭电脑") -> None:
@@ -3220,7 +3582,7 @@ def shutdown_restart(delay_seconds: int = 5, notice: str | None = None, notice_t
 # 说明：以下定义在运行时覆盖本文件前部的旧版同名实现，保留旧常量与旧解析器
 #       以兼容自检；新逻辑全部使用官方 40HXInstaller v3.2.1。
 # =========================================================================== #
-APP_VERSION = "1.4.8"
+APP_VERSION = "1.4.9"
 
 V321_DIR_REL = "assets/vendor/v321"
 ESP_EFI_PATH = r"\EFI\40HX\40HXUNLK.EFI"
@@ -6263,10 +6625,11 @@ def driver_dir_hint() -> str:
 
 def driver_manual_hint() -> str:
     return (
-        "请下载 NVIDIA 官方驱动（621.40 或 621.47，支持 RTX 2070 / 2060 SUPER 的 WHQL 版本），\n"
+        "请下载 NVIDIA 官方驱动（Win10/11 64bit DCH WHQL，621.40 及以上；支持 RTX 2070 / 2060 SUPER），\n"
         f"  放到：系统“下载”文件夹（{user_downloads_dir()}）或 {OC_DRIVER_DIR}\\（程序目录的 drivers\\ 也可）\n"
-        f"  官方下载地址：{OFFICIAL_DRIVER_URL}\n"
-        "  也可以在启动时选择 2070 / 2060S 模式后让工具自动下载（保存到“下载”文件夹，实时显示速度）。"
+        "  官方驱动下载页：https://www.nvidia.cn/geforce/drivers/\n"
+        "  也可以在启动时选择 2070 / 2060S 模式后让工具自动下载：下载前会先查询 NVIDIA 官网的最新版链接，"
+        "查询不到时改用内置备用地址（保存到“下载”文件夹，实时显示速度）。"
     )
 
 
@@ -6284,7 +6647,7 @@ def _driver_package_ok(path) -> bool:
 
 
 # v1.4.7：NVIDIA 官方驱动自动下载（启动时 2070 / 2060S 模式可选）
-# 依次尝试：美国站 → 国际站 → 国内镜像站 → 621.47 备用版本
+# 内置备用镜像（先查官网最新版，查询失败时依次尝试：621.40 美国/国际/国内站 → 621.47 美国/国内站）
 OFFICIAL_DRIVER_MIRRORS: tuple[str, ...] = (
     OFFICIAL_DRIVER_URL,
     "https://international.download.nvidia.com/Windows/621.40/"
@@ -6298,13 +6661,186 @@ OFFICIAL_DRIVER_MIRRORS: tuple[str, ...] = (
 )
 
 
+# 下载前先查询 NVIDIA 官方“最新驱动”链接（官网驱动搜索使用同一接口；失败则回退内置镜像）
+NVIDIA_DRIVER_LOOKUP_ENDPOINTS: tuple[str, ...] = (
+    "https://gfwsl.geforce.cn/services_toolkit/services/com/nvidia/services/AjaxDriverService.php",
+    "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php",
+)
+# psid / pfid（NVIDIA 官网菜单数据：GeForce RTX 20 Series = 107；RTX 2070 = 880；RTX 2060 SUPER = 902）
+NVIDIA_DRIVER_LOOKUP_PRODUCTS: tuple[tuple[int, int, str], ...] = (
+    (107, 880, "GeForce RTX 2070"),
+    (107, 902, "GeForce RTX 2060 SUPER"),
+)
+NVIDIA_DRIVER_LOOKUP_OS: tuple[int, ...] = (135, 57)  # Windows 11 → Windows 10 64-bit
+MIN_DRIVER_VERSION: tuple[int, int] = (621, 40)
+DRIVER_LOOKUP_TTL = 6 * 3600
+DRIVER_LOOKUP_FAIL_TTL = 10 * 60
+_DRIVER_LOOKUP_LOCK = threading.Lock()
+_DRIVER_LOOKUP_CACHE: dict = {"key": "", "ts": 0.0, "data": None}
+
+
 class DriverDownloadCancelled(Exception):
     """用户取消 NVIDIA 驱动下载。"""
 
 
-def driver_download_mirrors() -> list[str]:
-    """可用的 NVIDIA 官方驱动下载地址（按优先级）。"""
-    return list(OFFICIAL_DRIVER_MIRRORS)
+def driver_version_tuple(text: str) -> tuple[int, int] | None:
+    """从版本号 / 文件名里提取 (主版本, 次版本)，例如 621.47 → (621, 47)。"""
+    m = re.search(r"(\d+)\.(\d+)", str(text or ""))
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)))
+
+
+def is_supported_driver_filename(name: str) -> bool:
+    """是否为受支持的 NVIDIA 官方桌面驱动安装包（Win10/11 64bit DCH WHQL，版本 ≥ 621.40）。"""
+    low = str(name or "").strip().lower()
+    if not low.endswith(".exe"):
+        return False
+    if not ("win10-win11-64bit" in low and "dch" in low and "whql" in low):
+        return False
+    ver = driver_version_tuple(low)
+    return bool(ver and ver >= MIN_DRIVER_VERSION)
+
+
+def _driver_mirror_variants(url: str) -> list[str]:
+    """同一文件在 NVIDIA 官方各下载站的地址（原地址 → 美国站 → 国际站 → 国内站）。"""
+    m = re.match(r"^https?://([^/]+)(/.+)$", str(url or ""))
+    if not m:
+        return []
+    path = m.group(2)
+    hosts = ("us.download.nvidia.com", "international.download.nvidia.com", "cn.download.nvidia.cn")
+    out: list[str] = []
+    for h in hosts:
+        u = f"https://{h}{path}"
+        if u not in out:
+            out.append(u)
+    first = str(url)
+    if first not in out:
+        out.insert(0, first)
+    return out
+
+
+def _lookup_latest_driver_uncached(log=None, timeout: int = 6) -> dict:
+    """向 NVIDIA 官方驱动查询接口请求最新版（不读缓存；整体限时，离线时快速回退）。"""
+    import urllib.parse
+    import urllib.request
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Referer": "https://www.nvidia.cn/geforce/drivers/",
+    }
+    env_url = str(os.environ.get("CMP40HX_DRIVER_LOOKUP_URL") or "").strip()
+    endpoints = [env_url] if env_url else list(NVIDIA_DRIVER_LOOKUP_ENDPOINTS)
+    combos = [
+        (ep, psid, pfid, product, os_id)
+        for ep in endpoints
+        for psid, pfid, product in NVIDIA_DRIVER_LOOKUP_PRODUCTS
+        for os_id in NVIDIA_DRIVER_LOOKUP_OS
+    ]
+    errors: list[str] = []
+    deadline = time.time() + max(6, min(20, int(timeout) * 3))
+    for endpoint, psid, pfid, product, os_id in combos:
+        if time.time() > deadline:
+            errors.append("查询超时，已停止继续尝试")
+            break
+        q = urllib.parse.urlencode({
+            "func": "DriverManualLookup", "psid": psid, "pfid": pfid, "osID": os_id,
+            "languageCode": 1033, "beta": 0, "isWHQL": 1, "dch": 1, "upCRD": 0,
+            "qnf": 0, "sort1": 0, "numberOfResults": 5,
+        })
+        sep = "&" if "?" in endpoint else "?"
+        try:
+            req = urllib.request.Request(endpoint + sep + q, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(2_000_000)
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{product} osID={os_id}: {type(exc).__name__}: {exc}")
+            continue
+        ids = data.get("IDS") if isinstance(data, dict) else None
+        if not isinstance(ids, list) or not ids:
+            errors.append(f"{product} osID={os_id}: 返回无驱动条目")
+            continue
+        best = None
+        for item in ids:
+            info = item.get("downloadInfo") if isinstance(item, dict) else None
+            if not isinstance(info, dict):
+                continue
+            url = str(info.get("DownloadURL") or "").strip()
+            host = urllib.parse.urlparse(url).netloc.lower()
+            fname = url.rsplit("/", 1)[-1].split("?")[0]
+            if not (
+                url.lower().startswith("https://")
+                and (host.endswith("download.nvidia.com") or host.endswith("download.nvidia.cn"))
+            ):
+                continue
+            if not is_supported_driver_filename(fname):
+                continue
+            vt = driver_version_tuple(str(info.get("Version") or "")) or driver_version_tuple(fname)
+            if not vt:
+                continue
+            if best is None or vt > best[0]:
+                best = (vt, str(info.get("Version") or "").strip() or f"{vt[0]}.{vt[1]}", fname, url, info)
+        if best is not None:
+            _vt, ver, fname, url, info = best
+            res = {
+                "ok": True,
+                "version": ver,
+                "filename": fname,
+                "url": url,
+                "mirrors": _driver_mirror_variants(url),
+                "release_date": str(info.get("ReleaseDateTime") or "").strip(),
+                "size": str(info.get("DownloadURLFileSize") or "").strip(),
+                "name": str(info.get("Name") or "").strip(),
+                "product": product,
+                "lookup": endpoint,
+            }
+            _log(
+                log,
+                f"NVIDIA 官方最新驱动：{ver}"
+                f"（{res['release_date'] or '日期未知'}，{res['size'] or '大小未知'}）→ {fname}",
+                "ok",
+            )
+            return res
+        errors.append(f"{product} osID={os_id}: 无符合 Win10/11 64bit DCH WHQL 的有效链接")
+    return {"ok": False, "error": "; ".join(errors[-3:]) or "查询失败", "mirrors": []}
+
+
+def nvidia_latest_driver(refresh: bool = False, log=None, timeout: int = 6) -> dict:
+    """查询 NVIDIA 官方最新版桌面驱动链接（带 6 小时缓存；离线/失败时 ok=False）。
+
+    设置环境变量 CMP40HX_DRIVER_LOOKUP_DISABLE=1 可完全禁用网络查询（改用内置备用地址）；
+    CMP40HX_DRIVER_LOOKUP_URL 可替换查询接口地址（自检用本地模拟服务器）。
+    """
+    if str(os.environ.get("CMP40HX_DRIVER_LOOKUP_DISABLE") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return {"ok": False, "error": "disabled by env", "mirrors": []}
+    now = time.time()
+    key = str(os.environ.get("CMP40HX_DRIVER_LOOKUP_URL") or "").strip()
+    with _DRIVER_LOOKUP_LOCK:
+        cached = dict(_DRIVER_LOOKUP_CACHE)
+    if not refresh and cached.get("key") == key and isinstance(cached.get("data"), dict):
+        ttl = DRIVER_LOOKUP_TTL if cached["data"].get("ok") else DRIVER_LOOKUP_FAIL_TTL
+        if now - float(cached.get("ts") or 0) < ttl:
+            return dict(cached["data"])
+    data = _lookup_latest_driver_uncached(log=log, timeout=timeout)
+    with _DRIVER_LOOKUP_LOCK:
+        _DRIVER_LOOKUP_CACHE.update({"key": key, "ts": now, "data": dict(data)})
+    return dict(data)
+
+
+def driver_download_mirrors(refresh: bool = False, log=None) -> list[str]:
+    """可用的 NVIDIA 官方驱动下载地址（按优先级）：先查官网最新版，再回退内置备用镜像。"""
+    info = nvidia_latest_driver(refresh=refresh, log=log)
+    urls: list[str] = []
+    for u in list(info.get("mirrors") or []) + list(OFFICIAL_DRIVER_MIRRORS):
+        if u and u not in urls:
+            urls.append(u)
+    return urls
 
 
 def user_downloads_dir() -> Path:
@@ -6361,6 +6897,145 @@ def user_downloads_dir() -> Path:
     return p
 
 
+def user_desktop_dir() -> Path:
+    """用户桌面目录（Known Folder: Desktop；环境变量 CMP40HX_DESKTOP_DIR 可覆盖，测试用）。"""
+    env = os.environ.get("CMP40HX_DESKTOP_DIR")
+    if env:
+        p = Path(env).expanduser()
+        with contextlib.suppress(OSError):
+            p.mkdir(parents=True, exist_ok=True)
+        return p
+    p = None
+    try:
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", ctypes.c_uint32),
+                ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        # FOLDERID_Desktop {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
+        g = _GUID(0xB4BFCC3A, 0xDB2C, 0x424C,
+                  (ctypes.c_ubyte * 8)(0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41))
+        pp = ctypes.c_wchar_p()
+        sh = ctypes.windll.shell32
+        sh.SHGetKnownFolderPath.argtypes = [
+            ctypes.POINTER(_GUID), ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)
+        ]
+        sh.SHGetKnownFolderPath.restype = ctypes.c_long
+        hr = sh.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(pp))
+        if hr == 0 and pp.value:
+            p = Path(pp.value)
+        with contextlib.suppress(Exception):
+            ctypes.windll.ole32.CoTaskMemFree(pp)
+    except Exception:
+        p = None
+    if p is None:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as k:
+                val, _ = winreg.QueryValueEx(k, "Desktop")
+            p = Path(os.path.expandvars(str(val)))
+        except Exception:
+            p = None
+    if p is None or not str(p):
+        p = Path.home() / "Desktop"
+    return p
+
+
+# 单次一键安装的桌面日志（初始阶段 + 重启后续跑写同一个文件）
+_INSTALL_LOG_PATH: Path | None = None
+_INSTALL_LOG_LOCK = threading.Lock()
+
+
+def desktop_install_log_path() -> Path:
+    """本次安装日志在桌面的路径（桌面不可写时退回工具日志目录）。"""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    name = f"40HX安装日志-{stamp}.log"
+    try:
+        d = user_desktop_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / name
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("")
+        return p
+    except Exception:
+        d = WORK_DIR / "logs"
+        d.mkdir(parents=True, exist_ok=True)
+        return d / name
+
+
+def install_log_path() -> Path | None:
+    return _INSTALL_LOG_PATH
+
+
+def begin_install_log(path=None) -> Path:
+    """开始记录一次安装的桌面日志（写入文件头），并设为当前日志。"""
+    global _INSTALL_LOG_PATH
+    p = Path(path) if path else desktop_install_log_path()
+    _INSTALL_LOG_PATH = p
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with _INSTALL_LOG_LOCK, open(p, "a", encoding="utf-8") as f:
+            f.write(f"================ CMP40HX 安装日志 v{APP_VERSION} ================\n")
+            f.write(f"开始时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            f.write(f"日志文件：{p}\n\n")
+    except Exception:
+        pass
+    return p
+
+
+def set_install_log(path, resume: bool = False) -> Path | None:
+    """把当前安装日志切到 path（供重启后续跑继续写同一个桌面日志）。"""
+    global _INSTALL_LOG_PATH
+    if not path:
+        _INSTALL_LOG_PATH = None
+        return None
+    p = Path(path)
+    _INSTALL_LOG_PATH = p
+    if resume:
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with _INSTALL_LOG_LOCK, open(p, "a", encoding="utf-8") as f:
+                f.write(f"\n\n================ 续跑 / 重启后继续 {time.strftime('%Y-%m-%d %H:%M:%S')} ================\n")
+        except Exception:
+            pass
+    return p
+
+
+def install_log_append(msg: str, level: str = "info") -> None:
+    """把一行日志追加到当前桌面安装日志（未处于安装流程时为空操作；线程安全）。"""
+    p = _INSTALL_LOG_PATH
+    if p is None:
+        return
+    try:
+        lines = str(msg).splitlines() or [""]
+        with _INSTALL_LOG_LOCK, open(p, "a", encoding="utf-8") as f:
+            for line in lines:
+                f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}][{level}] {line}\n")
+    except Exception:
+        pass
+
+
+def finish_install_log(ok: bool | None = None, note: str = "") -> None:
+    """结束当前安装日志（写入结尾标记并清除当前路径）。"""
+    global _INSTALL_LOG_PATH
+    p = _INSTALL_LOG_PATH
+    _INSTALL_LOG_PATH = None
+    if p is None:
+        return
+    tail = "成功完成" if ok is True else ("失败 / 需处理" if ok is False else "本阶段结束")
+    try:
+        with _INSTALL_LOG_LOCK, open(p, "a", encoding="utf-8") as f:
+            f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] ====== {tail}"
+                    f"{('：' + note) if note else ''} ======\n")
+    except Exception:
+        pass
+
+
 def driver_download_dir() -> Path:
     """驱动保存目录：系统默认“下载”文件夹（v1.4.7 按用户要求改到 Downloads）。"""
     d = user_downloads_dir()
@@ -6403,15 +7078,17 @@ def format_eta(seconds) -> str:
 
 
 def download_driver_package(progress=None, cancel_event=None, urls=None, dest_dir=None,
-                            min_bytes: int | None = None, timeout: int = 30) -> Path:
-    """流式下载 NVIDIA 官方驱动安装包（621.40 / 621.47），返回保存的文件路径。
+                            min_bytes: int | None = None, timeout: int = 30, log=None) -> Path:
+    """流式下载 NVIDIA 官方驱动安装包，返回保存的文件路径。
+
+    未指定 urls 时会**先查询 NVIDIA 官方最新版下载链接**（nvidia_latest_driver），
+    按 最新版官方地址（美国站 → 国际站 → 国内站）→ 内置备用镜像 的顺序尝试。
 
     progress(dict) 回调字段：
-      phase: connecting / downloading / done
+      phase: lookup / lookup_done / connecting / downloading / done
       url, file, downloaded(字节), total(字节，未知为 0), speed(字节/秒),
       percent(0-100 或 None), eta(秒 或 None)
     cancel_event: threading.Event，被 set 时中止下载、清理 .part 并抛 DriverDownloadCancelled。
-    依次尝试 urls（默认官方/国内镜像）；失败会自动切换下一个地址。
     """
     import threading
     import urllib.request
@@ -6421,19 +7098,52 @@ def download_driver_package(progress=None, cancel_event=None, urls=None, dest_di
     need = DRIVER_MIN_BYTES if min_bytes is None else int(min_bytes)
     dest = Path(dest_dir) if dest_dir else driver_download_dir()
     dest.mkdir(parents=True, exist_ok=True)
-    url_list = list(urls) if urls else driver_download_mirrors()
 
-    # 目标目录已有完整包则直接复用（仅认 621.4x 官方驱动，避免误用 Downloads 里其它版本）
+    # 未指定 urls：先查询 NVIDIA 官方最新版下载链接；失败则退回内置备用镜像
+    latest: dict = {}
+    if urls:
+        url_list = list(urls)
+    else:
+        if progress:
+            with contextlib.suppress(Exception):
+                progress({"phase": "lookup"})
+        latest = nvidia_latest_driver(log=log)
+        url_list = []
+        if latest.get("ok"):
+            for u in list(latest.get("mirrors") or []) + list(OFFICIAL_DRIVER_MIRRORS):
+                if u not in url_list:
+                    url_list.append(u)
+            if progress:
+                with contextlib.suppress(Exception):
+                    progress({
+                        "phase": "lookup_done",
+                        "version": latest.get("version", ""),
+                        "file": latest.get("filename", ""),
+                        "date": latest.get("release_date", ""),
+                        "size": latest.get("size", ""),
+                    })
+        else:
+            _log(log, f"未能查询 NVIDIA 官方最新版（{latest.get('error') or '未知原因'}），改用内置备用地址", "warn")
+            url_list = list(OFFICIAL_DRIVER_MIRRORS)
+
+    # 目标目录已有完整包则直接复用：优先最新版同名包，其次任意受支持的官方包（≥621.40 DCH WHQL），
+    # 避免误用“下载”文件夹里 621.40 以下的旧驱动或非官方文件。
+    latest_name = str(latest.get("filename") or "").lower() if latest.get("ok") else ""
     try:
+        reuse_cands: list[tuple[int, Path]] = []
         for f in sorted(dest.glob("*.exe")):
             low = f.name.lower()
-            if not low.startswith("621.4"):
+            if not is_supported_driver_filename(low):
                 continue
             if not f.is_file() or f.stat().st_size < need:
                 continue
             with open(f, "rb") as fh:
                 if fh.read(2) != b"MZ":
                     continue
+            reuse_cands.append((0 if (latest_name and low == latest_name) else 1, f))
+        if reuse_cands:
+            reuse_cands.sort(key=lambda x: x[0])
+            f = reuse_cands[0][1]
             if progress:
                 with contextlib.suppress(Exception):
                     sz = f.stat().st_size
@@ -6595,10 +7305,10 @@ def find_driver_package(extra=None) -> Path | None:
             for f in sorted(d.glob("*.exe")):
                 low = f.name.lower()
                 if strict:
-                    # “下载”文件夹是公共目录：只认 621.4x 官方驱动，避免误用其它版本驱动
-                    hit = low.startswith("621.4")
+                    # “下载”文件夹是公共目录：只认受支持的官方驱动（Win10/11 64bit DCH WHQL，621.40 及以上）
+                    hit = is_supported_driver_filename(low)
                 else:
-                    hit = ("win10-win11-64bit" in low and "whql" in low) or low.startswith("621.4")
+                    hit = ("win10-win11-64bit" in low and "whql" in low) or is_supported_driver_filename(low)
                 if hit and _driver_package_ok(f):
                     return f
         except OSError:
@@ -6813,6 +7523,263 @@ def clean_nvidia_driver_residue(log=None, force: bool = False) -> dict:
     except Exception as exc:
         res.update(ok=False, reason=str(exc))
         _log(log, f"驱动清理异常（已忽略，继续安装驱动）：{exc}", "warn")
+    return res
+
+
+NVIDIA_UNINSTALL_SERVICES = (
+    "NVDisplay.ContainerLocalSystem",
+    "NvContainerLocalSystem",
+    "NvTelemetryContainer",
+    "nvlddmkm",
+)
+
+
+def parse_pnputil_drivers(text: str) -> list[dict]:
+    """解析 pnputil /enum-drivers 输出（兼容中英文 Windows 标签）。"""
+    out: list[dict] = []
+    for block in re.split(r"\r?\n\s*\r?\n", text or ""):
+        if not block.strip():
+            continue
+
+        def grab(*labels: str) -> str:
+            for lab in labels:
+                m = re.search(rf"(?im)^\s*{lab}\s*[:：]\s*(.+?)\s*$", block)
+                if m:
+                    return m.group(1).strip()
+            return ""
+
+        pub = grab("Published Name", "发布名称")
+        if not pub:
+            m = re.search(r"(?i)\boem\d+\.inf\b", block)
+            pub = m.group(0) if m else ""
+        if not pub:
+            continue
+        out.append({
+            "inf": Path(pub).name,
+            "original": grab("Original Name", "原始名称"),
+            "provider": grab("Provider Name", "提供程序名称"),
+            "class": grab("Class Name", "类名称"),
+            "version": grab("Driver Version", "驱动程序版本"),
+            "raw": block,
+        })
+    return out
+
+
+def _all_nvidia_driver_packages(out: str | None = None) -> list[dict]:
+    """DriverStore 里全部 NVIDIA 驱动包（显示 / 音频 / 虚拟 / 总线等，不限于显示类）。"""
+    if out is None:
+        rc, out = _run_capture(["pnputil.exe", "/enum-drivers"], timeout=45)
+        if rc != 0:
+            return []
+    res: list[dict] = []
+    for p in parse_pnputil_drivers(out or ""):
+        blob = " ".join((p["provider"], p["original"], p["inf"], p["raw"])).lower()
+        if "nvidia" in blob or re.search(r"\bnv[a-z0-9_]*\.inf\b", blob):
+            res.append(p)
+    return res
+
+
+def _nvidia_display_class_keys() -> list[dict]:
+    """枚举显示类键（0001/0002/0003…）中的 NVIDIA 项（含残留驱动记录 / 实验值）。"""
+    result: list[dict] = []
+    try:
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, CLASS_ROOT)
+    except OSError:
+        return result
+    with root:
+        idx = 0
+        while True:
+            try:
+                name = winreg.EnumKey(root, idx)
+                idx += 1
+            except OSError:
+                break
+            if not re.fullmatch(r"\d{4}", name):
+                continue
+            try:
+                with winreg.OpenKey(root, name) as sub:
+                    def qv(n: str):
+                        try:
+                            return winreg.QueryValueEx(sub, n)[0]
+                        except OSError:
+                            return None
+
+                    fields = {n: str(qv(n) or "") for n in (
+                        "DriverDesc", "ProviderName", "MatchingDeviceId", "PNPDeviceID",
+                        "InfPath", "InfSection", "DeviceID")}
+                    # 只把本工具/40HX 专属的显示值当作兜底标记；AdapterType / EnableMsHybrid 等
+                    # 普通 display 类键（含核显）也有，不能据此删键，否则会误删 Intel 核显类键
+                    markers = [k for k in (
+                        "RMPcieLinkSpeed", "vbios", "EnableGpuFirmware", "RmDisableGspLoad",
+                        "CMP40HXDisplayBackupV1", "RMI2cValidatedPortMask") if qv(k) is not None]
+            except OSError:
+                continue
+            blob = " ".join(fields.values()).lower()
+            is_nv = (
+                "nvidia" in blob
+                or "ven_10de" in blob
+                or bool(re.search(r"\bnv[a-z0-9_]*\.inf\b", blob))
+                or bool(markers)
+            )
+            if is_nv:
+                result.append({
+                    "index": name,
+                    "desc": fields["DriverDesc"],
+                    "provider": fields["ProviderName"],
+                    "markers": markers,
+                })
+    return result
+
+
+def uninstall_nvidia_driver(log=None) -> dict:
+    """彻底卸载 NVIDIA 显卡驱动（移植自第三方整合包的“显卡驱动卸载（加强版）”）。
+
+    步骤：① 停止 NVIDIA 服务；② pnputil 枚举 DriverStore 中全部 NVIDIA 驱动包；
+    ③ 逐个 /delete-driver /uninstall /force；④ 复检残留并再删；⑤ 删除 NVIDIA 显示类键残留
+    （删除前导出 .reg 备份）；⑥ 清理 nvlddmkm 服务残留、NVIDIA 安装缓存，并重新扫描设备。
+    不卸载 EFI / 启动项 / 任务；卸载后设备为无驱动状态，需要重启再运行“一键执行”装回官方驱动。
+    """
+    res: dict = {
+        "ok": True, "error": "", "services": [], "packages": [], "removed": [], "failed": [],
+        "left": [], "class_removed": [], "class_failed": [], "caches_removed": [],
+        "backup_dir": "", "scan_rc": None,
+    }
+    try:
+        _log(log, "开始彻底清理 NVIDIA 显卡驱动（驱动包 / 服务 / 残留类键 / 安装缓存）…")
+        # ① 停止服务
+        _log(log, "① 停止 NVIDIA 服务……")
+        for svc in NVIDIA_UNINSTALL_SERVICES:
+            rc, _out = _run_capture(["sc.exe", "stop", svc], timeout=30)
+            res["services"].append({"name": svc, "rc": rc})
+            _log(log, f"① 停止服务 {svc} → rc={rc}")
+        # ② DriverStore 枚举
+        pkgs = _all_nvidia_driver_packages()
+        res["packages"] = pkgs
+        desc = ", ".join(f"{p['inf']}({p['original'] or '?'})" for p in pkgs) or "(无)"
+        _log(log, f"② DriverStore 发现 {len(pkgs)} 个 NVIDIA 驱动包：{desc}")
+        # ③ 逐个删除
+        first_removed = 0
+        for pkg in pkgs:
+            inf = pkg["inf"]
+            rc, out = _run_capture(
+                ["pnputil.exe", "/delete-driver", inf, "/uninstall", "/force"], timeout=180
+            )
+            tail = re.sub(r"\s+", " ", (out or "").strip())[:160]
+            if rc == 0:
+                res["removed"].append(inf)
+                first_removed += 1
+                _log(log, f"③ pnputil /delete-driver {inf} ({pkg['original'] or '?'}) → rc=0")
+            else:
+                res["failed"].append(inf)
+                _log(log, f"③ pnputil /delete-driver {inf} ({pkg['original'] or '?'}) → rc={rc}：{tail}", "warn")
+        # ④ 复检残留 → 再删
+        left1 = _all_nvidia_driver_packages()
+        second_removed = 0
+        if left1:
+            _log(log, f"④ 复检残留 {len(left1)} 个 → 再删 rc=…", "warn")
+            for pkg in left1:
+                inf = pkg["inf"]
+                rc, out = _run_capture(
+                    ["pnputil.exe", "/delete-driver", inf, "/uninstall", "/force"], timeout=180
+                )
+                if rc == 0:
+                    res["removed"].append(inf)
+                    second_removed += 1
+                    _log(log, f"④ 再删 {inf} → rc=0")
+                else:
+                    tail = re.sub(r"\s+", " ", (out or "").strip())[:160]
+                    if inf not in res["failed"]:
+                        res["failed"].append(inf)
+                    _log(log, f"④ 再删 {inf} → rc={rc}：{tail}", "warn")
+        left2 = _all_nvidia_driver_packages()
+        res["left"] = [p["inf"] for p in left2]
+        _log(
+            log,
+            f"④ 复检：首轮删除 {first_removed} 个，二次删除 {second_removed} 个，仍残留 {len(left2)} 个"
+            + ("：" + ", ".join(res["left"]) if res["left"] else ""),
+            "warn" if res["left"] else "info",
+        )
+        # ⑤ 删除 NVIDIA 显示类键残留（先导出备份）
+        keys = _nvidia_display_class_keys()
+        if keys:
+            try:
+                bdir = BACKUP_DIR / f"driver-uninstall-{time.strftime('%Y%m%d-%H%M%S')}"
+                bdir.mkdir(parents=True, exist_ok=True)
+                res["backup_dir"] = str(bdir)
+            except Exception:
+                bdir = None
+            for k in keys:
+                idx = k["index"]
+                if bdir is not None:
+                    try:
+                        _run_capture(
+                            ["reg.exe", "export", f"HKLM\\{CLASS_ROOT}\\{idx}", str(bdir / f"class-{idx}.reg"), "/y"],
+                            timeout=30,
+                        )
+                    except Exception:
+                        pass
+                rc, out = _run_capture(
+                    ["reg.exe", "delete", f"HKLM\\{CLASS_ROOT}\\{idx}", "/f"], timeout=30
+                )
+                if rc == 0:
+                    res["class_removed"].append(idx)
+                else:
+                    res["class_failed"].append(idx)
+                    tail = re.sub(r"\s+", " ", (out or "").strip())[:120]
+                    _log(log, f"⑤ 类键 {idx} 删除失败：rc={rc} {tail}", "warn")
+            _log(
+                log,
+                f"⑤ 已删除 NVIDIA 显示类键残留 {len(res['class_removed'])} 个"
+                + (f"（{', '.join(res['class_removed'])}）" if res["class_removed"] else "")
+                + (f"；失败 {len(res['class_failed'])} 个" if res["class_failed"] else ""),
+                "ok" if not res["class_failed"] else "warn",
+            )
+        else:
+            _log(log, "⑤ 未发现 NVIDIA 显示类键残留")
+        # ⑥ 清理旧 nvlddmkm 服务、安装缓存、重新扫描设备
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\nvlddmkm"):
+                pass
+            rc, _out = _run_capture(["sc.exe", "delete", "nvlddmkm"], timeout=30)
+            _log(log, f"⑥ 旧 nvlddmkm 服务残留 → sc delete rc={rc}")
+        except OSError:
+            pass
+        caches = [
+            Path(os.environ.get("ProgramData") or r"C:\ProgramData") / "NVIDIA Corporation" / "Downloader",
+            Path(os.environ.get("ProgramData") or r"C:\ProgramData") / "NVIDIA Corporation" / "Installer2",
+            Path("C:/NVIDIA"),
+        ]
+        for d in caches:
+            if d.exists():
+                try:
+                    shutil.rmtree(d)
+                    res["caches_removed"].append(str(d))
+                    _log(log, f"⑥ 已删除缓存目录 {d}")
+                except Exception as exc:
+                    _log(log, f"⑥ 删除 {d} 异常：{exc}", "warn")
+        if res["caches_removed"]:
+            _log(log, f"⑥ 已删除缓存目录 {len(res['caches_removed'])} 个")
+        else:
+            _log(log, "⑥ 未发现 NVIDIA 安装缓存目录")
+        rc, _out = _run_capture(["pnputil.exe", "/scan-devices"], timeout=60)
+        res["scan_rc"] = rc
+        _log(log, f"重新扫描设备（pnputil /scan-devices）→ rc={rc}")
+        _log(
+            log,
+            f"✔ 完成：驱动包已删 {len(res['removed'])} 个（复检残留 {len(res['left'])} 个），"
+            f"显示类键已清 {len(res['class_removed'])} 个。",
+            "ok" if not res["left"] and not res["class_failed"] else "warn",
+        )
+        _log(log, "设备现在应为「3D 视频控制器」/无驱动状态（分辨率可能临时变化、屏幕可能黑一下，属正常）。")
+        _log(log, "请重启电脑后，再运行“一键执行”（它会重装官方驱动并重写 2070 / DP / Gen3 全部解锁键）。")
+    except Exception as exc:
+        res["ok"] = False
+        res["error"] = f"{type(exc).__name__}: {exc}"
+        _log(log, f"驱动卸载异常：{exc}", "err")
+    res["summary"] = (
+        f"驱动包已删 {len(res['removed'])} 个（复检残留 {len(res['left'])} 个），"
+        f"显示类键已清 {len(res['class_removed'])} 个"
+    )
     return res
 
 
@@ -7050,10 +8017,17 @@ def _cleanup_legacy_tasks(log=None) -> None:
 
 
 def oneclick_run(opts: dict | None = None, log=None) -> dict:
-    """一键安装 / 修复主流程（v3.2.1 官方栈；失败自动回滚）。"""
+    """一键安装 / 修复主流程（v3.2.1 官方栈；失败自动回滚）。
+
+    本次安装的完整日志会同步写入桌面（40HX安装日志-YYYYMMDD-HHMMSS.log，初始阶段与
+    重启后续跑共用同一个文件）。
+    """
     require_admin()
     o = _norm_opts(opts)
     route = o["route"]
+    if install_log_path() is None:
+        begin_install_log()
+    install_log_append(f"一键安装开始：方案 {route}；选项 {json.dumps(o, ensure_ascii=False)}")
     env = detect_env()
     gpus = env.get("live_cmp") or []
     if not gpus:
@@ -7078,7 +8052,7 @@ def oneclick_run(opts: dict | None = None, log=None) -> dict:
         if bound_now is None:
             drv = find_driver_package(o.get("driver_exe") or None)
             if drv is None:
-                raise RuntimeError("方案 A 需要 NVIDIA 官方驱动安装包（621.40 或 621.47）。\n" + driver_manual_hint())
+                raise RuntimeError("方案 A 需要 NVIDIA 官方驱动安装包（Win10/11 64bit DCH WHQL，621.40 及以上）。\n" + driver_manual_hint())
             o["driver_exe"] = str(drv)
     with _global_lock(0) as ok:
         if not ok:
@@ -7096,6 +8070,7 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
         "pcie_mode": o["pcie_mode"], "display_gsp": bool(o["display_gsp"]),
         "vbios_dump": o.get("vbios_dump") or "",
         "sm_unlock": bool(o["sm_unlock"]), "clean_driver": bool(o["clean_driver"]),
+        "install_log": str(install_log_path() or ""),
         "needs_reboot": False, "last_error": "",
     }
     snap = None
@@ -7180,10 +8155,11 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
             _log(log, f"当前设备已是切换后的 {primary_dev.upper()} 但尚未绑定官方驱动，开始静默安装：{drv.name}")
             notice = popup_notice(
                 "请不要关闭电脑",
-                "正在自动安装 NVIDIA 官方显卡驱动……\n\n"
-                "安装期间屏幕可能闪烁或黑屏数次，请勿关机、勿重启、勿断电，也不要强制结束本程序。\n"
-                "安装完成后会自动继续下一步（可能需要再次自动重启）。",
+                "屏幕可能闪烁或黑屏数次，属正常现象。\n"
+                "请勿关机、勿重启、勿断电，也不要强制结束本程序；安装完成后会自动继续下一步。",
                 icon="warn",
+                progress=0,
+                step="正在自动安装 NVIDIA 官方显卡驱动（约 3–10 分钟）",
             )
             try:
                 if o.get("clean_driver", True):
@@ -7418,6 +8394,14 @@ def oneclick_resume(log=None, opts: dict | None = None) -> dict:
         return {"ok": True, "skipped": True}
     route = str(state.get("route") or "B").upper()
     stage = str(state.get("stage") or "final")
+    lp = str(state.get("install_log") or "")
+    if lp:
+        set_install_log(lp, resume=True)
+    else:
+        p_new = begin_install_log()
+        state["install_log"] = str(p_new)
+        state_save(state)
+    install_log_append(f"续跑开始：方案 {route} · 阶段 {stage}（重启后自动续跑）")
     _log(log, f"续跑开始：方案 {route} · 阶段 {stage} · 状态文件 {OC_STATE_FILE}")
 
     with _global_lock(90000) as ok:
@@ -7488,6 +8472,14 @@ def _resume_final(state: dict, route: str, log=None) -> dict:
             _log(log, "主屏还没亮？把主屏 DP 线插到 40HX 的 J1 口（不是 DVI/HDMI 口）后重启即可。", "warn")
     else:
         _log(log, f"校验未通过（{res['counts']['fail']} 项失败）。请按建议处理；多数情况重新运行“一键安装 / 修复”即可。", "err")
+    lp = install_log_path()
+    if lp:
+        _log(log, f"本次安装日志已保存到桌面：{lp}")
+    # 第二次重启进入桌面后：弹窗逐项显示各部分是否修改成功（不阻塞校验逻辑；失败也不影响结果）
+    try:
+        popup_result_report(res, log=log)
+    except Exception as exc:
+        _log(log, f"安装结果弹窗显示失败（不影响校验结果）：{exc}", "warn")
     return {"ok": res["passed"], "stage": "final", "result": res, "state": state}
 
 
@@ -7509,134 +8501,182 @@ def _fail_resume(state: dict, message: str, advice: str, log=None) -> dict:
 
 
 def _resume_driver(state: dict, log=None) -> dict:
-    _log(log, "识别 DEVID 切换后的新设备（1F07 / 1F06）……")
-    dev = None
-    deadline = time.time() + 90
-    while True:
-        for x in live_cmp_device_map():
-            if x.get("dev") in ("1f07", "1f06") and x.get("present") is not False:
-                dev = x
-                break
-        if dev is not None or time.time() >= deadline:
-            break
-        time.sleep(5)
-    if dev is None:
-        cur = sorted({x.get("dev") for x in live_cmp_device_map() if x.get("present") is not False})
-        attempt = int(state.get("resume_attempts") or 0) + 1
-        state["resume_attempts"] = attempt
-        if attempt < 3:
-            state_save(state)
+    # 第二阶段置顶提示：流动动画进度条 + 当前步骤（不显示百分比数字，避免长耗时被误认为卡住）。
+    # daemon=False：让 --resume 进程在弹窗自动关闭（或系统重启）前保持存活，否则后台进程退出后弹窗会消失。
+    notice = popup_notice(
+        "请不要关闭电脑",
+        "安装驱动约需 3–10 分钟，期间屏幕可能闪烁或黑屏数次，属正常现象。\n"
+        "请勿关机、勿重启、勿断电，也不要强制结束本程序。",
+        icon="warn",
+        progress=0,
+        step="步骤 1 / 4 · 正在检查切换后的新设备（1F07 / 1F06）",
+        daemon=False,
+    )
+    keep_notice = False
+
+    def _upd(percent, step: str, text: str | None = None) -> None:
+        if notice is not None:
             try:
-                register_resume_task(log=log)
+                notice.set_progress(percent, step=step, text=text)
             except Exception:
                 pass
-            _log(log, f"DEVID 切换尚未生效（当前设备：{','.join(cur) or '未检测到'}；第 {attempt}/3 次等待）。", "warn")
-            _log(log, "常见原因：本次开机没有走 40HX Unlock，或还没有真正重启 / 完全关机。已保留登录后续跑任务："
-                      "请完全关机（不是重启）后再开机走 40HX Unlock；下次登录会自动继续（最多尝试 3 次）。", "warn")
-            return {"ok": True, "wait_again": True, "attempt": attempt, "state": state}
-        return _fail_resume(state, f"DEVID 切换未生效（已等待 {attempt} 次）：当前设备仍为 {','.join(cur) or '未检测到'}，而不是 1F07/1F06。",
-                            "请完全关机（不是重启）再开机，启动时让电脑走 40HX Unlock（已设为第一启动项）。若仍无效，重新运行“一键安装 / 修复”。", log)
-    dev_id = dev["dev"]
-    _log(log, f"检测到切换后的设备：{dev_id.upper()}（状态 {dev.get('status') or '?'}）", "ok")
-    official = _official_driver_bound(dev_id)
-    if official is None:
-        _log(log, "安装 NVIDIA 官方驱动（方案 A 依赖）……", "warn")
-        _log(log, "注意：驱动更换 / 安装不在自动回滚范围内；如安装失败需要手动重装驱动。", "warn")
-        drv = find_driver_package(state.get("driver_exe") or None)
-        if drv is None:
-            return _fail_resume(state, "缺少 NVIDIA 官方驱动安装包，无法继续安装驱动。", driver_manual_hint(), log)
-        _log(log, f"使用驱动安装包：{drv}")
-        notice = popup_notice(
-            "请不要关闭电脑",
-            "正在自动安装 NVIDIA 官方显卡驱动……\n\n"
-            "安装期间屏幕可能闪烁或黑屏数次，请勿关机、勿重启、勿断电，也不要强制结束本程序。\n"
-            "安装完成后会自动写入显示解锁并再次重启。",
-            icon="warn",
-        )
+
+    try:
+        _log(log, "识别 DEVID 切换后的新设备（1F07 / 1F06）……")
+        dev = None
+        deadline = time.time() + 90
+        wait_i = 0
+        while True:
+            for x in live_cmp_device_map():
+                if x.get("dev") in ("1f07", "1f06") and x.get("present") is not False:
+                    dev = x
+                    break
+            if dev is not None or time.time() >= deadline:
+                break
+            wait_i += 1
+            _upd(None,
+                 "步骤 1 / 4 · 正在检查切换后的新设备（等待就绪，最多约 90 秒）",
+                 "请不要关闭电脑，也不要断电。")
+            time.sleep(5)
+        if dev is None:
+            cur = sorted({x.get("dev") for x in live_cmp_device_map() if x.get("present") is not False})
+            attempt = int(state.get("resume_attempts") or 0) + 1
+            state["resume_attempts"] = attempt
+            if attempt < 3:
+                state_save(state)
+                try:
+                    register_resume_task(log=log)
+                except Exception:
+                    pass
+                _log(log, f"DEVID 切换尚未生效（当前设备：{','.join(cur) or '未检测到'}；第 {attempt}/3 次等待）。", "warn")
+                _log(log, "常见原因：本次开机没有走 40HX Unlock，或还没有真正重启 / 完全关机。已保留登录后续跑任务："
+                          "请完全关机（不是重启）后再开机走 40HX Unlock；下次登录会自动继续（最多尝试 3 次）。", "warn")
+                return {"ok": True, "wait_again": True, "attempt": attempt, "state": state}
+            return _fail_resume(state, f"DEVID 切换未生效（已等待 {attempt} 次）：当前设备仍为 {','.join(cur) or '未检测到'}，而不是 1F07/1F06。",
+                                "请完全关机（不是重启）再开机，启动时让电脑走 40HX Unlock（已设为第一启动项）。若仍无效，重新运行“一键安装 / 修复”。", log)
+        dev_id = dev["dev"]
+        _log(log, f"检测到切换后的设备：{dev_id.upper()}（状态 {dev.get('status') or '?'}）", "ok")
+        _upd(None,
+             f"步骤 2 / 4 · 正在准备 NVIDIA 官方显卡驱动（已识别 {dev_id.upper()}）",
+             "请不要关闭电脑，也不要断电。")
+        official = _official_driver_bound(dev_id)
+        if official is None:
+            _log(log, "安装 NVIDIA 官方驱动（方案 A 依赖）……", "warn")
+            _log(log, "注意：驱动更换 / 安装不在自动回滚范围内；如安装失败需要手动重装驱动。", "warn")
+            drv = find_driver_package(state.get("driver_exe") or None)
+            if drv is None:
+                return _fail_resume(state, "缺少 NVIDIA 官方驱动安装包，无法继续安装驱动。", driver_manual_hint(), log)
+            _log(log, f"使用驱动安装包：{drv}")
+            _upd(None,
+                 "步骤 2 / 4 · 正在自动安装 NVIDIA 官方显卡驱动",
+                 "安装约需 3–10 分钟，屏幕可能闪烁或黑屏数次，属正常现象。\n"
+                 "请勿关机、勿重启、勿断电，也不要强制结束本程序。\n"
+                 "进度条会一直流动，代表仍在安装中（不显示百分比，避免长时间停在同一个数字）。")
+            try:
+                if state.get("clean_driver", True):
+                    clean_nvidia_driver_residue(log=log)
+                res = install_driver_silently(drv, target_dev=dev_id, log=log)
+            finally:
+                pass
+            if not res.get("ok"):
+                return _fail_resume(state, "NVIDIA 官方驱动静默安装失败（" + str(res.get("reason")) + "）。",
+                                    "可能是旧魔改驱动残留或待重启：请重启一次后再运行“一键安装 / 修复”；仍失败请用 DDU 清理 NVIDIA 驱动后重跑，或改用方案 B。", log)
+            official = res["device"]
+            _log(log, f"官方驱动安装成功：{official['desc']}（Class 键 {official['index']}）", "ok")
+        else:
+            _log(log, f"官方驱动已就绪：{official['desc']}（Class 键 {official['index']}）", "ok")
+
+        _upd(None,
+             "步骤 3 / 4 · 正在同步 Gen3 与显示解锁配置",
+             "请不要关闭电脑，也不要断电。")
+        env = detect_env()
+        exe = install_runtime_copy(log=log, sm_unlock=bool(state.get("sm_unlock", True)))
+        sm_on = bool(state.get("sm_unlock", True))
+        _log(log, "本次续跑 EFI 模式：" + ("官方 v3.2.1 FULL（+2 SM 解锁开启）" if sm_on
+                                         else "自编译 v3.2.1 FULL（SM.CFG=0：保持 34 SM）"))
+        gen2 = str(state.get("pcie_mode") or "gen3").lower() == "gen2"
+        target_gen = 2 if gen2 else 3
+        if gen2:
+            _clear_linkspeed_keys(env, log=log)
+        else:
+            _sync_linkspeed_keys(env, log=log, value=GEN3_LINK_SPEED_DWORD)
         try:
-            if state.get("clean_driver", True):
-                clean_nvidia_driver_residue(log=log)
-            res = install_driver_silently(drv, target_dev=dev_id, log=log)
-        finally:
-            if notice is not None:
+            register_gen3_task(str(exe), log=log, target=target_gen)
+            install_gen3_retry(log=log, target=target_gen)
+        except Exception as exc:
+            _log(log, f"重建 PCIe 任务失败（不阻断续跑）：{exc}", "warn")
+
+        _upd(None,
+             "步骤 3 / 4 · 正在写入显示解锁配置（V19 + 显示键 + DISPLAY.CFG）",
+             "请不要关闭电脑，也不要断电。")
+        reset = reset_display_policy(log=None, installer_exe=exe)
+        for n in reset["notes"]:
+            _log(log, n)
+        if not reset["ok"]:
+            return _fail_resume(state, "无法复位现有显示策略（官方备份残留或 DISPLAY.CFG 仍启用）。",
+                                "重新运行“一键安装 / 修复”自动修复，或手动执行 40HXInstaller.exe -display-disable。", log)
+        target = _verify_target("A", detect_env())
+        if target is None:
+            return _fail_resume(state, "驱动装好后仍找不到已绑定驱动的 1F07/1F06 目标设备。", "重新运行“一键安装 / 修复”。", log)
+        use_gsp = bool(state.get("display_gsp"))
+        en = display_enable(dev_id=target["dev"], log=log, installer_exe=exe,
+                            gsp=use_gsp, dump_path=(state.get("vbios_dump") or None))
+        if not state.get("stripe_fix", True):
+            undo_stripe_fix(log=log)
+            _log(log, "本次安装未勾选显存恒频修复：保留原版 V19。", "warn")
+        act = "-display-enable-swap-gsp" if use_gsp else "-display-enable-swap"
+        _log(log, f"官方 {act} 已启用：V19（{'GSP 开' if use_gsp else 'GSP 关'}）+ 16 显示键 + 备份 CMP40HXDisplayBackupV1 + "
+                  f"DISPLAY.CFG=CMP40HX_DISPLAY_V2={target['dev'].upper()} 并回读一致（Class 键 {en['key_index']}）。", "ok")
+        with _esp_mounted(log) as letter:
+            g3 = Path(f"{letter}:{ESP_GEN3_CFG}")
+            if g3.is_file():
+                g3.unlink()
+        be = unlock_boot_entry()
+        if be["present"]:
+            order = boot_display_order()
+            if not order or order[0].lower() != be["guid"].lower():
+                set_boot_entry_first(be["guid"])
+        apply_protective_power(log=log)
+        _upd(None,
+             "步骤 3 / 4 · 正在做重启前预检",
+             "请不要关闭电脑，也不要断电。")
+        pre = verify_all(route="A", pre_reboot=True, log=log, do_check=False)
+        if pre["failures"]:
+            why = "；".join(f"{x['title']}：{x['detail']}" for x in pre["failures"][:3])
+            return _fail_resume(state, "驱动装好后的预检未通过：" + why, "重新运行“一键安装 / 修复”自动修复。", log)
+        state.update({
+            "stage": "reboot2", "phase": "awaiting-reboot",
+            "stage_set_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "needs_reboot": True, "resume_attempts": 0,
+        })
+        state_save(state)
+        try:
+            register_resume_task(log=log)
+        except Exception as exc:
+            _log(log, f"续跑任务注册失败（重启登录后请手动运行校验）：{exc}", "warn")
+        _log(log, "官方驱动与官方显示解锁已全部写入，预检通过；需要再重启一次，让 EFI / 驱动完成 Gen3 切换与 DP 点亮。", "warn")
+        _log(log, "重启时同样走 40HX Unlock（已设为第一启动项）；登录后会自动做最终校验（约 15-60 秒）。"
+                  "重启后请把主屏 DP 线插到 40HX 的 J1 口（不是 DVI/HDMI 口）。")
+        restart_step = "步骤 4 / 4 · 即将进行第 2 次重启（15 秒后自动重启）"
+        restart_txt = (
+            "重启登录后约 15–60 秒会自动做最终校验，并在桌面弹窗逐项显示各部分是否修改成功。\n"
+            "请不要关闭电脑，也不要断电。\n（如需取消重启：管理员命令行执行 shutdown /a）"
+        )
+        if notice is not None:
+            keep_notice = True
+            notice.set_progress(100, text=restart_txt, step=restart_step)
+            notice.set_close_after(18)
+            shutdown_restart(15, notice=None)
+        else:
+            shutdown_restart(15, notice=restart_step + "\n" + restart_txt)
+        _log(log, "15 秒后自动重启（如需取消：管理员命令行 shutdown /a）。", "warn")
+        return {"ok": True, "reboot": True, "stage": "reboot2", "result": pre, "state": state}
+    finally:
+        if notice is not None and not keep_notice:
+            try:
                 notice.close()
-        if not res.get("ok"):
-            return _fail_resume(state, "NVIDIA 官方驱动静默安装失败（" + str(res.get("reason")) + "）。",
-                                "可能是旧魔改驱动残留或待重启：请重启一次后再运行“一键安装 / 修复”；仍失败请用 DDU 清理 NVIDIA 驱动后重跑，或改用方案 B。", log)
-        official = res["device"]
-        _log(log, f"官方驱动安装成功：{official['desc']}（Class 键 {official['index']}）", "ok")
-    else:
-        _log(log, f"官方驱动已就绪：{official['desc']}（Class 键 {official['index']}）", "ok")
-
-    env = detect_env()
-    exe = install_runtime_copy(log=log, sm_unlock=bool(state.get("sm_unlock", True)))
-    sm_on = bool(state.get("sm_unlock", True))
-    _log(log, "本次续跑 EFI 模式：" + ("官方 v3.2.1 FULL（+2 SM 解锁开启）" if sm_on
-                                     else "自编译 v3.2.1 FULL（SM.CFG=0：保持 34 SM）"))
-    gen2 = str(state.get("pcie_mode") or "gen3").lower() == "gen2"
-    target_gen = 2 if gen2 else 3
-    if gen2:
-        _clear_linkspeed_keys(env, log=log)
-    else:
-        _sync_linkspeed_keys(env, log=log, value=GEN3_LINK_SPEED_DWORD)
-    try:
-        register_gen3_task(str(exe), log=log, target=target_gen)
-        install_gen3_retry(log=log, target=target_gen)
-    except Exception as exc:
-        _log(log, f"重建 PCIe 任务失败（不阻断续跑）：{exc}", "warn")
-
-    reset = reset_display_policy(log=None, installer_exe=exe)
-    for n in reset["notes"]:
-        _log(log, n)
-    if not reset["ok"]:
-        return _fail_resume(state, "无法复位现有显示策略（官方备份残留或 DISPLAY.CFG 仍启用）。",
-                            "重新运行“一键安装 / 修复”自动修复，或手动执行 40HXInstaller.exe -display-disable。", log)
-    target = _verify_target("A", detect_env())
-    if target is None:
-        return _fail_resume(state, "驱动装好后仍找不到已绑定驱动的 1F07/1F06 目标设备。", "重新运行“一键安装 / 修复”。", log)
-    use_gsp = bool(state.get("display_gsp"))
-    en = display_enable(dev_id=target["dev"], log=log, installer_exe=exe,
-                        gsp=use_gsp, dump_path=(state.get("vbios_dump") or None))
-    if not state.get("stripe_fix", True):
-        undo_stripe_fix(log=log)
-        _log(log, "本次安装未勾选显存恒频修复：保留原版 V19。", "warn")
-    act = "-display-enable-swap-gsp" if use_gsp else "-display-enable-swap"
-    _log(log, f"官方 {act} 已启用：V19（{'GSP 开' if use_gsp else 'GSP 关'}）+ 16 显示键 + 备份 CMP40HXDisplayBackupV1 + "
-              f"DISPLAY.CFG=CMP40HX_DISPLAY_V2={target['dev'].upper()} 并回读一致（Class 键 {en['key_index']}）。", "ok")
-    with _esp_mounted(log) as letter:
-        g3 = Path(f"{letter}:{ESP_GEN3_CFG}")
-        if g3.is_file():
-            g3.unlink()
-    be = unlock_boot_entry()
-    if be["present"]:
-        order = boot_display_order()
-        if not order or order[0].lower() != be["guid"].lower():
-            set_boot_entry_first(be["guid"])
-    apply_protective_power(log=log)
-    pre = verify_all(route="A", pre_reboot=True, log=log, do_check=False)
-    if pre["failures"]:
-        why = "；".join(f"{x['title']}：{x['detail']}" for x in pre["failures"][:3])
-        return _fail_resume(state, "驱动装好后的预检未通过：" + why, "重新运行“一键安装 / 修复”自动修复。", log)
-    state.update({
-        "stage": "reboot2", "phase": "awaiting-reboot",
-        "stage_set_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "needs_reboot": True, "resume_attempts": 0,
-    })
-    state_save(state)
-    try:
-        register_resume_task(log=log)
-    except Exception as exc:
-        _log(log, f"续跑任务注册失败（重启登录后请手动运行校验）：{exc}", "warn")
-    _log(log, "官方驱动与官方显示解锁已全部写入，预检通过；需要再重启一次，让 EFI / 驱动完成 Gen3 切换与 DP 点亮。", "warn")
-    _log(log, "重启时同样走 40HX Unlock（已设为第一启动项）；登录后会自动做最终校验（约 15-60 秒）。"
-              "重启后请把主屏 DP 线插到 40HX 的 J1 口（不是 DVI/HDMI 口）。")
-    shutdown_restart(15, notice=(
-        "新的显卡驱动与显示解锁已经写入完成。\n"
-        "15 秒后电脑将自动重启，让驱动完成切换并点亮显示输出。\n\n"
-        "请不要关闭电脑，也不要断电。\n（如需取消重启：管理员命令行执行 shutdown /a）"
-    ))
-    _log(log, "15 秒后自动重启（如需取消：管理员命令行 shutdown /a）。", "warn")
-    return {"ok": True, "reboot": True, "stage": "reboot2", "result": pre, "state": state}
+            except Exception:
+                pass
 
 
 # --------------------------------------------------------------------------- #

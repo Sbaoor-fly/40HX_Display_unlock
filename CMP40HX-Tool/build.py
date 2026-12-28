@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""重新打包 CMP40HX 显示解锁一键工具（PyInstaller 单文件 exe，内嵌 assets）。
+"""重新打包 小小怪40HX一键解锁工具（PyInstaller 单文件 exe，内嵌 assets）。
 
 v1.4.6 起恢复单文件分发：assets 通过 --add-data 全部打进 exe，启动时由
 PyInstaller 引导器解压到 %TEMP%\\_MEI* 临时目录，运行完自动清理；用户只需

@@ -1,4 +1,4 @@
-"""CMP40HX 显示解锁一键工具 —— 入口（GUI + 自检模式）。"""
+"""小小怪40HX一键解锁工具 —— 入口（GUI + 自检模式）。"""
 
 from __future__ import annotations
 
@@ -704,6 +704,104 @@ def run_selftest(out_path: str | None = None) -> int:
                         pass
         return "frozen resources read from _MEIPASS (single-file embedded assets)"
 
+    def t_driver_lookup():
+        """v1.4.9：下载驱动前先查询 NVIDIA 官方最新版链接（API 解析 / 镜像变体 / 失败回退 / 环境开关）。"""
+        import http.server
+        import json as _json
+        import socketserver
+        import threading as _th
+        import urllib.parse
+
+        assert core.is_supported_driver_filename("621.40-desktop-win10-win11-64bit-international-dch-whql.exe")
+        assert core.is_supported_driver_filename("621.47-desktop-win10-win11-64bit-international-dch-whql.exe")
+        assert core.is_supported_driver_filename("630.10-desktop-win10-win11-64bit-international-dch-whql.exe")
+        assert not core.is_supported_driver_filename("566.36-desktop-win10-win11-64bit-international-dch-whql.exe")
+        assert not core.is_supported_driver_filename("621.47-readme.txt")
+        assert core.driver_version_tuple("621.47") == (621, 47) and core.driver_version_tuple("nope") is None
+
+        payload = {
+            "Success": "3",
+            "IDS": [
+                {"downloadInfo": {"Version": "621.40", "Name": "GeForce Game Ready Driver",
+                                  "DownloadURL": "https://us.download.nvidia.com/Windows/621.40/"
+                                                  "621.40-desktop-win10-win11-64bit-international-dch-whql.exe",
+                                  "ReleaseDateTime": "Tue Nov 24, 2026", "DownloadURLFileSize": "1.04 GB"}},
+                {"downloadInfo": {"Version": "621.47", "Name": "GeForce Game Ready Driver",
+                                  "DownloadURL": "https://us.download.nvidia.com/Windows/621.47/"
+                                                  "621.47-desktop-win10-win11-64bit-international-dch-whql.exe",
+                                  "ReleaseDateTime": "Tue Dec 01, 2026", "DownloadURLFileSize": "1.04 GB"}},
+                # 非官方域名（冒充）必须被忽略
+                {"downloadInfo": {"Version": "999.99", "DownloadURL": "https://evil.example.com/Windows/999.99/"
+                                                                       "999.99-desktop-win10-win11-64bit-international-dch-whql.exe"}},
+            ],
+        }
+        seen_qs: list[str] = []
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen_qs.append(self.path)
+                if self.path.startswith("/lookup"):
+                    body = _json.dumps(payload).encode("utf-8")
+                else:
+                    body = b"<html>oops</html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        srv = socketserver.TCPServer(("127.0.0.1", 0), _H)
+        port = srv.server_address[1]
+        _th.Thread(target=srv.serve_forever, daemon=True).start()
+        old_url = os.environ.get("CMP40HX_DRIVER_LOOKUP_URL")
+        old_off = os.environ.get("CMP40HX_DRIVER_LOOKUP_DISABLE")
+        try:
+            os.environ.pop("CMP40HX_DRIVER_LOOKUP_DISABLE", None)
+            os.environ["CMP40HX_DRIVER_LOOKUP_URL"] = f"http://127.0.0.1:{port}/lookup"
+            info = core.nvidia_latest_driver(refresh=True)
+            assert info.get("ok") is True, info
+            assert info["version"] == "621.47", info
+            assert info["filename"] == "621.47-desktop-win10-win11-64bit-international-dch-whql.exe", info
+            assert info["size"] == "1.04 GB" and info["release_date"] == "Tue Dec 01, 2026", info
+            assert any(q.startswith("/lookup?") and "func=DriverManualLookup" in q
+                       and "psid=107" in q and "pfid=880" in q and "dch=1" in q
+                       for q in seen_qs), seen_qs
+            ms = info.get("mirrors") or []
+            assert ms and ms[0] == ("https://us.download.nvidia.com/Windows/621.47/"
+                                    "621.47-desktop-win10-win11-64bit-international-dch-whql.exe"), ms
+            assert any("international.download.nvidia.com" in u for u in ms), ms
+            assert any("cn.download.nvidia.cn" in u for u in ms), ms
+            assert all("evil.example.com" not in u for u in ms), ms
+            # driver_download_mirrors：最新版官方地址优先，再追加内置备用镜像
+            mirrors = core.driver_download_mirrors()
+            assert mirrors[0] == ms[0] and len(mirrors) >= 5, mirrors
+            assert any("621.40" in u for u in mirrors), mirrors
+            # 返回内容异常 → ok=False，仍回退到内置镜像
+            os.environ["CMP40HX_DRIVER_LOOKUP_URL"] = f"http://127.0.0.1:{port}/bad"
+            bad = core.nvidia_latest_driver(refresh=True)
+            assert bad.get("ok") is False and bad.get("error"), bad
+            fb = core.driver_download_mirrors()
+            assert len(fb) >= 5 and fb[0].startswith("https://us.download.nvidia.com/Windows/621.40/"), fb
+            # 环境变量禁用网络查询 → 直接用内置镜像
+            os.environ["CMP40HX_DRIVER_LOOKUP_DISABLE"] = "1"
+            assert core.nvidia_latest_driver(refresh=True).get("ok") is False
+            assert core.driver_download_mirrors() == fb, "disabled lookup should return builtin mirrors"
+        finally:
+            if old_url is None:
+                os.environ.pop("CMP40HX_DRIVER_LOOKUP_URL", None)
+            else:
+                os.environ["CMP40HX_DRIVER_LOOKUP_URL"] = old_url
+            if old_off is None:
+                os.environ.pop("CMP40HX_DRIVER_LOOKUP_DISABLE", None)
+            else:
+                os.environ["CMP40HX_DRIVER_LOOKUP_DISABLE"] = old_off
+            srv.shutdown()
+            srv.server_close()
+        return "official latest-driver lookup: 621.47 picked, us/intl/cn mirrors, fallback + env disable OK"
+
     def t_driver_download():
         """官方驱动自动下载（v1.4.7）：镜像列表、流式进度/速度回调、MZ 校验、复用、取消清理。"""
         import http.server
@@ -711,7 +809,15 @@ def run_selftest(out_path: str | None = None) -> int:
         import threading as _th
         import urllib.parse
 
-        mirrors = core.driver_download_mirrors()
+        old_off = os.environ.get("CMP40HX_DRIVER_LOOKUP_DISABLE")
+        os.environ["CMP40HX_DRIVER_LOOKUP_DISABLE"] = "1"
+        try:
+            mirrors = core.driver_download_mirrors()
+        finally:
+            if old_off is None:
+                os.environ.pop("CMP40HX_DRIVER_LOOKUP_DISABLE", None)
+            else:
+                os.environ["CMP40HX_DRIVER_LOOKUP_DISABLE"] = old_off
         assert len(mirrors) >= 3 and all("nvidia" in u for u in mirrors), mirrors
         assert "MB/s" in core.format_speed(2 * 1024 * 1024), core.format_speed(2 * 1024 * 1024)
         assert core.format_eta(75).startswith("1 分"), core.format_eta(75)
@@ -803,7 +909,7 @@ def run_selftest(out_path: str | None = None) -> int:
         return f"{len(mirrors)} mirrors; progress/speed/eta + reuse + cancel cleanup OK"
 
     def t_driver_download_dir():
-        """v1.4.7：自动下载保存到系统“下载”文件夹；Downloads 只认 621.4x 官方驱动。"""
+        """v1.4.7：自动下载保存到系统“下载”文件夹；Downloads 只认受支持的官方驱动（≥621.40 DCH WHQL）。"""
         import os as _os
 
         orig_env = _os.environ.get("CMP40HX_DOWNLOADS_DIR")
@@ -816,7 +922,7 @@ def run_selftest(out_path: str | None = None) -> int:
                 assert d.resolve() == Path(td).resolve(), d
                 decoy = Path(td) / "566.36-desktop-win10-win11-64bit-international-dch-whql.exe"
                 decoy.write_bytes(b"MZ" + b"\0" * 4096)
-                assert core.find_driver_package(None) is None, "non-621 whql exe in Downloads must be ignored"
+                assert core.find_driver_package(None) is None, "older than 621.40 whql exe in Downloads must be ignored"
                 good = Path(td) / "621.40-desktop-win10-win11-64bit-international-dch-whql.exe"
                 good.write_bytes(b"MZ" + b"\0" * 4096)
                 assert core.find_driver_package(None) == good, core.find_driver_package(None)
@@ -832,7 +938,7 @@ def run_selftest(out_path: str | None = None) -> int:
                 _os.environ.pop("CMP40HX_DOWNLOADS_DIR", None)
             else:
                 _os.environ["CMP40HX_DOWNLOADS_DIR"] = orig_env
-        return "downloads dir env override + strict 621.4x match + reuse OK"
+        return "downloads dir env override + strict >=621.40 DCH WHQL match + reuse OK"
 
     def t_v321_features():
         """上游 v3.2.1 新特性：0.04 V19 变体 / GSP 显示配置 / Gen2-only / PCIe 暂停 / 自动重启提示弹窗。"""
@@ -1036,6 +1142,144 @@ def run_selftest(out_path: str | None = None) -> int:
             assert "import reset_all" in wrapper and "reset_all.run_reset(" in wrapper, "wrapper"
         return "clear-all button -> reset_all.run_reset OK; dry-run button removed; wrapper shares module"
 
+    def t_driver_uninstall_progress():
+        """卸载显卡驱动按钮 / 移植的 NVIDIA 驱动卸载 / 第二次重启进度弹窗 / 第一次重启不弹提示。"""
+        import inspect as _inspect
+
+        # 1) 卸载驱动：解析器（中英文 pnputil 输出）+ 入口函数
+        sample = (
+            "Microsoft PnP 工具\n\n"
+            "发布名称:          oem11.inf\n"
+            "原始名称:          nv_dispi.inf\n"
+            "提供程序名称:      NVIDIA\n"
+            "类名称:            显示\n"
+            "驱动程序版本:      32.0.15.6140\n\n"
+            "Published Name:     oem21.inf\n"
+            "Original Name:      nvhda.inf\n"
+            "Provider Name:      NVIDIA\n"
+            "Class Name:         Sound, video and game controllers\n\n"
+            "发布名称:          oem33.inf\n"
+            "原始名称:          igdlh64.inf\n"
+            "提供程序名称:      Intel Corporation\n"
+            "类名称:            显示\n"
+        )
+        parsed = core.parse_pnputil_drivers(sample)
+        assert len(parsed) == 3, parsed
+        assert parsed[0]["inf"] == "oem11.inf" and parsed[0]["original"] == "nv_dispi.inf", parsed[0]
+        nv = core._all_nvidia_driver_packages(sample)
+        assert {p["inf"] for p in nv} == {"oem11.inf", "oem21.inf"}, nv
+        sig = _inspect.signature(core.uninstall_nvidia_driver)
+        assert list(sig.parameters) == ["log"], sig
+        for svc in ("NVDisplay.ContainerLocalSystem", "NvContainerLocalSystem", "NvTelemetryContainer", "nvlddmkm"):
+            assert svc in core.NVIDIA_UNINSTALL_SERVICES, svc
+        assert callable(core._nvidia_display_class_keys)
+
+        # 2) 进度弹窗：流动动画进度条 + 当前步骤（不显示百分比数字）；延时关闭；非 daemon
+        sig_p = _inspect.signature(core.popup_notice)
+        for name in ("progress", "daemon", "step", "items"):
+            assert name in sig_p.parameters, sig_p
+        p = core._NoticePopup("请不要关闭电脑", "测试", progress=0, daemon=False,
+                              step="步骤 1 / 4 · 检查新设备")
+        assert p.progress == 0 and "步骤 1 / 4" in p.step
+        p.set_progress(55, text="正在安装驱动", step="步骤 2 / 4 · 正在安装 NVIDIA 官方显卡驱动")
+        assert p.progress == 55 and "正在安装驱动" in p.text and "步骤 2 / 4" in p.step
+        p.set_progress(150, step="步骤 4 / 4 · 即将进行第 2 次重启")
+        assert p.progress == 100
+        p.set_close_after(0.01)
+        assert p._close_at is not None and hasattr(p, "set_close_after")
+
+        # 2b) 结果清单：把 verify_all 条目按“部分”汇总（成功 / 提醒 / 未通过 / 跳过）
+        fake_res = {
+            "passed": False,
+            "counts": {"ok": 3, "warn": 0, "fail": 1, "skip": 0},
+            "items": [
+                core._vitem("efi_deployed", "解锁 EFI 部署", "ok", "ok"),
+                core._vitem("boot_entry", "固件启动项", "ok", "ok"),
+                core._vitem("device_live", "显卡设备与驱动", "ok", "ok"),
+                core._vitem("display_registry", "显示解锁注册表 (V19)", "fail", "vbios 非 V19"),
+            ],
+        }
+        rows = core.result_report_rows(fake_res)
+        by_title = {r["title"]: r for r in rows}
+        assert "解锁固件与启动项" in by_title and by_title["解锁固件与启动项"]["level"] == "ok", rows
+        assert "显卡与官方驱动" in by_title and by_title["显卡与官方驱动"]["level"] == "ok", rows
+        assert "显示解锁配置" in by_title and by_title["显示解锁配置"]["level"] == "fail", rows
+        assert "vbios" in by_title["显示解锁配置"]["detail"], rows
+        assert hasattr(core, "popup_result_report")
+        old_no_popup = os.environ.get("CMP40HX_NO_POPUP")
+        os.environ["CMP40HX_NO_POPUP"] = "1"
+        try:
+            assert core.popup_result_report(fake_res) is None
+        finally:
+            if old_no_popup is None:
+                os.environ.pop("CMP40HX_NO_POPUP", None)
+            else:
+                os.environ["CMP40HX_NO_POPUP"] = old_no_popup
+
+        # 2c) 单次安装日志写到桌面：路径 / 写入 / 结束清理（用临时目录，不碰真实桌面）
+        tmpd = tempfile.mkdtemp(prefix="cmp40hx-desk-")
+        old_desk = os.environ.get("CMP40HX_DESKTOP_DIR")
+        try:
+            os.environ["CMP40HX_DESKTOP_DIR"] = tmpd
+            lp = core.desktop_install_log_path()
+            assert Path(lp).parent.resolve() == Path(tmpd).resolve(), lp
+            assert Path(lp).name.startswith("40HX安装日志-") and str(lp).endswith(".log"), lp
+            core.begin_install_log(lp)
+            core.install_log_append("测试日志行：安装开始", "head")
+            core.install_log_append("第二行", "ok")
+            core.finish_install_log(True, "测试")
+            assert core.install_log_path() is None
+            txt = Path(lp).read_text(encoding="utf-8")
+            assert "CMP40HX 安装日志" in txt and "测试日志行：安装开始" in txt and "第二行" in txt, txt[:200]
+            assert "成功完成" in txt, txt[-200:]
+        finally:
+            core.set_install_log(None)
+            if old_desk is None:
+                os.environ.pop("CMP40HX_DESKTOP_DIR", None)
+            else:
+                os.environ["CMP40HX_DESKTOP_DIR"] = old_desk
+            shutil.rmtree(tmpd, ignore_errors=True)
+
+        # 3) 源码断言：第一次重启不弹提示；第二次重启用动画步骤弹窗；结果弹窗；桌面日志；界面按钮位置
+        try:
+            csrc = Path(core.__file__).read_text(encoding="utf-8")
+        except OSError:
+            csrc = ""
+        if csrc:
+            assert "set_progress(100, text=restart_txt, step=restart_step)" in csrc
+            assert "第 2 次重启" in csrc and "daemon=False" in csrc
+            assert "步骤 2 / 4 · 正在自动安装 NVIDIA 官方显卡驱动" in csrc
+            assert "lbl_pct" not in csrc, "百分比数字已移除"
+            assert "icon.ico" in csrc and "iconbitmap" in csrc and "set_app_user_model_id" in csrc
+            assert "def result_report_rows" in csrc and "def popup_result_report" in csrc
+            assert "popup_result_report(res, log=log)" in csrc
+            assert "def user_desktop_dir" in csrc and "def desktop_install_log_path" in csrc
+            assert "def install_log_append" in csrc and "def finish_install_log" in csrc
+            assert '"install_log": str(install_log_path() or "")' in csrc
+            assert "def uninstall_nvidia_driver" in csrc and "pnputil.exe" in csrc
+            assert "/delete-driver" in csrc and "/scan-devices" in csrc
+            assert "NVIDIA Corporation" in csrc and "Downloader" in csrc and "Installer2" in csrc
+        if not getattr(sys, "frozen", False):
+            import app as app_mod
+
+            asrc = Path(app_mod.__file__).read_text(encoding="utf-8")
+            assert "写入并试跑" not in asrc and "一键运行" in asrc
+            assert "core.shutdown_restart(15)" in asrc, "first restart should not pop notice"
+            assert "core.shutdown_restart(15, notice=" not in asrc, "first restart notice popup still present"
+            assert "core.install_log_append" in asrc and "core.begin_install_log" in asrc
+            assert "core.finish_install_log" in asrc
+            # “卸载显卡驱动”按钮已从“常用调优”移到右侧“回滚全部改动”下方
+            i_clear = asrc.index("self.btn_clear_all =")
+            i_uninst = asrc.index("self.btn_uninstall_driver =")
+            i_manual = asrc.index('text="手 动 安 装"')
+            assert i_clear < i_uninst < i_manual, (i_clear, i_uninst, i_manual)
+            assert asrc.count("self.btn_uninstall_driver =") == 1
+            for needle in ("btn_uninstall_driver", "卸载显卡驱动", "def _do_uninstall_driver",
+                           "def _after_uninstall_driver", "core.uninstall_nvidia_driver"):
+                assert needle in asrc, needle
+        return ("driver uninstall parser/entry OK; animated step popup OK; result popup OK; desktop log OK; "
+                "first restart w/o notice; second restart animated steps; uninstall button moved; tab=一键运行")
+
     chk("bundled assets", t_assets)
     chk("app icon", t_icon)
     chk("vendor imports", t_imports)
@@ -1057,11 +1301,13 @@ def run_selftest(out_path: str | None = None) -> int:
     chk("three-level verify_all schema", t_verify_schema)
     chk("startup integrity (embedded assets)", t_startup_integrity)
     chk("resource_path embedded _MEIPASS", t_resource_path_embedded)
+    chk("driver latest lookup (official API / fallback)", t_driver_lookup)
     chk("official driver download (stream/speed/cancel)", t_driver_download)
     chk("driver download dir (system Downloads)", t_driver_download_dir)
     chk("upstream v3.2.1 features (V19 0.04/GSP/Gen2/PCIe pause/notice popup)", t_v321_features)
     chk("SM unlock toggle (custom EFI + SM.CFG) / driver cleanup / persistent Gen3 retry", t_sm_toggle)
     chk("clear-all button (reset_all) / dry-run button removed", t_clear_all)
+    chk("driver uninstall / progress popup / first-restart no notice / tab rename", t_driver_uninstall_progress)
     lines.append("SELFTEST RESULT: " + ("PASS" if ok else "FAIL"))
     _write_report(lines, out_path)
     return 0 if ok else 1
@@ -1178,6 +1424,12 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and win.clean_driver.get() in (True, False)
                     and win._collect_oneclick_opts().get("sm_unlock") in (True, False)
                     and win._collect_oneclick_opts().get("clean_driver") in (True, False)
+                    # v1.4.9：标签页改为“一键运行” / 卸载显卡驱动按钮（已移到右侧回滚按钮下方）
+                    and "一键运行" in win.nb.tab(0, "text")
+                    and "写入并试跑" not in win.nb.tab(0, "text")
+                    and hasattr(win, "btn_uninstall_driver")
+                    and "卸载" in win.btn_uninstall_driver.cget("text")
+                    and win.btn_uninstall_driver.winfo_parent() == win.btn_clear_all.winfo_parent()
                 )
                 layout_ok = bool(
                     not hasattr(win, "btn_top")
@@ -1211,8 +1463,10 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and "cmp40hx-display-unlock" in _author_link_text("cat3399")
                     and "cmpunlocker" in _author_link_text("cyridd")
                 )
+                title_ok = bool(win.title().startswith("小小怪40HX一键解锁工具 v"))
                 all_ok = bool(
-                    persist_ok
+                    title_ok
+                    and persist_ok
                     and gen3_ok
                     and devid_ok
                     and retry_ok
@@ -1230,6 +1484,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                 lines = [
                     "GUI_OK" if all_ok else "GUI_FAIL one-click/Gen3/DEVID/retry/theme/popup/bundled/opts/layout check failed",
                     f"title={win.title()}",
+                    f"title_ok={title_ok}",
                     f"tabs={win.nb.index('end')}",
                     f"env_items={len(win.env_items)}",
                     f"geometry={win.winfo_width()}x{win.winfo_height()}",
@@ -1257,6 +1512,9 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     f"driver_route={win.driver_route.get()}",
                     f"sm_unlock={win.sm_unlock.get()} clean_driver={win.clean_driver.get()}",
                     f"clear_all_button={win.btn_clear_all.cget('text') if hasattr(win, 'btn_clear_all') else 'missing'}",
+                    f"uninstall_driver_button={win.btn_uninstall_driver.cget('text') if hasattr(win, 'btn_uninstall_driver') else 'missing'} "
+                    f"same_parent_as_clear_all={bool(hasattr(win, 'btn_uninstall_driver') and win.btn_uninstall_driver.winfo_parent() == win.btn_clear_all.winfo_parent())}",
+                    f"tab1={win.nb.tab(0, 'text').strip()}",
                     f"export_verify_button={win.btn_export_verify.cget('text') if hasattr(win, 'btn_export_verify') else 'missing'}",
                     f"driver_hint={win.lbl_driver.cget('text')[:120] if hasattr(win, 'lbl_driver') else 'missing'}",
                     f"new_opts_ok={new_opts_ok} verify_ok={verify_ok} layout_ok={layout_ok}",
@@ -1439,19 +1697,31 @@ def run_resume(out_path: str | None = None) -> int:
     import core
 
     lines: list[str] = []
+    ok_flag = None
 
     def _log(msg: str, level: str = "info") -> None:
         lines.append(f"[{level}] {msg}")
+        try:
+            core.install_log_append(msg, level)
+        except Exception:
+            pass
 
     try:
         res = core.oneclick_resume(log=_log)
         ok = bool(res.get("ok", True))
+        ok_flag = (None if res.get("reboot") else ok) if isinstance(res, dict) else ok
         head = f"RESUME: {'OK' if ok else 'FAILED'} skipped={res.get('skipped')} message={res.get('message') or ''}"
         _write_report([head, ""] + lines, out_path)
         return 0 if ok else 1
     except Exception as exc:
+        ok_flag = False
         _write_report([f"RESUME: ERROR -> {type(exc).__name__}: {exc}", ""] + lines, out_path)
         return 1
+    finally:
+        try:
+            core.finish_install_log(ok_flag, note="登录后自动续跑")
+        except Exception:
+            pass
 
 
 def _instance_mutex_handle():
@@ -1541,7 +1811,7 @@ def startup_integrity_gate() -> bool:
             except Exception:
                 pass
         else:
-            ctypes.windll.user32.MessageBoxW(0, body, "CMP40HX 显示解锁工具 · 启动失败", 0x10)
+            ctypes.windll.user32.MessageBoxW(0, body, "小小怪40HX一键解锁工具 · 启动失败", 0x10)
     except Exception:
         pass
     return False
@@ -1605,7 +1875,7 @@ def main() -> int:
         try:
             ctypes.windll.user32.MessageBoxW(
                 0,
-                "CMP40HX 显示解锁一键工具已在运行。\n"
+                "小小怪40HX一键解锁工具已在运行。\n"
                 "请切换到已打开的窗口；不要同时运行两个实例修改注册表 / ESP / 启动项。",
                 "已有一个实例在运行",
                 0x40,

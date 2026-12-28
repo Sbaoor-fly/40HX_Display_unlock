@@ -1,4 +1,4 @@
-"""CMP40HX 显示解锁一键工具 —— Tkinter 图形界面。"""
+"""小小怪40HX一键解锁工具 —— Tkinter 图形界面。"""
 
 from __future__ import annotations
 
@@ -388,6 +388,10 @@ class App(tk.Tk):
             lf.flush()
         except Exception:
             pass
+        try:
+            core.install_log_append(msg, level)
+        except Exception:
+            pass
 
     def ui_call(self, fn) -> None:
         self._q.put(("call", fn))
@@ -738,7 +742,7 @@ class App(tk.Tk):
         self.tab_install = tk.Frame(self.nb, bg=BG)
         self.tab_verify = tk.Frame(self.nb, bg=BG)
         self.tab_author = tk.Frame(self.nb, bg=BG)
-        self.nb.add(self.tab_install, text="  1 · 写入并试跑  ")
+        self.nb.add(self.tab_install, text="  1 · 一键运行  ")
         self.nb.add(self.tab_verify, text="  2 · 验证与文档  ")
         self.nb.add(self.tab_author, text="  3 · 关于作者  ")
         self._build_tab_install()
@@ -847,7 +851,7 @@ class App(tk.Tk):
         left = tk.Frame(header, bg=NAVY)
         left.pack(side="left", padx=24, pady=10)
         tk.Label(
-            left, text="CMP 40HX 显示输出解锁工具", font=(self.font, 17, "bold"), fg="#f8fafc", bg=NAVY
+            left, text="小小怪40HX一键解锁工具", font=(self.font, 17, "bold"), fg="#f8fafc", bg=NAVY
         ).pack(side="left")
         # v1.4.6：标题副标题行与顶部警告条已移除，“↑ 回到顶部”/“关于作者”快捷按钮于 v1.4.7 删除；
         # 顶栏右侧仅保留“风险说明”按钮（原在警告条右侧）与设备徽标。
@@ -1072,7 +1076,7 @@ class App(tk.Tk):
             )
             tip = (
                 f"⚠ {bad_dev} 设备没有可用驱动（{info.get('devid_no_driver_problem') or '设备未接管'}）："
-                "请到“1 · 写入并试跑”页的“常用调优”区点“恢复原生 1F0B”后重启，或装官方驱动 621.40 / 621.47"
+                "请到“1 · 一键运行”页的“常用调优”区点“恢复原生 1F0B”后重启，或装官方驱动 621.40 / 621.47"
             )
         self._set_tooltip(self.lbl_env_summary, tip)
         try:
@@ -1272,7 +1276,7 @@ class App(tk.Tk):
             self.log(
                 f"⚠ 检测到进阶设备 ID {(info.get('devid_no_driver') or '').upper()} 已启用但当前没有可用驱动"
                 f"（{info.get('devid_no_driver_problem') or '设备未接管'}）：nvlddmkm 未运行，nvidia-smi / Gen3 任务都会失败。"
-                "处理方法：“1 · 写入并试跑”页的“常用调优”区点“恢复原生 1F0B”后重启；"
+                "处理方法：“1 · 一键运行”页的“常用调优”区点“恢复原生 1F0B”后重启；"
                 "或安装官方未修改驱动 621.40 / 621.47 再使用 2070 / 2060 SUPER 模式。",
                 "warn",
             )
@@ -1732,12 +1736,13 @@ class App(tk.Tk):
         self._refresh_driver_hint()
         self._refresh_devid_hint()
         self._save_cfg()
-        self.log("启动选择：2070 / 2060S 模式（方案 A，需要 NVIDIA 官方驱动 621.40 / 621.47）", "info")
+        self.log("启动选择：2070 / 2060S 模式（方案 A，需要 NVIDIA 官方驱动）", "info")
         if self._driver_package() is not None:
             return
         ok = messagebox.askyesno(
             "自动下载 NVIDIA 官方驱动",
-            "是否自动下载 NVIDIA 官方驱动（621.40，Win10/11 64bit DCH WHQL，约 1.0 GB）？\n\n"
+            "是否自动下载 NVIDIA 官方最新驱动（Win10/11 64bit DCH WHQL，约 1.0 GB）？\n\n"
+            "开始下载前会先查询 NVIDIA 官网的当前最新版下载链接；查不到时自动改用内置备用地址。\n"
             f"保存位置：{core.driver_download_dir()}\n"
             "下载过程会显示实时下载速度、进度与剩余时间，可随时取消。\n\n"
             "选择“否”可稍后手动放入，或在“驱动包”栏点“选择…”指定已有安装包。",
@@ -1779,7 +1784,7 @@ class App(tk.Tk):
         ).pack(anchor="w", padx=18, pady=(11, 0))
         tk.Label(
             head,
-            text="621.40 / 621.47 · Win10/11 64bit DCH WHQL · 自动切换国内镜像",
+            text="NVIDIA 官方最新版 · Win10/11 64bit DCH WHQL · 自动切换国内镜像",
             font=(self.font, 8),
             bg=NAVY,
             fg="#94a3b8",
@@ -1788,7 +1793,7 @@ class App(tk.Tk):
         body = tk.Frame(win, bg=CARD)
         body.pack(fill="both", expand=True, padx=18, pady=(12, 4))
         self._dl_name = tk.Label(
-            body, text="准备连接下载服务器…", font=(self.font, 10, "bold"), bg=CARD, fg=TEXT, anchor="w"
+            body, text="准备查询 NVIDIA 官方最新驱动链接…", font=(self.font, 10, "bold"), bg=CARD, fg=TEXT, anchor="w"
         )
         self._dl_name.pack(fill="x")
         self._dl_bar = ttk.Progressbar(body, mode="determinate", maximum=1000, length=540)
@@ -1839,11 +1844,11 @@ class App(tk.Tk):
 
         self._dl_cancel = threading.Event()
         self._dl_q: queue.Queue = queue.Queue()
-        self.log("开始下载 NVIDIA 官方驱动（自动选择镜像）…", "info")
+        self.log("开始下载 NVIDIA 官方驱动（先查询官网最新版链接，再自动切换镜像）…", "info")
 
         def worker() -> None:
             try:
-                path = core.download_driver_package(progress=self._dl_q.put, cancel_event=self._dl_cancel)
+                path = core.download_driver_package(progress=self._dl_q.put, cancel_event=self._dl_cancel, log=self.log)
                 self._dl_q.put({"phase": "_ok", "path": str(path)})
             except core.DriverDownloadCancelled:
                 self._dl_q.put({"phase": "_cancel"})
@@ -1881,6 +1886,19 @@ class App(tk.Tk):
     def _update_download_view(self, msg: dict) -> None:
         phase = msg.get("phase")
         fname = msg.get("file") or "NVIDIA 官方驱动"
+        if phase == "lookup":
+            if getattr(self, "_dl_name", None) is not None:
+                self._dl_name.configure(text="正在查询 NVIDIA 官方最新驱动链接…")
+                self._dl_stat.configure(text="正在向 NVIDIA 官网查询最新版本（约 1～3 秒）")
+            return
+        if phase == "lookup_done":
+            ver = str(msg.get("version") or "")
+            date = str(msg.get("date") or "")
+            if getattr(self, "_dl_name", None) is not None:
+                self._dl_name.configure(text=f"已找到官方最新版：{ver or 'NVIDIA 官方驱动'}")
+                bits = [x for x in (ver, date, "Win10/11 64bit DCH WHQL") if x]
+                self._dl_stat.configure(text=" · ".join(bits) + " · 即将开始下载")
+            return
         if phase == "connecting":
             if getattr(self, "_dl_name", None) is not None:
                 self._dl_name.configure(text=f"正在连接：{fname}")
@@ -1973,7 +1991,7 @@ class App(tk.Tk):
             )
 
     # ------------------------------------------------------------------ #
-    # Tab 1 · 写入并试跑
+    # Tab 1 · 一键运行
     # ------------------------------------------------------------------ #
     def _build_tab_install(self) -> None:
         inner = self._scrollable(self.tab_install)
@@ -2127,6 +2145,14 @@ class App(tk.Tk):
             "清除后重启可能没有显示输出，请先准备核显 / 远程桌面 / 恢复 U 盘",
         )
         self._btn(right, "回滚全部改动", self._rollback_all, "danger").pack(fill="x", pady=(8, 0))
+        self.btn_uninstall_driver = self._btn(right, "卸载显卡驱动", self._do_uninstall_driver, "danger")
+        self.btn_uninstall_driver.pack(fill="x", pady=(8, 0))
+        self._attach_tooltip(
+            self.btn_uninstall_driver,
+            "彻底卸载当前 NVIDIA 显卡驱动（等同第三方“显卡驱动卸载”加强版）：停止 NVIDIA 服务、"
+            "删除 DriverStore 里全部 NVIDIA 驱动包并复检、清理 NVIDIA 显示类键残留（先备份）和安装缓存。"
+            "卸载后屏幕可能闪黑、分辨率变化，需要重启；重启后再点“一键执行”重装官方驱动并重写解锁键",
+        )
 
         # 手动安装分隔条（v1.4.6）：把自动安装（一键卡片）与下面的分步手动操作隔开
         sep = tk.Frame(tab, bg=BG)
@@ -2598,7 +2624,7 @@ class App(tk.Tk):
         info.pack(side="left", fill="x", expand=True)
         tk.Label(info, text=AUTHOR_NAME, font=(self.font, 16, "bold"), bg=CARD, fg=TEXT, anchor="w").pack(fill="x")
         tk.Label(
-            info, text="项目作者 / 维护者 · ASUS CMP 40HX 显示输出解锁工具",
+            info, text="项目作者 / 维护者 · 小小怪40HX一键解锁工具",
             font=(self.font, 9), bg=CARD, fg=MUTED, anchor="w",
         ).pack(fill="x", pady=(1, 0))
         self.lbl_author_github = self._link_label(info, AUTHOR_GITHUB, AUTHOR_GITHUB, key="author")
@@ -2764,6 +2790,11 @@ class App(tk.Tk):
         self.status_var.set(f"失败：{title}")
         msg = str(exc) or type(exc).__name__
         self.log(f"✘ {title} 失败：{msg}", "err")
+        if title.startswith("一键安装"):
+            try:
+                core.finish_install_log(False, note="安装异常终止")
+            except Exception:
+                pass
         messagebox.showerror("操作失败", msg, parent=self)
 
     # ------------------------------------------------------------------ #
@@ -3519,6 +3550,70 @@ class App(tk.Tk):
 
         self.run_task("一键恢复原生 1F0B", task, on_done=done)
 
+    def _do_uninstall_driver(self) -> None:
+        if not self._require_admin():
+            return
+        if not self._confirm_impacts(
+            "确认卸载 NVIDIA 显卡驱动",
+            "彻底卸载 NVIDIA 显卡驱动（加强版，等同第三方“显卡驱动卸载”）：停服务 → 删全部 NVIDIA 驱动包 → 清显示类键残留与安装缓存。",
+            [
+                "停止 NVIDIA 服务：NVDisplay.ContainerLocalSystem / NvContainerLocalSystem / NvTelemetryContainer / nvlddmkm",
+                "用 pnputil 删除 DriverStore 里【全部】NVIDIA 驱动包（nv_dispi / nv_dispig / nvhda / nvppc / nvvad / nvpcf 等）并复检残留",
+                "删除遗留的 NVIDIA 显示类键（0001/0002/0003…：含旧的 RMPcieLinkSpeed=5、vbios、显示键、旧驱动记录）；删除前自动导出 .reg 备份",
+                "清理 NVIDIA 安装缓存（ProgramData\\NVIDIA Corporation\\Downloader、Installer2、C:\\NVIDIA）",
+                "重新扫描设备（pnputil /scan-devices）；设备会变成「3D 视频控制器」/无驱动状态",
+            ],
+            warnings=[
+                "卸载期间屏幕可能闪烁或黑一下、分辨率会临时变化，请不要关闭电脑，等完成后再重启",
+                "卸载后需要重启电脑；重启后再点“一键执行”，它会重新安装 NVIDIA 官方驱动并重写 2070 / DP / Gen3 全部解锁键",
+                "本机若有多张 NVIDIA 显卡，它们的驱动也会被一并卸载；EFI 解锁配置和启动项不受影响",
+            ],
+            default_yes=False,
+        ):
+            return
+
+        def task():
+            return core.uninstall_nvidia_driver(log=self.log)
+
+        self.run_task("卸载 NVIDIA 显卡驱动", task, on_done=self._after_uninstall_driver)
+
+    def _after_uninstall_driver(self, res: dict) -> None:
+        res = res if isinstance(res, dict) else {"ok": False, "error": "未知错误"}
+        summary = res.get("summary") or (
+            f"驱动包已删 {len(res.get('removed') or [])} 个（复检残留 {len(res.get('left') or [])} 个），"
+            f"显示类键已清 {len(res.get('class_removed') or [])} 个"
+        )
+        left = res.get("left") or []
+        if res.get("ok"):
+            self.lbl_gen3.configure(
+                text=f"✔ 已卸载 NVIDIA 显卡驱动：{summary}"
+                     + ("（仍有残留，可重启后再卸载一次）" if left else "")
+                     + "；请重启后重新点“一键执行”装回官方驱动",
+                fg=AMBER if left else OK,
+            )
+            self._refresh_env()
+            extra = ""
+            if res.get("backup_dir"):
+                extra += f"\n显示类键备份：{res['backup_dir']}"
+            msg = (
+                f"卸载完成：{summary}。\n\n"
+                "设备现在应为「3D 视频控制器」/无驱动状态（分辨率可能临时变化、屏幕可能黑一下，属正常）。\n"
+                "请重启电脑；重启后点“一键执行”，程序会重新安装 NVIDIA 官方驱动并重写 2070 / DP / Gen3 全部解锁键。"
+                + extra
+            )
+            if messagebox.askyesno("卸载完成", msg + "\n\n是否现在重启（5 秒后）？", parent=self):
+                core.shutdown_restart(5)
+                self.log("已发出重启命令（5 秒后重启）。", "warn")
+        else:
+            err = res.get("error") or "请查看日志"
+            self.lbl_gen3.configure(text=f"▲ 卸载显卡驱动未完成：{err}", fg=AMBER)
+            self._refresh_env()
+            messagebox.showwarning(
+                "卸载未完成",
+                f"卸载 NVIDIA 显卡驱动失败：{err}\n\n请查看界面日志后重试。",
+                parent=self,
+            )
+
     def _do_gen3_retry_install(self) -> None:
         if not self._require_admin():
             return
@@ -3595,7 +3690,7 @@ class App(tk.Tk):
             ],
             warnings=[
                 "建议保持 DEVID 关闭（原生 1F0B），或先安装官方未修改驱动 621.40 / 621.47 再开启",
-                "已开启并出现不认卡：到“1 · 写入并试跑”页的“常用调优”区点“恢复原生 1F0B”后重启",
+                "已开启并出现不认卡：到“1 · 一键运行”页的“常用调优”区点“恢复原生 1F0B”后重启",
             ],
             default_yes=False,
         )
@@ -3790,6 +3885,11 @@ class App(tk.Tk):
         ):
             return
         self._oneclick_opts = dict(opts)
+        try:
+            lp = core.begin_install_log()
+            self.log(f"本次安装日志将同步保存到桌面：{lp}", "head")
+        except Exception:
+            pass
         self.lbl_one_click.configure(text=f"正在执行一键安装 / 修复（方案 {route}）…", fg="#1e40af")
         self.run_task(
             f"一键安装 / 修复（方案 {route}）",
@@ -3833,6 +3933,8 @@ class App(tk.Tk):
             + " · 电源保护（保持原方案 / ASPM 关 / 睡眠从不 / 快速启动关 / 休眠关）",
             fg=OK,
         )
+        lp = core.install_log_path()
+        log_hint = f"\n本次安装日志已保存到桌面：{lp}" if lp else ""
         if needs:
             parts = [f"✔ 已完成当前阶段（方案 {route}，{summary}）"]
             if route == "A" and stage == "driver":
@@ -3853,29 +3955,14 @@ class App(tk.Tk):
                    if route == "A" and stage == "driver" else "")
                 + ("登录后 25 秒“40HX OneClick Resume”会自动续跑并做完整校验（失败自动回滚）。\n" if resume_reg
                    else "未注册续跑任务：重启登录后请再次运行“一键执行”，或手动运行 程序 --resume。\n")
-                + "\n是否现在重启（15 秒后，可用 shutdown /a 取消）？"
+                + log_hint
+                + "\n\n是否现在重启（15 秒后，可用 shutdown /a 取消）？"
             )
             self._refresh_env()
             if messagebox.askyesno("即将重启", body, parent=self):
-                if route == "A" and stage == "driver":
-                    notice_txt = (
-                        "一键安装当前阶段已完成，电脑将在 15 秒后自动重启。\n\n"
-                        "重启登录后会自动静默安装新的 NVIDIA 显卡驱动，并完成显示解锁后再重启一次。\n"
-                        "安装驱动期间屏幕可能闪烁或黑屏数次——请一定不要关闭电脑，也不要断电！\n\n"
-                        "（如需取消重启：管理员命令行执行 shutdown /a）"
-                    )
-                elif deferred:
-                    notice_txt = (
-                        "电脑将在 15 秒后自动重启。\n\n"
-                        "重启登录后会自动续跑：安装 / 确认官方驱动并写入显示解锁，请一定不要关闭电脑，也不要断电！\n"
-                        "（如需取消重启：管理员命令行执行 shutdown /a）"
-                    )
-                else:
-                    notice_txt = (
-                        "电脑将在 15 秒后自动重启，让解锁 EFI / 驱动 / PCIe 设置生效。\n\n"
-                        "请不要关闭电脑，也不要断电。\n（如需取消重启：管理员命令行执行 shutdown /a）"
-                    )
-                core.shutdown_restart(15, notice=notice_txt)
+                # 第一次重启：用户刚在这里确认过重启，不再重复弹出“请不要关闭电脑”提示框；
+                # 第二次重启（重启登录后自动续跑）会弹出带动画进度条 + 步骤的“请不要关闭电脑”提示。
+                core.shutdown_restart(15)
                 self.log("已发出重启命令（15 秒后重启，可用 shutdown /a 取消）。", "warn")
         else:
             self.lbl_one_click.configure(text=f"✔ 一键安装 / 修复完成（方案 {route}，{summary}），无需重启", fg=OK)
@@ -3884,9 +3971,14 @@ class App(tk.Tk):
                 "完成",
                 f"一键安装 / 修复已完成（方案 {route}；{summary}）。\n"
                 "官方显示配置、高刷恒频修复、Gen3 与电源保护均已应用并回读通过。\n\n"
-                "可在“3 · 验证”页运行三级校验确认安装完整。",
+                "可在“3 · 验证”页运行三级校验确认安装完整。"
+                + log_hint,
                 parent=self,
             )
+        try:
+            core.finish_install_log(None, note="第一阶段完成，等待重启后续跑" if needs else "安装完成")
+        except Exception:
+            pass
 
     def _rollback_all(self) -> None:
         if not self._require_admin():
@@ -3962,7 +4054,7 @@ class App(tk.Tk):
         ).pack(anchor="w", padx=18, pady=(11, 0))
         tk.Label(
             head,
-            text=f"CMP40HX 显示输出解锁工具 · v{core.APP_VERSION} · 操作前请完整阅读",
+            text=f"小小怪40HX一键解锁工具 · v{core.APP_VERSION} · 操作前请完整阅读",
             font=(self.font, 8),
             bg=NAVY,
             fg="#94a3b8",
@@ -4060,5 +4152,9 @@ class App(tk.Tk):
 
 
 def run_gui() -> None:
+    try:
+        core.set_app_user_model_id()
+    except Exception:
+        pass
     app = App()
     app.mainloop()
