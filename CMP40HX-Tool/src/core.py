@@ -35,7 +35,7 @@ import winreg
 from pathlib import Path
 
 APP_NAME = "小小怪40HX一键解锁工具"
-APP_VERSION = "1.4.9"
+APP_VERSION = "1.4.10"
 REPO_URL = "https://github.com/cat3399/cmp40hx-display-unlock"
 UPSTREAM_URL = "https://github.com/Cyridd/cmpunlocker"
 COMMUNITY_PACKAGE = "40HX-Silent-Boot-v3.1.0"
@@ -3582,7 +3582,7 @@ def shutdown_restart(delay_seconds: int = 5, notice: str | None = None, notice_t
 # 说明：以下定义在运行时覆盖本文件前部的旧版同名实现，保留旧常量与旧解析器
 #       以兼容自检；新逻辑全部使用官方 40HXInstaller v3.2.1。
 # =========================================================================== #
-APP_VERSION = "1.4.9"
+APP_VERSION = "1.4.10"
 
 V321_DIR_REL = "assets/vendor/v321"
 ESP_EFI_PATH = r"\EFI\40HX\40HXUNLK.EFI"
@@ -8570,8 +8570,7 @@ def _resume_driver(state: dict, log=None) -> dict:
             _upd(None,
                  "步骤 2 / 4 · 正在自动安装 NVIDIA 官方显卡驱动",
                  "安装约需 3–10 分钟，屏幕可能闪烁或黑屏数次，属正常现象。\n"
-                 "请勿关机、勿重启、勿断电，也不要强制结束本程序。\n"
-                 "进度条会一直流动，代表仍在安装中（不显示百分比，避免长时间停在同一个数字）。")
+                 "请勿关机、勿重启、勿断电，也不要强制结束本程序。")
             try:
                 if state.get("clean_driver", True):
                     clean_nvidia_driver_residue(log=log)
