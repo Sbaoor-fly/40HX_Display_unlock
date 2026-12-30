@@ -3,6 +3,64 @@
 小小怪40HX一键解锁工具（主工具 `CMP40HX_DisplayUnlock_Tool.exe` + 一键还原 `CMP40HX_Reset_All.exe`）的版本变更记录。
 只保留对使用者有用的信息，最新版本在前。
 
+## v1.5.0（2026-12-30）
+
+**新增：J1 DP++（被动式 DP→HDMI 转接线 / 转接头支持）**
+- 界面“V19 启用 GSP”下方新增复选框 **“J1 DP++（被动 DP→HDMI 转接线）”**（默认不勾，随配置保存为 `display_dpplus`）：
+  只适用于显示器接 J1（DP 口）且中间使用**无源（被动式）DP→HDMI 转接线/转接头**的场景；
+  原生 DP 显示器、带芯片的有源 DP→HDMI 转换器或 J5（DVI/HDMI）口**不要勾选**。
+  可与“V19 启用 GSP”同时勾选（同时勾选仅 2070 / 2060S 模式有效，调用 `-display-enable-dpplus-gsp`）；
+  方案 B（原生 1F0B）也可使用 DP++（调用 `-display-enable-dpplus`，GSP 会被忽略）。
+- **上游组件升级到 `7d56b33`**（`Add J1 DP++ and optional GSP support to the Windows installer`，2026-12-28，
+  父提交 v3.2.1 `7fbf611`）：上游尚未为新功能打 tag / 发 Release，本工具按上游源码自行编译并内置：
+  - `40HXInstaller.exe` 8,924,160 B，SHA256 `af22461eeab115ee0182f4ae9c3efc43cc849b63d8f71e5b0c3322c0d4d468cc`；
+  - `40HXCheck.exe` 4,844,032 B，SHA256 `b5160fb25f5f93c669be82813f56dabc5e96721380dd0ff17fab21af3a436e42`；
+  - `40HXUninstaller.exe` 4,359,680 B，SHA256 `cae96d12a12a2dcf5e6be9534501ca9556e2004fd55ffab4c02ec105a6c67d10`。
+    （Go 1.27.5，`CGO_ENABLED=0`，`-trimpath -ldflags="-H=windowsgui -s -w"`；对应源码 commit `7d56b33`）
+  - 同步新版 `display/patch_vbios.py`（18,544 B，`f4f15936…`，新增 `--profile dpplus`）、`display/generate_v19.py`
+    （2,254 B，`f3af2e44…`）、`display/LICENSE`（1,132 B，`9d899e02…`，新增 caot60002/cmp40hx-dpplus 的 MIT 声明）与上游
+    `README-upstream-v3.2.1.md` / `README-package-v3.2.1.md` / `FORK_CHANGES-upstream-v3.2.1.md`。
+  - 该提交未修改 EFI：官方 FULL EFI（`627fa2c0…`）与自编译 SM 可切换 EFI（`ecefa104…`）保持不变；V19 原版镜像不变。
+- 安装器新增参数：`-display-enable-dpplus <rom|v19>`（1F0B / 1F06 / 1F07，GSP 关）与
+  `-display-enable-dpplus-gsp <rom|v19>`（仅 1F06 / 1F07 且 GSP 开）。`core.display_action_for()` 按 设备 × GSP × DP++ 选择参数；
+  DP++ 镜像是标准 V19 改 8 个块（24 字节）：0.06 → `8664544f…`、0.04 → `46842511…`；仍为注册表 `vbios` 软件覆盖，不刷写显卡 VBIOS。
+- **高刷显存恒频补丁**扩展支持 0.06 变体 DP++ 镜像（DP++ + 恒频 → `45b1069f…`，幂等、可逆）；0.04 变体仍不支持。
+  `vbios_state()` 新增 `dpplus` 识别（DP++ 原版 / DP++ 恒频版）；`undo_stripe_fix()` 还原为 DP++ 原版；
+  `display_enable()` 写入后回读校验 `vbios` 确实为 DP++ 镜像。
+- 一键流程：保存 `display_dpplus` 到状态文件，重启后 `--resume` 续跑按原勾选调用正确参数；计划 / 命令 / 确认弹窗同步提示；
+  取消勾选后重新一键即可切回标准 V19；回滚仍走官方 `-display-disable`（新版安装器兼容 V19 与 DP++ 镜像）。
+- 校验 / 结果弹窗：`verify_all` 接受标准 V19 与 DP++ 镜像，显示“J1 DP++ 镜像（被动 DP→HDMI 转接线）”；
+  结果弹窗“显示解锁配置”组新增 `display_dpplus` 项；显示键一致性检查改为按注册表实际 GSP 状态自动判断
+  （顺带修复 GSP 开启时 `EnableGpuFirmware` 校验误报）；自定义 VBIOS 输入也识别已生成的 DP++ 镜像（仅勾选 DP++ 时允许）。
+- 试验提示：确认弹窗注明仅适用于 J1 被动式 DP→HDMI 转接线/转接头；上游目前 1F07 约 12 小时稳定（开 GSP 也有成功报告），
+  **1F06（2060S 模式）与 0.04 版 ROM 的物理输出仍待验证**。
+- 自检：新增第 29 项 `t_dpplus`（DP++ 镜像生成与哈希、恒频补丁/撤销、8 种参数组合、计划与命令、自定义镜像门槛、
+  内置安装器 `has_dpplus`、界面断言）；更新 `t_installer_kind`、`t_v321_features` 与 `--gui-selftest`（`display_dpplus`）。
+- 文档：`README.md`、工具 `README.md`、`使用说明.txt`、`08-上游v3.2.1-修复指南.md`、`09-上游v3.2.1-说明.md`、
+  `assets/vendor/README-来源.txt` 同步。
+
+**修复 / 增强：“清除所有改动”与一键还原彻底清理 + 第二次重启驱动安装失败弹窗**
+- “清除所有改动”与独立 `CMP40HX_Reset_All.exe` 共用 `reset_all.py` 完整实现（内置按钮传入 `include_self=False`
+  只跳过结束界面自己；仍会结束 40HXInstaller / 40HXCheck / 40HXUninstaller 残留进程），并补充此前容易清不干净的项目：
+  - 备份并删除策略注册表键 `HKLM\SOFTWARE\40HXUnlock`、`HKLM\SOFTWARE\WOW6432Node\40HXUnlock`、
+    `HKCU\Software\40HXUnlock` 与 `HKLM\SOFTWARE\CMP40HX`（含官方 PCIe 暂停记录 `PCIePaused`）；
+  - 官方 `-display-disable` 之后兜底清除残留的 V19 / DP++ `vbios`、显示实验值（新增 `DisableDynamicPstate`、
+    `RmForceEnableGen2`）、`RMPcieLinkSpeed=0x5` 与冲突键（`RmDisableGsp` 等）；官方备份
+    `CMP40HXDisplayBackupV1` 仍在时明确报未完成；
+  - 旧版驱动服务 / 文件新增 `40hx_bridge` / `40hx_early` / `40hx_early-d`（`.sys`）；
+  - UEFI 启动项从只扫 `Boot0000`–`Boot000F` 扩展为全部 `Boot0000`–`Boot00FF`，并清理 ESP 根目录
+    `40hx_log.txt`、`\EFI\Boot` 内其它 40HX 文件、ESP 根目录 40HX 残留；
+  - 数据目录删除加 3 次重试（被杀软 / 索引器短暂占用时自动结束辅助进程再删），避免留下半删目录；
+  - 重置后复核新增策略键、显示类注册表残留、Run/RunOnce 启动项、UEFI 全部 Boot 槽位与 ESP 残留检查，
+    仍不干净会明确报“清除未完成”而不是误报成功。
+- **第二次重启续跑（自动装 NVIDIA 官方驱动阶段）失败时弹窗提醒**：新增 `popup_resume_failure`
+  （红色错误弹窗，列出失败原因、处理建议与桌面安装日志路径，5 分钟自动关闭或手动关闭）；
+  `_resume_driver` 内所有失败分支（DEVID 未生效、缺少驱动包、驱动静默安装失败、静默安装抛异常、
+  显示配置复位 / 目标设备 / 预检失败、其它未捕获异常）都会先关闭进度弹窗再弹出失败提醒，
+  `--resume` 顶层异常也有兜底弹窗；不再出现进度弹窗默默消失、用户不知道失败的情况。
+- 自检同步：`t_clear_all` 增加策略键 / 显示兜底 / 旧驱动 / 16 槽以上 Boot 扫描断言；`t_driver_uninstall_progress`
+  增加失败弹窗签名、图标、NO_POPUP 与源码断言。
+
 ## v1.4.10（2026-12-30）
 
 **修复**

@@ -384,6 +384,18 @@ def run_selftest(out_path: str | None = None) -> int:
             assert r321["exists"] is True and r321["kind"] == "v3.2.1", r321
             assert r321["devid_aware"] is True and r321["display_aware"] is True, r321
             assert r321["has_gen2"] is True and r321["has_gsp"] is True and r321["has_pcie_resume"] is True, r321
+            assert r321["has_dpplus"] is False, r321
+            # 上游 7d56b33 起：带 J1 DP++ 的新版安装器（仍识别为 v3.2.1 + has_dpplus）
+            v321d = d / "inst321d.exe"
+            v321d.write_bytes(
+                b"MZ" + b"\x00" * 100
+                + b"-display-enable-swap -display-enable -display-enable-swap-gsp -display-status -devid-swap "
+                  b"-gen3-enable -gen2-only -gen2-enable -pcie-resume -gen3-delay-ms DEVID.CFG DISPLAY.CFG "
+                  b"-display-enable-dpplus -display-enable-dpplus-gsp"
+            )
+            r321d = core.detect_installer_kind(v321d)
+            assert r321d["exists"] is True and r321d["kind"] == "v3.2.1" and r321d["has_dpplus"] is True, r321d
+            assert "DP++" in r321d["note"], r321d
             # v3.2.0 官方安装器（无 Gen2-only / GSP / pcie-resume）：仍识别为兼容旧版
             v320 = d / "inst320.exe"
             v320.write_bytes(
@@ -422,12 +434,13 @@ def run_selftest(out_path: str | None = None) -> int:
             assert bi["exists"] is True and bi["bundled"] is True, bi
             assert bi["kind"] == "v3.2.1" and bi["devid_aware"] is True and bi["display_aware"] is True, bi
             assert bi["has_gen2"] is True and bi["has_gsp"] is True and bi["has_pcie_resume"] is True, bi
+            assert bi["has_dpplus"] is True and "DP++" in bi["note"], bi
             assert bi["size"] == core.BUNDLED_INSTALLERS["v321"]["size"], bi
             assert bi["sha256"] == core.BUNDLED_INSTALLERS["v321"]["sha256"], bi
             assert core.installer_devid_problem(bi, "1f07") is None
             return (
-                "installer v3.2.1 (gen2/gsp/pcie-resume) / v3.2.0 / v3.1.5 / v3.1.0 / legacy(old, no DEVID) / "
-                "unknown / missing detected; bundled v3.2.1 installer size/SHA256/devid+display aware OK"
+                "installer v3.2.1 (gen2/gsp/pcie-resume/dpplus) / v3.2.0 / v3.1.5 / v3.1.0 / legacy(old, no DEVID) / "
+                "unknown / missing detected; bundled v3.2.1+DP++ installer size/SHA256/devid+display+dpplus aware OK"
             )
         finally:
             shutil.rmtree(d, ignore_errors=True)
@@ -970,7 +983,7 @@ def run_selftest(out_path: str | None = None) -> int:
         assert prof_off.get("EnableGpuFirmware") == 0 and prof_off.get("RmDisableGspLoad") == 1, prof_off
         # 4) 一键默认选项 / Gen2-only / GSP 计划与命令
         o = core._norm_opts(None)
-        assert o["pcie_mode"] == "gen3" and o["display_gsp"] is False and o["vbios_dump"] == "", o
+        assert o["pcie_mode"] == "gen3" and o["display_gsp"] is False and o["display_dpplus"] is False and o["vbios_dump"] == "", o
         assert core._norm_opts({"pcie_mode": "gen2-only"})["pcie_mode"] == "gen2"
         plan2 = core.oneclick_plan({"route": "B", "pcie_mode": "gen2"})
         cmds2 = core.oneclick_plan_commands({"route": "B", "pcie_mode": "gen2"})
@@ -1121,11 +1134,45 @@ def run_selftest(out_path: str | None = None) -> int:
         assert "include_self" in _inspect.signature(reset_all.stop_running).parameters
         for func in ("make_backup", "rollback_registry_direct", "cleanup_esp", "remove_tool_tasks",
                      "remove_extra_boot_entries", "remove_startup_values", "remove_legacy_drivers",
-                     "cleanup_state_dirs", "verify_after", "dry_run"):
+                     "cleanup_state_dirs", "verify_after", "dry_run",
+                     "scan_40hx_boot_slots", "scan_startup_values", "cleanup_policy_keys",
+                     "cleanup_leftover_display_registry"):
             assert callable(getattr(reset_all, func)), func
         for task_name in ("40HX PCIe Gen3 Bring-up", "40HX RMPcieLinkSpeed Guard", "40HX Unlock",
                           "40HX Display Unlock Test"):
             assert task_name in reset_all.TASK_NAMES, task_name
+        # 完整 resetall 新增清理项：旧驱动 / 策略键 / 显示兜底值 / 全 BootXXXX 扫描
+        for fn in ("40hx_bridge.sys", "40hx_early.sys", "40hx_early-d.sys"):
+            assert fn in reset_all.LEGACY_DRIVER_FILES, fn
+        assert any(k[1].lower().endswith("40hxunlock") for k in reset_all.POLICY_REG_KEYS), reset_all.POLICY_REG_KEYS
+        assert any(k[1].lower().endswith("cmp40hx") for k in reset_all.POLICY_REG_KEYS), reset_all.POLICY_REG_KEYS
+        for v in ("DisableDynamicPstate", "RmForceEnableGen2", "RMPcieLinkSpeed"):
+            assert v in reset_all.DISPLAY_EXPERIMENTAL_VALUES, v
+        import struct as _struct
+
+        class _FakeBootH:
+            def read_var(self, name):
+                if name == "BootOrder":
+                    return _struct.pack("<2H", 0x0001, 0x0012)
+                if name == "Boot0012":
+                    return b"raw"
+                return None
+
+            def parse_load_option(self, raw):
+                return (1, "40HX Unlock", b"\x00")
+
+        _hits, _order = reset_all.scan_40hx_boot_slots(_FakeBootH())
+        assert _hits == [0x12] and _order == [0x0001, 0x0012], (_hits, _order)
+        try:
+            rsrc = Path(reset_all.__file__).read_text(encoding="utf-8")
+        except OSError:
+            rsrc = ""
+        if rsrc:
+            assert "range(0x100)" in rsrc, "boot scan must cover Boot0000..Boot00FF"
+            assert "def cleanup_policy_keys" in rsrc and "def cleanup_leftover_display_registry" in rsrc
+            assert "def scan_startup_values" in rsrc and "def scan_40hx_boot_slots" in rsrc
+            assert "策略注册表键仍存在" in rsrc and "仍残留 V19 / DP++ vbios" in rsrc
+            assert "RmForceEnableGen2" in rsrc and "DisableDynamicPstate" in rsrc
         if not getattr(sys, "frozen", False):
             root = reset_all.default_workspace_root()
             assert root == Path(__file__).resolve().parents[2], root
@@ -1140,7 +1187,8 @@ def run_selftest(out_path: str | None = None) -> int:
                 assert needle in asrc, needle
             wrapper = (root / "CMP40HX-Reset-All.py").read_text(encoding="utf-8")
             assert "import reset_all" in wrapper and "reset_all.run_reset(" in wrapper, "wrapper"
-        return "clear-all button -> reset_all.run_reset OK; dry-run button removed; wrapper shares module"
+        return ("clear-all button -> reset_all.run_reset (full shared impl: policy keys / display leftovers / "
+                "legacy drivers / 256-slot UEFI scan / post-verify) OK; dry-run button removed; wrapper shares module")
 
     def t_driver_uninstall_progress():
         """卸载显卡驱动按钮 / 移植的 NVIDIA 驱动卸载 / 第二次重启进度弹窗 / 第一次重启不弹提示。"""
@@ -1206,10 +1254,20 @@ def run_selftest(out_path: str | None = None) -> int:
         assert "显示解锁配置" in by_title and by_title["显示解锁配置"]["level"] == "fail", rows
         assert "vbios" in by_title["显示解锁配置"]["detail"], rows
         assert hasattr(core, "popup_result_report")
+        # 2b2) 第二次重启安装驱动失败弹窗（err 图标 + 失败原因 / 处理建议；NO_POPUP 时为空操作）
+        sig_f = _inspect.signature(core._fail_resume)
+        for name in ("popup", "popup_title"):
+            assert name in sig_f.parameters, sig_f
+        assert callable(core.popup_resume_failure)
+        p_fail = core._NoticePopup("显卡驱动自动安装失败", "测试失败", icon="err", daemon=False,
+                                   seconds=300, items=[{"title": "失败原因", "level": "fail", "detail": "x"},
+                                                       {"title": "处理建议", "level": "warn", "detail": "y"}])
+        assert p_fail.icon == "err" and len(p_fail.items or []) == 2 and p_fail.seconds == 300
         old_no_popup = os.environ.get("CMP40HX_NO_POPUP")
         os.environ["CMP40HX_NO_POPUP"] = "1"
         try:
             assert core.popup_result_report(fake_res) is None
+            assert core.popup_resume_failure("测试失败", "请重试") is None
         finally:
             if old_no_popup is None:
                 os.environ.pop("CMP40HX_NO_POPUP", None)
@@ -1259,6 +1317,11 @@ def run_selftest(out_path: str | None = None) -> int:
             assert "def uninstall_nvidia_driver" in csrc and "pnputil.exe" in csrc
             assert "/delete-driver" in csrc and "/scan-devices" in csrc
             assert "NVIDIA Corporation" in csrc and "Downloader" in csrc and "Installer2" in csrc
+            # 第二次重启安装驱动失败弹窗（原因 + 建议 + 日志路径；异常也兜底）
+            assert "def popup_resume_failure" in csrc and "显卡驱动自动安装失败" in csrc
+            assert "popup=True" in csrc and 'popup_title="显卡驱动自动安装失败"' in csrc
+            assert "NVIDIA 官方驱动静默安装异常" in csrc and "续跑驱动阶段异常" in csrc
+            assert "target_dev=dev_id" in csrc
         if not getattr(sys, "frozen", False):
             import app as app_mod
 
@@ -1277,8 +1340,128 @@ def run_selftest(out_path: str | None = None) -> int:
             for needle in ("btn_uninstall_driver", "卸载显卡驱动", "def _do_uninstall_driver",
                            "def _after_uninstall_driver", "core.uninstall_nvidia_driver"):
                 assert needle in asrc, needle
-        return ("driver uninstall parser/entry OK; animated step popup OK; result popup OK; desktop log OK; "
-                "first restart w/o notice; second restart animated steps; uninstall button moved; tab=一键运行")
+        return ("driver uninstall parser/entry OK; animated step popup OK; result popup OK; driver-fail popup OK; "
+                "desktop log OK; first restart w/o notice; second restart animated steps; uninstall button moved; tab=一键运行")
+
+    def t_dpplus():
+        """v1.5.0（上游 7d56b33）：J1 DP++（被动 DP→HDMI 转接线）镜像 / 恒频补丁 / 参数选择 / 计划与状态。"""
+        import hashlib
+
+        # 1) 上游 patch_vbios.py DP++ 映射与内置常量一致；由标准 V19 生成 DP++ 镜像
+        pv = core._vendor_module("patch_vbios")
+        by_v19 = getattr(pv, "DPPLUS_BY_V19", {})
+        assert by_v19.get(core.EXPECTED_V19_SHA256) == core.EXPECTED_V19_DPPLUS_SHA256, by_v19
+        assert by_v19.get(core.V19_04_SHA256) == core.V19_04_DPPLUS_SHA256, by_v19
+        v19p = core.bundled_v19_path()
+        assert v19p is not None, "bundled V19 missing"
+        v19 = v19p.read_bytes()
+        dp = bytes(pv.dpplus_image(v19))
+        dp_sha = hashlib.sha256(dp).hexdigest()
+        assert dp_sha == core.EXPECTED_V19_DPPLUS_SHA256, dp_sha
+        assert getattr(pv, "profile_edits", None) and len(getattr(pv, "DPPLUS_EDITS", ())) == 8
+
+        # 2) 状态识别：DP++ 原版 / DP++ + 恒频补丁（仅 0.06 变体）
+        st_dp = core.vbios_state(dp)
+        assert st_dp["is_v19"] and st_dp["dpplus"] and st_dp["original"] and not st_dp["patched"], st_dp
+        assert st_dp["variant"] == "0.06" and st_dp["stripe_capable"], st_dp
+        fixed = core.stripe_fix_bytes(dp)
+        dp_fix_sha = hashlib.sha256(fixed).hexdigest()
+        assert dp_fix_sha == core.EXPECTED_V19_DPPLUS_STRIPE_SHA256, dp_fix_sha
+        assert core.stripe_fix_bytes(fixed) == fixed, "DP++ stripe fix must be idempotent"
+        st_fix = core.vbios_state(fixed)
+        assert st_fix["is_v19"] and st_fix["dpplus"] and st_fix["patched"] and not st_fix["original"], st_fix
+        assert core.stripe_undo_bytes(fixed) == dp, "DP++ stripe undo must restore DP++ image"
+        assert core.stripe_undo_bytes(dp) == dp, "DP++ stripe undo on unpatched image must be idempotent"
+        tampered = bytearray(dp)
+        tampered[0x53EF] ^= 0x01
+        for bad in (bytes(tampered), dp[:-1] + b"\x00"):
+            try:
+                core.stripe_fix_bytes(bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("tampered DP++ vbios should be rejected")
+
+        # 3) 官方参数选择：标准 / GSP / DP++ / DP++ + GSP
+        cases = [
+            ("1f0b", False, False, "-display-enable"),
+            ("1f0b", False, True, "-display-enable-dpplus"),
+            ("1f07", False, False, "-display-enable-swap"),
+            ("1f07", True, False, "-display-enable-swap-gsp"),
+            ("1f07", False, True, "-display-enable-dpplus"),
+            ("1f07", True, True, "-display-enable-dpplus-gsp"),
+            ("1f06", True, True, "-display-enable-dpplus-gsp"),
+            ("1f06", False, True, "-display-enable-dpplus"),
+        ]
+        for dev, gsp, dpp, want in cases:
+            got = core.display_action_for(dev, gsp=gsp, dpplus=dpp)
+            assert got == want, (dev, gsp, dpp, got, want)
+        for gsp, dpp in ((True, False), (True, True)):
+            try:
+                core.display_action_for("1f0b", gsp=gsp, dpplus=dpp)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("GSP on 1F0B must be rejected")
+
+        # 4) 一键默认选项 / 计划 / 命令
+        o = core._norm_opts(None)
+        assert o["display_dpplus"] is False, o
+        cmds_b = core.oneclick_plan_commands({"route": "B", "display_dpplus": True})
+        assert any("-display-enable-dpplus " in c and "dpplus-gsp" not in c for c in cmds_b), cmds_b
+        cmds_a = core.oneclick_plan_commands({"route": "A", "display_dpplus": True})
+        assert any("-display-enable-dpplus " in c for c in cmds_a), cmds_a
+        cmds_ag = core.oneclick_plan_commands({"route": "A", "display_dpplus": True, "display_gsp": True})
+        assert any("-display-enable-dpplus-gsp" in c for c in cmds_ag), cmds_ag
+        plan_a = core.oneclick_plan({"route": "A", "display_dpplus": True})
+        plan_ag = core.oneclick_plan({"route": "A", "display_dpplus": True, "display_gsp": True})
+        assert any("J1 DP++" in x for x in plan_a) and any("被动" in x for x in plan_a), plan_a
+        assert any("-display-enable-dpplus-gsp" in x for x in plan_ag), plan_ag
+        cmds_bg = core.oneclick_plan_commands({"route": "B", "display_dpplus": True, "display_gsp": True})
+        assert any("-display-enable-dpplus " in c and "swap-gsp" not in c for c in cmds_bg), cmds_bg
+
+        # 5) 自定义 VBIOS：DP++ 镜像仅在勾选 DP++ 时接受；传标准 V19 仍走标准解析
+        tmpd = Path(tempfile.mkdtemp(prefix="cmp40hx-dpplus-"))
+        try:
+            dpp = tmpd / "v19_dpplus.bin"
+            dpp.write_bytes(dp)
+            got_p, got_sha, got_src = core.resolve_v19_for_write(dump_path=str(dpp), dpplus=True)
+            assert got_p == dpp and got_sha == dp_sha and "DP++" in got_src, (got_p, got_sha, got_src)
+            try:
+                core.resolve_v19_for_write(dump_path=str(dpp))
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("DP++ image must be rejected when dpplus is not requested")
+            got_v, sha_v, src_v = core.resolve_v19_for_write(dump_path=str(v19p), dpplus=True)
+            assert got_v == v19p and sha_v == core.EXPECTED_V19_SHA256 and "自定义 V19" in src_v, (got_v, sha_v, src_v)
+        finally:
+            shutil.rmtree(tmpd, ignore_errors=True)
+
+        # 6) 内置安装器能力 / 结果分组
+        info = core.bundled_installer_info()
+        assert info["exists"] and info["kind"] == "v3.2.1" and info["has_dpplus"] is True, info
+        assert "DP++" in info.get("note", ""), info
+        grp = {g[0]: g[2] for g in core.RESULT_GROUP_DEFS}
+        assert "display_dpplus" in grp["display"], grp
+
+        # 7) 源码 / 界面断言
+        try:
+            csrc = Path(core.__file__).read_text(encoding="utf-8")
+        except OSError:
+            csrc = ""
+        if csrc:
+            for needle in ("display_action_for", "EXPECTED_V19_DPPLUS_SHA256", "EXPECTED_V19_DPPLUS_STRIPE_SHA256",
+                           "display_dpplus", "-display-enable-dpplus-gsp", "J1 DP++"):
+                assert needle in csrc, needle
+        if not getattr(sys, "frozen", False):
+            import app as app_mod
+            asrc = Path(app_mod.__file__).read_text(encoding="utf-8")
+            assert "self.display_dpplus = tk.BooleanVar" in asrc
+            assert "J1 DP++（被动 DP→HDMI 转接线）" in asrc
+            assert "display_dpplus" in asrc and "-display-enable-dpplus" in asrc
+        return (f"J1 DP++: image={dp_sha[:12]}… / stripe={dp_fix_sha[:12]}… / 8 action combos / "
+                "plan A+B+GSP / custom image gate / bundled installer has_dpplus OK")
 
     chk("bundled assets", t_assets)
     chk("app icon", t_icon)
@@ -1308,6 +1491,7 @@ def run_selftest(out_path: str | None = None) -> int:
     chk("SM unlock toggle (custom EFI + SM.CFG) / driver cleanup / persistent Gen3 retry", t_sm_toggle)
     chk("clear-all button (reset_all) / dry-run button removed", t_clear_all)
     chk("driver uninstall / progress popup / first-restart no notice / tab rename", t_driver_uninstall_progress)
+    chk("J1 DP++ (passive DP->HDMI adapter) / DP++ stripe fix / display action combos", t_dpplus)
     lines.append("SELFTEST RESULT: " + ("PASS" if ok else "FAIL"))
     _write_report(lines, out_path)
     return 0 if ok else 1
@@ -1405,6 +1589,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     # v1.4.8（上游 v3.2.1）：仅 Gen2 / V19 GSP / 原始 VBIOS dump / PCIe 暂停恢复
                     and hasattr(win, "pcie_gen2")
                     and hasattr(win, "display_gsp")
+                    and hasattr(win, "display_dpplus")
                     and hasattr(win, "vbios_dump")
                     and hasattr(win, "btn_pcie_gen2")
                     and hasattr(win, "btn_pcie_gen3")
@@ -1412,10 +1597,12 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and hasattr(win, "lbl_vbios_dump")
                     and win.pcie_gen2.get() in (True, False)
                     and win.display_gsp.get() in (True, False)
+                    and win.display_dpplus.get() in (True, False)
                     and isinstance(win.vbios_dump.get(), str)
                     and "清除 PCIe 暂停" in win.btn_pcie_resume.cget("text")
                     and win._collect_oneclick_opts().get("pcie_mode") in ("gen2", "gen3")
                     and "display_gsp" in win._collect_oneclick_opts()
+                    and "display_dpplus" in win._collect_oneclick_opts()
                     and "vbios_dump" in win._collect_oneclick_opts()
                     # v1.4.8：SM 解锁切换 / 驱动残留清理
                     and hasattr(win, "sm_unlock")
@@ -1716,6 +1903,19 @@ def run_resume(out_path: str | None = None) -> int:
     except Exception as exc:
         ok_flag = False
         _write_report([f"RESUME: ERROR -> {type(exc).__name__}: {exc}", ""] + lines, out_path)
+        # 兜底：第二次重启安装驱动阶段若出现未捕获异常，也弹窗提醒用户失败（不让进度窗默默消失）。
+        try:
+            st = core.state_load()
+            if (isinstance(st, dict) and str(st.get("route") or "").upper() == "A"
+                    and str(st.get("stage") or "") == "driver"):
+                core.popup_resume_failure(
+                    f"续跑出现未处理异常：{type(exc).__name__}: {exc}",
+                    "请重新运行“一键安装 / 修复”；若仍失败请查看桌面安装日志，"
+                    "或用 DDU 清理 NVIDIA 驱动后重装。",
+                    title="显卡驱动自动安装失败",
+                )
+        except Exception:
+            pass
         return 1
     finally:
         try:

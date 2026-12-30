@@ -189,6 +189,8 @@ class App(tk.Tk):
         # v1.4.8（上游 v3.2.1）：仅 Gen2 / V19 启用 GSP / 原始 VBIOS dump
         self.pcie_gen2 = tk.BooleanVar(value=False)
         self.display_gsp = tk.BooleanVar(value=False)
+        # v1.5.0（上游 7d56b33）：J1 DP++（被动 DP→HDMI 转接线；默认不勾）
+        self.display_dpplus = tk.BooleanVar(value=False)
         self.vbios_dump = tk.StringVar()
         # v1.4.8：SM 解锁切换（True=官方 EFI + SM.CFG=1 → 36 SM；False=自编译 EFI + SM.CFG=0 → 34 SM）
         self.sm_unlock = tk.BooleanVar(value=True)
@@ -287,6 +289,8 @@ class App(tk.Tk):
             self.pcie_gen2.set(bool(c.get("pcie_gen2")))
         if "display_gsp" in c:
             self.display_gsp.set(bool(c.get("display_gsp")))
+        if "display_dpplus" in c:
+            self.display_dpplus.set(bool(c.get("display_dpplus")))
         if "sm_unlock" in c:
             self.sm_unlock.set(bool(c.get("sm_unlock")))
         if "clean_driver" in c:
@@ -316,6 +320,7 @@ class App(tk.Tk):
             "installer_exe": self.installer_exe.get().strip(),
             "pcie_gen2": bool(self.pcie_gen2.get()),
             "display_gsp": bool(self.display_gsp.get()),
+            "display_dpplus": bool(self.display_dpplus.get()),
             "sm_unlock": bool(self.sm_unlock.get()),
             "clean_driver": bool(self.clean_driver.get()),
             "vbios_dump": self.vbios_dump.get().strip(),
@@ -1348,9 +1353,11 @@ class App(tk.Tk):
                 self.log(f"原始 VBIOS 校验失败：{exc}", "err")
             return
         sha = str(info.get("sha256") or "")
-        if sha in core.EXPECTED_V19_SHA256S:
-            variant = "90.06.67.00.04" if sha == core.V19_04_SHA256 else "90.06.67.00.06"
-            txt = f"✔ 已是 V19（{variant} 变体，{sha[:12]}…），将直接使用"
+        if sha in core.EXPECTED_V19_SHA256S or sha in core.EXPECTED_V19_DPPLUS_SHA256S:
+            is_dp = sha in core.EXPECTED_V19_DPPLUS_SHA256S
+            variant = "90.06.67.00.04" if sha in (core.V19_04_SHA256, core.V19_04_DPPLUS_SHA256) else "90.06.67.00.06"
+            txt = (f"✔ 已是 J1 DP++ 镜像（{variant} 变体，{sha[:12]}…），勾选“J1 DP++”时直接使用" if is_dp
+                   else f"✔ 已是 V19（{variant} 变体，{sha[:12]}…），将直接使用")
             fg = OK
         elif info.get("exact_stock"):
             variant = info.get("stock_variant") or ""
@@ -2060,6 +2067,20 @@ class App(tk.Tk):
             self.display_gsp,
             hint="一般不用勾，属于试验选项（默认关闭）：开启后让显卡自带的 GSP 小处理器多接管一部分初始化工作。"
                  "只在“2070 / 2060S 模式”下有效，稳定性还没有充分验证",
+            bg=SOFT_BLUE,
+            fg="#1e40af",
+            activefg="#1e3a8a",
+            command=self._save_cfg,
+            pady=(4, 0),
+        )
+        self._check(
+            left,
+            "J1 DP++（被动 DP→HDMI 转接线）",
+            self.display_dpplus,
+            hint="只有显示器插在 DP 口（J1），并且用的是没有芯片的“被动式”DP→HDMI 转接线/转接头时才勾；"
+                 "原生 DP 显示器、带芯片的有源转换器、或接 J5（DVI/HDMI）口都不要勾。"
+                 "这是试验选项（默认不勾）：上游对 2060S 模式（1F06）和 0.04 版 ROM 的转接线输出还在验证中。"
+                 "可以和上面的 GSP 一起勾（一起勾时需要 2070 / 2060S 模式）",
             bg=SOFT_BLUE,
             fg="#1e40af",
             activefg="#1e3a8a",
@@ -2804,15 +2825,19 @@ class App(tk.Tk):
         if not self._require_admin():
             return
         use_gsp = bool(self.display_gsp.get())
+        use_dpplus = bool(self.display_dpplus.get())
         dump = self.vbios_dump.get().strip()
         act_txt = "-display-enable（1F0B）/ -display-enable-swap（1F07 / 1F06）" + (
             " / -display-enable-swap-gsp（V19 启用 GSP，仅 1F07 / 1F06）" if use_gsp else ""
+        ) + (
+            " / -display-enable-dpplus-gsp（J1 DP++ + GSP，仅 1F07 / 1F06）" if (use_gsp and use_dpplus) else
+            (" / -display-enable-dpplus（J1 DP++，被动 DP→HDMI 转接线）" if use_dpplus else "")
         )
         if not self._confirm_impacts(
             "确认写入官方显示配置覆盖",
             f"调用 v3.2.1 官方 40HXInstaller.exe {act_txt}：",
             [
-                ("写入 V19 vbios（" + (f"由原始 VBIOS 自动生成：{dump}" if dump else "内置原版 V19，SHA256 校验")
+                ("写入 " + ("J1 DP++ 镜像" if use_dpplus else "V19 vbios") + "（" + (f"由原始 VBIOS 自动生成 V19：{dump}" if dump else "内置原版 V19，SHA256 校验")
                   + "）+ 16 个 RM 显示键（AdapterType=1、EnableMsHybrid=0、"
                   + ("EnableGpuFirmware=1、无 RmDisableGspLoad" if use_gsp else "EnableGpuFirmware=0、RmDisableGspLoad=1")
                   + "、RMI2cValidatedPortMask=0x3FF 等）"),
@@ -2824,12 +2849,14 @@ class App(tk.Tk):
             warnings=[
                 "需要已安装并运行对应驱动（1F0B 用魔改驱动；1F07/1F06 用官方 621.40 / 621.47）",
                 "若之前启用了旧版/官方显示配置会先自动复位（Undo 恒频补丁 → -display-disable）再重写",
-            ] + (["V19 启用 GSP 仅支持已切换的 1F07 / 1F06（原生 1F0B 会直接报错拒绝）"] if use_gsp else []),
+            ] + (["V19 启用 GSP 仅支持已切换的 1F07 / 1F06（原生 1F0B 会直接报错拒绝）"] if use_gsp else [])
+              + (["J1 DP++ 仅适用于 J1 接被动式 DP→HDMI 转接线/转接头（原生 DP 显示器、有源转换器或 J5 不要勾；"
+                  "上游对 1F06 / 0.04 ROM 的物理输出仍待验证）"] if use_dpplus else []),
         ):
             return
 
         def task():
-            res = core.apply_registry(dump or None, log=self.log, force_j5=False, gsp=use_gsp)
+            res = core.apply_registry(dump or None, log=self.log, force_j5=False, gsp=use_gsp, dpplus=use_dpplus)
             if not self.stripe_fix.get():
                 # 官方 -display-enable 默认写入恒频补丁；未勾选则写完后立即撤销回原版 V19
                 core.undo_stripe_fix(log=self.log)
@@ -3708,6 +3735,7 @@ class App(tk.Tk):
             "driver_exe": self.driver_exe.get().strip(),
             "pcie_mode": "gen2" if bool(self.pcie_gen2.get()) else "gen3",
             "display_gsp": bool(self.display_gsp.get()),
+            "display_dpplus": bool(self.display_dpplus.get()),
             "vbios_dump": self.vbios_dump.get().strip(),
             "sm_unlock": bool(self.sm_unlock.get()),
             "clean_driver": bool(self.clean_driver.get()),
@@ -3722,18 +3750,24 @@ class App(tk.Tk):
         if not self._confirm_impacts(
             "确认清除所有改动（彻底还原到初始状态）",
             "把本工具以及官方 / 第三方 40HX 工具在本机写入的全部改动清掉，恢复到第一次使用本工具之前的状态"
-            "（等同 CMP40HX_Reset_All）。",
+            "（与 CMP40HX_Reset_All 共用同一套 reset_all.py 完整实现，包含逐项清理与重置后复核）。",
             [
-                "显示配置：按写前备份还原注册表；没有备份时也用官方 -display-disable / -nodevid-swap 复位显示与 DEVID",
-                "解锁 EFI 与启动项：清除 BootNext、移除全部 40HX 固件启动项，还原 bootx64.efi，删除 ESP 上的 \\EFI\\40HX 等文件",
-                "Gen3 / 电源 / 快速启动 / ASPM：按首次备份还原，移除 RMPcieLinkSpeed 等覆盖",
-                "计划任务：删除 “40HX PCIe Gen3 Bring-up”“40HX RMPcieLinkSpeed Guard”“40HX Unlock” 等全部 40HX 任务",
-                "旧版驱动残留：卸载 ThrottleStop.sys / WinRing0x64.sys 服务并删除驱动文件；清理 Run / RunOnce 启动项",
-                "工具数据：删除 C:\\ProgramData\\CMP40HX-Unlock、C:\\ProgramData\\40HXUnlock、%LOCALAPPDATA%\\CMP40HX-Unlock 等目录与临时日志",
+                "显示配置：按写前备份还原注册表；没有备份时也用官方 -display-disable / -nodevid-swap 复位，"
+                "并兜底清除残留的 V19 / DP++ vbios、显示实验值、RMPcieLinkSpeed=0x5、RmForceEnableGen2 与冲突键",
+                "解锁 EFI 与启动项：清除 BootNext、移除全部 40HX 固件启动项（扫描全部 BootXXXX 槽位）、还原 bootx64.efi，"
+                "清理 ESP 上的 \\EFI\\40HX、\\EFI\\40HX-DIAG、\\EFI\\Boot 与根目录的 40HX 残留",
+                "Gen3 / 电源 / 快速启动 / ASPM：按首次备份还原，移除 RMPcieLinkSpeed 等覆盖；删除官方 PCIe 暂停记录"
+                "（HKLM\\SOFTWARE\\CMP40HX\\PCIePaused）",
+                "计划任务：删除 “40HX PCIe Gen3 Bring-up”“40HX RMPcieLinkSpeed Guard”“40HX OneClick Resume” 等全部 40HX 任务"
+                "（按名称与任务动作双重匹配）",
+                "旧版残留：清理 HKLM\\SOFTWARE\\40HXUnlock 策略键；卸载 ThrottleStop / WinRing0 / 40hx_bridge 等旧驱动服务与文件；"
+                "清理 Run / RunOnce 启动项与临时日志",
+                "工具数据：删除 C:\\ProgramData\\CMP40HX-Unlock、C:\\ProgramData\\40HXUnlock、%LOCALAPPDATA%\\CMP40HX-Unlock 等目录；"
+                "重置后复核目录 / 任务 / 服务 / 注册表 / ESP / 启动项，仍有残留会明确报未完成",
             ],
             warnings=[
                 "清除后下次开机回到未解锁状态，CMP 40HX 矿卡可能没有显示输出！请先确认有核显 / 远程桌面 / 恢复 U 盘",
-                "清除前会自动把当前状态（含注册表、任务、ESP 文件）完整备份到 reset-backups 文件夹",
+                "清除前会自动把当前状态（含注册表、策略键、任务、ESP 文件）完整备份到 reset-backups 文件夹",
                 "不会自动重启电脑；完成后请关闭本工具并手动重启；清除期间不要关闭本工具",
             ],
             default_yes=False,
@@ -3801,7 +3835,7 @@ class App(tk.Tk):
             self._reopen_log_file_if_possible()
         if rc == 0:
             self.lbl_one_click.configure(
-                text="✔ 已清除所有改动：显示配置 / EFI / 启动项 / Gen3 / 电源 / 任务 / 数据目录均已还原（重启后完全生效）",
+                text="✔ 已清除所有改动并复核通过：显示配置 / 策略键 / EFI / 启动项 / Gen3 / 电源 / 任务 / 旧驱动 / 数据目录均已还原（重启后完全生效）",
                 fg=OK,
             )
             self.lbl_apply.configure(text="显示配置已还原（DISPLAY.CFG=0）", fg=MUTED)
@@ -3870,6 +3904,12 @@ class App(tk.Tk):
                 warns.append("方案 A 装官方驱动前会先清理旧 NVIDIA 驱动残留（仅在电脑只有一张 NVIDIA 显卡时执行，多 N 卡自动跳过）")
         if opts.get("display_gsp") and route != "A":
             warns.append("“V19 启用 GSP”仅对方案 A（1F07 / 1F06）生效；方案 B 原生 1F0B 会忽略该选项")
+        if opts.get("display_dpplus"):
+            warns.append("已勾选“J1 DP++（被动 DP→HDMI 转接线）”：只适合显示器接 J1 DP 口并使用无源（被动式）DP→HDMI 转接线/转接头；"
+                         "原生 DP 显示器、带芯片的有源转换器或 J5（DVI/HDMI）不要勾。"
+                         "上游对 2060S 模式（1F06）与 0.04 版 ROM 的转接线输出仍待验证")
+            if opts.get("display_gsp") and route != "A":
+                warns.append("同时勾选了“V19 启用 GSP”但当前是方案 B：GSP 会被忽略，只写入 J1 DP++ 镜像（GSP 关）")
         if opts.get("pcie_mode") == "gen2":
             warns.append("已勾选“仅 Gen2（Gen2-only）”：不会提升到 Gen3（带宽约 Gen3 的一半），登录任务改为 -gen2-only -silent")
         sm_warn = self._sm_mode_warn()

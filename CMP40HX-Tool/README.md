@@ -2,9 +2,40 @@
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
 图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程，发布形态为**单文件 exe**（assets 内嵌，启动时自动解压释放到临时目录）。
-当前工具版本 **`v1.4.10`**，同步上游官方 **v3.2.1** 组件（`40HXInstaller.exe` / `40HXCheck.exe` /
-`40HXUninstaller.exe`、官方 FULL EFI `40HXUNLK-v3.2.1-full.efi`、`cmp40hx_v19.bin`、`generate_v19.py`），
+当前工具版本 **`v1.5.0`**，基于上游官方 **v3.2.1** 组件：`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe` 按上游 **7d56b33**（J1 DP++）源码自编译，官方 FULL EFI `40HXUNLK-v3.2.1-full.efi`、`cmp40hx_v19.bin`、`generate_v19.py`，
 并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
+
+**v1.5.0 变更（J1 DP++ 被动 DP→HDMI 转接线支持：上游 7d56b33 自编译安装器 + 界面选项 + 恒频/校验适配）**
+- 界面“V19 启用 GSP”下方新增复选框 **“J1 DP++（被动 DP→HDMI 转接线）”**（`display_dpplus`，默认不勾）：
+  只适用于 J1（DP 口）接无源（被动式）DP→HDMI 转接线/转接头；原生 DP 显示器、有源转换器或 J5 不要勾；
+  可与 GSP 同勾（仅方案 A 的 2070 / 2060S 模式，调用 `-display-enable-dpplus-gsp`）；方案 B（1F0B）调用 `-display-enable-dpplus`。
+- 内置组件升级为上游 7d56b33 自编译（上游尚未为新提交打 tag / 发 Release）：
+  `40HXInstaller.exe` `af22461e…`（8,924,160 B，新增 `-display-enable-dpplus` / `-display-enable-dpplus-gsp`）、
+  `40HXCheck.exe` `b5160fb2…`（4,844,032 B）、`40HXUninstaller.exe` `cae96d12…`（4,359,680 B）；
+  `patch_vbios.py` `f4f15936…`（18,544 B，`--profile dpplus`）、`generate_v19.py` `f3af2e44…`（2,254 B）、
+  `display/LICENSE` `9d899e02…`（1,132 B，新增 DP++ MIT 声明）；EFI / V19 原版不变。
+- `core.py`：新增常量 `EXPECTED_V19_DPPLUS_SHA256`（`8664544f…`）、`V19_04_DPPLUS_SHA256`（`46842511…`）、
+  `EXPECTED_V19_DPPLUS_STRIPE_SHA256`（`45b1069f…`，DP++ + 恒频）；`display_action_for(dev, gsp, dpplus)` 选择 8 种参数组合；
+  `vbios_state()` 增加 `dpplus`；`stripe_fix_bytes()` / `stripe_undo_bytes()` 支持 0.06 DP++ 镜像；
+  `resolve_v19_for_write(..., dpplus=True)` 接受已生成的 DP++ 镜像；`display_enable(..., dpplus)` 写入后校验 DP++ 生效；
+  `detect_installer_kind()` 增加 `has_dpplus`；`ONE_CLICK_DEFAULTS["display_dpplus"] = False`；状态保存 `display_dpplus`，
+  `_oneclick_inner` / `_resume_driver` 按勾选调用对应参数；`verify_all` 接受 DP++ 镜像并显示对应文案（结果分组 `display_dpplus`），
+  显示键检查按实际 GSP 状态（`_display_gsp_active`）判断；`_validate_vbios` 识别 DP++ 镜像。
+- `app.py`：`self.display_dpplus` 复选框 / 配置读写 / 一键选项 / 确认弹窗警告（含上游 1F06 与 0.04 ROM 仍待验证提示）；
+  手动“写入官方显示配置”也传 `dpplus`。
+- 自检：新增 `t_dpplus`（第 29 项）；`t_installer_kind` / `--gui-selftest` 增加 DP++ 断言；更新全部文档。
+
+**v1.5.0 补充（清除所有改动完整化 + 第二次重启安装驱动失败弹窗）**
+- “清除所有改动”按钮与独立 `CMP40HX_Reset_All.exe` 继续共用 `reset_all.py` 同一套完整实现；本次补全此前易残留项：
+  备份并删除 `HKLM\SOFTWARE\40HXUnlock` / `WOW6432Node` / `HKCU\Software\40HXUnlock` / `HKLM\SOFTWARE\CMP40HX`
+  （含 `PCIePaused`）；`-display-disable` 后兜底清除残留 V19/DP++ `vbios`、显示实验值、`RMPcieLinkSpeed=0x5`、
+  `RmForceEnableGen2`、冲突键；新增旧驱动 `40hx_bridge/40hx_early/40hx_early-d`；UEFI 启动项扫描扩展到全部
+  `Boot0000`–`Boot00FF`；清理 ESP 根目录 `40hx_log.txt`、`\EFI\Boot` 其它 40HX 文件；数据目录删除 3 次重试；
+  重置后复核新增策略键 / 注册表残留 / Run 启动项 / 全部 Boot 槽位 / ESP 残留，不干净则报未完成；界面同步结束
+  `40HXCheck` / `40HXUninstaller` 进程。
+- 第二次重启续跑安装 NVIDIA 官方驱动阶段失败时，新增红色 **“显卡驱动自动安装失败” 弹窗**（`popup_resume_failure`）：
+  显示失败原因、处理建议与桌面安装日志路径；`_resume_driver` 全部失败分支与未捕获异常均先关进度窗再弹失败窗，
+  `--resume` 顶层异常也有兜底弹窗。
 
 **v1.4.10 变更（删除安装驱动弹窗多余说明文案）**
 - 删除“步骤 2 / 4 · 正在自动安装 NVIDIA 官方显卡驱动”置顶提示弹窗中误写入的
@@ -431,7 +462,7 @@ CMP40HX-Tool/
 
 > 顶部标题栏（深色）：左侧为标题，右侧为设备徽标与“风险说明”（`btn_risk`）；“↑ 回到顶部”“关于作者”快捷按钮已于 v1.4.7 删除；
 > 3 个标签页：**1 · 一键运行 / 2 · 验证与文档 / 3 · 关于作者**；
-> 状态栏显示 `v1.4.10 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.1 FULL EFI`。
+> 状态栏显示 `v1.5.0 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.1 FULL EFI`。
 
 1. **启动风险弹窗（每次启动）**：提示操作风险（注册表 / ESP / UEFI 启动项 / 电源与 PCIe 设置；
    需备份 ESP、准备核显/远程桌面/恢复 U 盘、关闭 Secure Boot）与接口点不亮原因（氧化锈死、积灰、
@@ -512,7 +543,7 @@ CMP40HX-Tool/
 
 ## 杀毒软件误报（Defender）
 
-上游官方 `40HXInstaller.exe`（SHA256 `ce027cf04153b1026930a8f3a6b84af4845220919a1d4210e725c2cb2904bdf9`）
+内置 `40HXInstaller.exe`（上游 7d56b33 自编译，SHA256 `af22461eeab115ee0182f4ae9c3efc43cc849b63d8f71e5b0c3322c0d4d468cc`；旧官方 v3.2.1 为 `ce027cf04153b1026930a8f3a6b84af4845220919a1d4210e725c2cb2904bdf9`）
 可能被 Windows Defender 的机器学习启发式误报为 `Trojan:Script/Wacatac.B!ml` 并隔离，表现为：
 - 单文件 exe 启动时把内嵌组件解压到 `%TEMP%\_MEI*\assets\vendor\v321\40HXInstaller.exe`，被拦截 / 隔离；
   杀软开启时可能启动报错，或运行中提示组件缺失。
@@ -584,7 +615,7 @@ release\CMP40HX_DisplayUnlock_Tool.exe --gui-selftest 3 st.txt :: 打包后界�
 
 `--gui-selftest <秒> <输出文件> [标签页索引0-3]`。
 
-v1.4.9 自检项（共 28 项）：`t_assets`（v321 共 22 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
+自检项（共 29 项，v1.5.0 新增 `t_dpplus`）：`t_assets`（v321 共 22 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
 `t_efi_validation`（v3.2.1 FULL 官方特征、兼容 v3.2.0、拒绝 ZERO/ARM64/非 EFI）、`t_installer_kind`
 （v3.2.1 新参数 / v3.2.0 / v3.1.5 / v3.1.0 / legacy 识别与内置安装器哈希）、`t_stripe_fix`（恒频补丁
 SHA `3f943584…`、幂等、Undo 逐字节还原、篡改拒绝）、`t_dry_run_plan`（B/A 计划与命令、`_norm_opts`、
@@ -603,7 +634,9 @@ SHA `3f943584…`、幂等、Undo 逐字节还原、篡改拒绝）、`t_dry_run
 `t_driver_uninstall_progress`（中英文 `pnputil /enum-drivers` 解析与 NVIDIA 驱动包筛选、`uninstall_nvidia_driver`
 入口与 NVIDIA 服务常量、`_NoticePopup` 动画步骤/文本/延时关闭、结果清单 `result_report_rows` / `popup_result_report`、
 桌面安装日志写入与结束、第一次重启无提示框、第二次重启动画步骤弹窗、标签页“一键运行”、
-`btn_uninstall_driver` 移到右侧并与 `btn_clear_all` 同列）。
+`btn_uninstall_driver` 移到右侧并与 `btn_clear_all` 同列）、`t_dpplus`（J1 DP++：`DPPLUS_BY_V19` 生成 0.06 DP++ 镜像
+`8664544f…`、恒频版 `45b1069f…` 与撤销、8 种 `display_action_for` 组合、方案 A/B/GSP 计划与命令、自定义 DP++ 镜像门槛、
+内置安装器 `has_dpplus`、结果分组 `display_dpplus` 与界面断言）。
 
 只读检查 / 命令行打补丁（同样支持 NVGI(IFR) 整卡转储自动提取）：
 

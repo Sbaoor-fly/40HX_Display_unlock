@@ -35,7 +35,7 @@ import winreg
 from pathlib import Path
 
 APP_NAME = "小小怪40HX一键解锁工具"
-APP_VERSION = "1.4.10"
+APP_VERSION = "1.5.0"
 REPO_URL = "https://github.com/cat3399/cmp40hx-display-unlock"
 UPSTREAM_URL = "https://github.com/Cyridd/cmpunlocker"
 COMMUNITY_PACKAGE = "40HX-Silent-Boot-v3.1.0"
@@ -61,6 +61,10 @@ EXPECTED_V17_SHA256 = "6cf7c283cc58fcd564076a9f3056d0814d0e6f75c3431ab71ff6cd76f
 EXPECTED_V19_SHA256 = "dfe7ed94af32ba160c79ca43cbbfd66d9cb77dbb5741d1772b27299b0f838e84"
 V19_04_SHA256 = "b295b4acd7bfca82d3da5f86e55f896d4733e609009b1d0aa371d856c5355aec"
 EXPECTED_V19_SHA256S = (EXPECTED_V19_SHA256, V19_04_SHA256)
+# 上游 7d56b33（J1 DP++，J1 被动式 DP→HDMI 转接线）：由标准 V19 改 8 个块（24 字节）生成的 DP++ 镜像
+EXPECTED_V19_DPPLUS_SHA256 = "8664544fdca8c0f7212a1a8a8cbef1bbb3e93b5a46b99ae410ea3ca595e6e4d9"
+V19_04_DPPLUS_SHA256 = "468425115652b02dbedd3ffeee053b74351da4e2fd4f9ec3e709f058946e2ad7"
+EXPECTED_V19_DPPLUS_SHA256S = (EXPECTED_V19_DPPLUS_SHA256, V19_04_DPPLUS_SHA256)
 V19_BY_STOCK_SHA256 = {
     EXPECTED_STOCK_SHA256: EXPECTED_V19_SHA256,
     STOCK_04_SHA256: V19_04_SHA256,
@@ -937,6 +941,8 @@ def _validate_vbios(path) -> tuple[dict, bytes]:
         else ("90.06.67.00.04" if res["sha256"] == STOCK_04_SHA256 else "")
     )
     res["sum8_ok"] = _sum8_valid(blob)
+    res["is_v19"] = res["sha256"] in (EXPECTED_V19_SHA256S + EXPECTED_V19_DPPLUS_SHA256S)
+    res["dpplus"] = res["sha256"] in EXPECTED_V19_DPPLUS_SHA256S
     return res, blob
 
 
@@ -3506,7 +3512,7 @@ RESULT_GROUP_DEFS = (
      ("efi_deployed", "boot_entry", "cfg_sm", "cfg_devid", "cfg_rebar", "cfg_display",
       "efi_log", "efi_backup", "esp")),
     ("device", "显卡与官方驱动", ("device_live",)),
-    ("display", "显示解锁配置", ("display_registry", "display")),
+    ("display", "显示解锁配置", ("display_registry", "display_dpplus", "display")),
     ("compute", "算力解锁", ("compute",)),
     ("pcie", "PCIe 链路与任务", ("pcie", "registry_link", "task_gen3", "pcie_pause")),
     ("power", "电源保护设置", ("power",)),
@@ -3566,6 +3572,25 @@ def popup_result_report(res: dict, log=None) -> "_NoticePopup | None":
                         daemon=False, seconds=300, button_text="关闭")
 
 
+def popup_resume_failure(message: str, advice: str = "", log=None,
+                         title: str = "显卡驱动自动安装失败",
+                         heading: str = "第二次重启后自动安装 NVIDIA 官方显卡驱动时失败，安装流程已停止。") -> "_NoticePopup | None":
+    """第二次重启续跑阶段失败时弹窗提醒（非后台 daemon，保持到用户关闭或 5 分钟自动关闭）。"""
+    if os.environ.get("CMP40HX_NO_POPUP") == "1":
+        return None
+    msg = str(message or "未知错误")
+    fix = str(advice or "请重新运行“一键执行”；若仍失败，请查看桌面上的安装日志。")
+    items = [
+        {"title": "失败原因", "level": "fail", "detail": msg},
+        {"title": "处理建议", "level": "warn", "detail": fix},
+    ]
+    lp = install_log_path()
+    text = heading + ("\n本次安装日志：" + str(lp) if lp else "") + "\n请按下面建议处理后重新运行工具。"
+    _log(log, f"在桌面弹出失败提醒：{title}（{msg[:120]}）")
+    return popup_notice(title, text, icon="err", items=items, width=620,
+                        daemon=False, seconds=300, button_text="关闭")
+
+
 def shutdown_restart(delay_seconds: int = 5, notice: str | None = None, notice_title: str = "请不要关闭电脑") -> None:
     """发出定时重启命令；notice 非空时同时在桌面弹出置顶提示（自动在重启前关闭）。"""
     subprocess.Popen(
@@ -3582,7 +3607,7 @@ def shutdown_restart(delay_seconds: int = 5, notice: str | None = None, notice_t
 # 说明：以下定义在运行时覆盖本文件前部的旧版同名实现，保留旧常量与旧解析器
 #       以兼容自检；新逻辑全部使用官方 40HXInstaller v3.2.1。
 # =========================================================================== #
-APP_VERSION = "1.4.10"
+APP_VERSION = "1.5.0"
 
 V321_DIR_REL = "assets/vendor/v321"
 ESP_EFI_PATH = r"\EFI\40HX\40HXUNLK.EFI"
@@ -3619,6 +3644,8 @@ DISPLAY_HAZARD_KEYS = ("RmDisableGsp", "RmDisableDisplay", "EdidLock", "DevicesC
 
 EXPECTED_V19_LEN = 327168
 EXPECTED_V19_STRIPE_SHA256 = "3f9435842bc75e8aaa243b75a7258d61c7b392f77d865c9c9bddd2842aa83a7a"
+# 0.06 变体 J1 DP++ 镜像 + 显存恒频补丁（12 字节 + ROM[3] 校验和）
+EXPECTED_V19_DPPLUS_STRIPE_SHA256 = "45b1069f7ca046dd01798b36798c478d041cdf063005a5e584ae247fb28e7690"
 STRIPE_PS0_OFF = 0x2BB70
 STRIPE_PS3_OFF = 0x2BC33
 STRIPE_SUM_OFF = 0x4E1FF
@@ -3661,21 +3688,21 @@ BUNDLED_EFIS["v321_sm"] = {
 BUNDLED_INSTALLERS = {
     "v321": {
         "file": "assets/vendor/v321/40HXInstaller.exe",
-        "sha256": "ce027cf04153b1026930a8f3a6b84af4845220919a1d4210e725c2cb2904bdf9",
-        "size": 8319488,
+        "sha256": "af22461eeab115ee0182f4ae9c3efc43cc849b63d8f71e5b0c3322c0d4d468cc",
+        "size": 8924160,
         "kind": "v3.2.1",
-        "label": "v3.2.1 官方安装器（-display-enable / -devid-swap / -gen3-enable / -gen2-enable / -pcie-resume / -y）",
+        "label": "v3.2.1 安装器（上游 7d56b33 自编译：J1 DP++ / -display-enable / -devid-swap / -gen3-enable / -gen2-enable / -pcie-resume / -y）",
     },
 }
 BUNDLED_CHECK = {
     "file": "assets/vendor/v321/40HXCheck.exe",
-    "sha256": "306d9a8f6768bbc648c6ae5c28320d1d0c75cf479540f3eaa69e4e5c127c9c85",
-    "size": 4231168,
+    "sha256": "b5160fb25f5f93c669be82813f56dabc5e96721380dd0ff17fab21af3a436e42",
+    "size": 4844032,
 }
 BUNDLED_UNINSTALLER = {
     "file": "assets/vendor/v321/40HXUninstaller.exe",
-    "sha256": "07bfb33b5a81620f20a8d4fe8abaed97368d3f2281d5f2e09688ed913c679d61",
-    "size": 3808768,
+    "sha256": "cae96d12a12a2dcf5e6be9534501ca9556e2004fd55ffab4c02ec105a6c67d10",
+    "size": 4359680,
 }
 BUNDLED_V19 = {
     "file": "assets/vendor/v321/v19/cmp40hx_v19.bin",
@@ -3977,7 +4004,7 @@ def detect_installer_kind(path) -> dict:
         "devid_aware": False, "display_aware": False, "note": "", "has_task": False,
         "has_gen3_enable": False, "has_devid_swap": False, "devid_cfg": False,
         "has_gen2": False, "has_gsp": False, "has_pcie_resume": False,
-        "gen2_aware": False, "gsp_aware": False,
+        "has_dpplus": False, "gen2_aware": False, "gsp_aware": False,
     }
     if not p.is_file():
         return base
@@ -3993,11 +4020,15 @@ def detect_installer_kind(path) -> dict:
     has_gen2 = b"-gen2-only" in data and b"-gen2-enable" in data
     has_gsp = b"-display-enable-swap-gsp" in data
     has_pcie_resume = b"-pcie-resume" in data
+    # 上游 7d56b33 起：J1 DP++（-display-enable-dpplus / -display-enable-dpplus-gsp）
+    has_dpplus = b"-display-enable-dpplus" in data and b"-display-enable-dpplus-gsp" in data
     if has_display and display_cfg and devid_cfg and has_gen2 and has_gsp and has_pcie_resume:
         kind = "v3.2.1"
         note = (
-            "v3.2.1 官方安装器（内置 V19 生成 / V19 GSP / Gen2-only / PCIe 恢复 / "
-            "-display-enable / -devid-swap / -gen3-enable）"
+            ("v3.2.1+DP++ 安装器（上游 7d56b33 自编译：J1 DP++ / 内置 V19 生成 / V19 GSP / Gen2-only / PCIe 恢复 / "
+             "-display-enable / -devid-swap / -gen3-enable）" if has_dpplus else
+             "v3.2.1 官方安装器（内置 V19 生成 / V19 GSP / Gen2-only / PCIe 恢复 / "
+             "-display-enable / -devid-swap / -gen3-enable）")
         )
         devid_aware = True
         display_aware = True
@@ -4031,6 +4062,7 @@ def detect_installer_kind(path) -> dict:
         "has_task": has_task, "has_gen3_enable": has_gen3_enable,
         "has_devid_swap": has_devid_swap, "devid_cfg": devid_cfg,
         "has_gen2": has_gen2, "has_gsp": has_gsp, "has_pcie_resume": has_pcie_resume,
+        "has_dpplus": has_dpplus,
         "gen2_aware": bool(has_gen2 and display_aware),
         "gsp_aware": bool(has_gsp and display_aware),
         "devid_aware": bool(devid_aware and devid_cfg),
@@ -4358,26 +4390,37 @@ def _global_lock(wait_ms: int = 0):
 # 高刷闪屏修复：显存恒频补丁（V19 就地改 12 字节 + 重算 ROM[3] 校验和）
 # --------------------------------------------------------------------------- #
 def vbios_state(data) -> dict:
-    """识别注册表 vbios 镜像状态（原版 V19 / 显存恒频修复版 / 其他）。
+    """识别注册表 vbios 镜像状态（标准 V19 / J1 DP++ 镜像 / 显存恒频修复版 / 其他）。
 
-    v3.2.1 起原版 V19 有两种（90.06.67.00.06 → dfe7ed94…；90.06.67.00.04 → b295b4ac…），
-    显存恒频补丁只适用于 0.06 变体；0.04 原版返回 original=True 且 stripe_capable=False。
+    v3.2.1 起原版 V19 有两种（90.06.67.00.06 → dfe7ed94…；90.06.67.00.04 → b295b4ac…）。
+    上游 7d56b33 起新增 J1 DP++ 镜像（被动 DP→HDMI 转接线）：在标准 V19 上改 8 个块（24 字节），
+    0.06 → 8664544f…；0.04 → 46842511…。
+    显存恒频补丁只适用于 0.06 变体（标准 V19 → 3f943584…；J1 DP++ → 45b1069f…）；
+    0.04 原版返回 original=True 且 stripe_capable=False。
     """
     if data is None:
         return {"present": False, "length": 0, "sha": "", "is_v19": False,
-                "patched": False, "original": False, "variant": "", "stripe_capable": False}
+                "patched": False, "original": False, "dpplus": False,
+                "variant": "", "stripe_capable": False}
     d = bytes(data)
     sha = hashlib.sha256(d).hexdigest()
-    original = len(d) == EXPECTED_V19_LEN and sha in EXPECTED_V19_SHA256S
-    patched = len(d) == EXPECTED_V19_LEN and sha == EXPECTED_V19_STRIPE_SHA256
+    base = len(d) == EXPECTED_V19_LEN and sha in (EXPECTED_V19_SHA256, EXPECTED_V19_DPPLUS_SHA256)
+    base_any = len(d) == EXPECTED_V19_LEN and sha in (
+        EXPECTED_V19_SHA256, V19_04_SHA256, EXPECTED_V19_DPPLUS_SHA256, V19_04_DPPLUS_SHA256)
+    patched = len(d) == EXPECTED_V19_LEN and sha in (
+        EXPECTED_V19_STRIPE_SHA256, EXPECTED_V19_DPPLUS_STRIPE_SHA256)
+    original = base_any
+    is_dpplus = len(d) == EXPECTED_V19_LEN and sha in (
+        EXPECTED_V19_DPPLUS_SHA256, V19_04_DPPLUS_SHA256, EXPECTED_V19_DPPLUS_STRIPE_SHA256)
     variant = (
-        "0.04" if sha == V19_04_SHA256
-        else ("0.06" if (sha == EXPECTED_V19_SHA256 or sha == EXPECTED_V19_STRIPE_SHA256) else "")
+        "0.04" if sha in (V19_04_SHA256, V19_04_DPPLUS_SHA256)
+        else ("0.06" if (sha in (EXPECTED_V19_SHA256, EXPECTED_V19_STRIPE_SHA256,
+                                 EXPECTED_V19_DPPLUS_SHA256, EXPECTED_V19_DPPLUS_STRIPE_SHA256)) else "")
     )
     return {"present": True, "length": len(d), "sha": sha,
             "is_v19": bool(original or patched), "patched": patched, "original": original,
-            "variant": variant,
-            "stripe_capable": bool(patched or sha == EXPECTED_V19_SHA256)}
+            "dpplus": is_dpplus, "variant": variant,
+            "stripe_capable": bool(patched or sha in (EXPECTED_V19_SHA256, EXPECTED_V19_DPPLUS_SHA256))}
 
 
 def _stripe_recompute(b: bytearray) -> None:
@@ -4388,17 +4431,21 @@ def _stripe_recompute(b: bytearray) -> None:
 
 
 def stripe_fix_bytes(data: bytes) -> bytes:
-    """返回显存恒频修复版 V19（幂等）；输入必须是原版 V19（哈希锁定）。"""
+    """返回显存恒频修复版 V19（幂等）；输入必须是原版 V19 或 J1 DP++ 镜像（哈希锁定）。"""
     d = bytes(data)
     if len(d) != EXPECTED_V19_LEN:
         raise ValueError(f"V19 长度不符：{len(d)} 字节（应为 {EXPECTED_V19_LEN}）")
     sha = hashlib.sha256(d).hexdigest()
-    if sha == EXPECTED_V19_STRIPE_SHA256:
+    if sha in (EXPECTED_V19_STRIPE_SHA256, EXPECTED_V19_DPPLUS_STRIPE_SHA256):
         return d
-    if sha == V19_04_SHA256:
-        raise ValueError("90.06.67.00.04 变体的 V19 不支持显存恒频补丁（仅 90.06.67.00.06 变体支持），已跳过")
-    if sha != EXPECTED_V19_SHA256:
-        raise ValueError("vbios 不是原版 V19（SHA256 不符），拒绝应用显存恒频补丁")
+    if sha in (V19_04_SHA256, V19_04_DPPLUS_SHA256):
+        raise ValueError("90.06.67.00.04 变体的 V19 / J1 DP++ 镜像不支持显存恒频补丁（仅 90.06.67.00.06 变体支持），已跳过")
+    if sha == EXPECTED_V19_SHA256:
+        expect = EXPECTED_V19_STRIPE_SHA256
+    elif sha == EXPECTED_V19_DPPLUS_SHA256:
+        expect = EXPECTED_V19_DPPLUS_STRIPE_SHA256
+    else:
+        raise ValueError("vbios 不是原版 V19 / J1 DP++ 镜像（SHA256 不符），拒绝应用显存恒频补丁")
     if d[STRIPE_PS0_OFF:STRIPE_PS0_OFF + 6] != STRIPE_PS0_ORIG or d[STRIPE_PS3_OFF:STRIPE_PS3_OFF + 6] != STRIPE_PS3_ORIG:
         raise ValueError("原版 V19 的 PS[0] / PS[3] 显存档字节不符，拒绝补丁")
     b = bytearray(d)
@@ -4406,21 +4453,25 @@ def stripe_fix_bytes(data: bytes) -> bytes:
     b[STRIPE_PS3_OFF:STRIPE_PS3_OFF + 6] = STRIPE_FAST
     _stripe_recompute(b)
     out = bytes(b)
-    if hashlib.sha256(out).hexdigest() != EXPECTED_V19_STRIPE_SHA256:
-        raise ValueError("显存恒频补丁结果哈希异常（预期 3f943584…）")
+    if hashlib.sha256(out).hexdigest() != expect:
+        raise ValueError(f"显存恒频补丁结果哈希异常（预期 {expect[:8]}…）")
     return out
 
 
 def stripe_undo_bytes(data: bytes) -> bytes:
-    """返回原版 V19（把显存恒频补丁还原；幂等）。"""
+    """返回原版 V19 / J1 DP++ 镜像（把显存恒频补丁还原；幂等）。"""
     d = bytes(data)
     if len(d) != EXPECTED_V19_LEN:
         raise ValueError(f"V19 长度不符：{len(d)} 字节（应为 {EXPECTED_V19_LEN}）")
     sha = hashlib.sha256(d).hexdigest()
-    if sha == EXPECTED_V19_SHA256:
+    if sha in (EXPECTED_V19_SHA256, EXPECTED_V19_DPPLUS_SHA256):
         return d
-    if sha != EXPECTED_V19_STRIPE_SHA256:
-        raise ValueError("vbios 既不是原版 V19 也不是显存恒频修复版，拒绝反向还原")
+    if sha == EXPECTED_V19_STRIPE_SHA256:
+        expect = EXPECTED_V19_SHA256
+    elif sha == EXPECTED_V19_DPPLUS_STRIPE_SHA256:
+        expect = EXPECTED_V19_DPPLUS_SHA256
+    else:
+        raise ValueError("vbios 既不是原版 V19 / J1 DP++ 镜像也不是显存恒频修复版，拒绝反向还原")
     if d[STRIPE_PS0_OFF:STRIPE_PS0_OFF + 6] != STRIPE_FAST or d[STRIPE_PS3_OFF:STRIPE_PS3_OFF + 6] != STRIPE_FAST:
         raise ValueError("修复版 V19 的 PS[0] / PS[3] 显存档字节不符，拒绝反向还原")
     b = bytearray(d)
@@ -4428,7 +4479,7 @@ def stripe_undo_bytes(data: bytes) -> bytes:
     b[STRIPE_PS3_OFF:STRIPE_PS3_OFF + 6] = STRIPE_PS3_ORIG
     _stripe_recompute(b)
     out = bytes(b)
-    if hashlib.sha256(out).hexdigest() != EXPECTED_V19_SHA256:
+    if hashlib.sha256(out).hexdigest() != expect:
         raise ValueError("原版 V19 还原结果哈希异常")
     return out
 
@@ -4461,7 +4512,7 @@ def apply_stripe_fix(log=None, key_index=None) -> dict:
             rows.append({"index": idx, "state": "unsupported", "sha": st["sha"]})
             _log(
                 log,
-                f"显示类键 {idx} 的 V19 为 {st.get('variant') or '未知'} 变体，不支持显存恒频补丁（仅 90.06.67.00.06 变体支持），已跳过。",
+                f"显示类键 {idx} 的 V19 / J1 DP++ 镜像为 {st.get('variant') or '未知'} 变体，不支持显存恒频补丁（仅 90.06.67.00.06 变体支持），已跳过。",
                 "warn",
             )
             continue
@@ -4504,7 +4555,7 @@ def undo_stripe_fix(log=None, key_index=None) -> dict:
             raise RuntimeError(f"还原原版 V19 后回读校验失败（键 {idx}）")
         reverted += 1
         rows.append({"index": idx, "sha": back["sha"]})
-        _log(log, f"已把显示类键 {idx} 的显存恒频补丁还原为原版 V19（否则官方 -display-disable 会拒绝还原）。")
+        _log(log, f"已把显示类键 {idx} 的显存恒频补丁还原为原版 V19 / J1 DP++ 镜像（否则官方 -display-disable 会拒绝还原）。")
     return {"reverted": reverted, "keys": rows}
 
 
@@ -4582,6 +4633,21 @@ def display_profile_for(gsp: bool = False) -> dict:
         prof["EnableGpuFirmware"] = 1
         prof.pop("RmDisableGspLoad", None)
     return prof
+
+
+def _display_gsp_active(key_index: str) -> bool:
+    """从显示类键当前值推断 GSP 策略：EnableGpuFirmware=1 或缺少 RmDisableGspLoad 视为 GSP 开。"""
+    path = f"{CLASS_ROOT}\\{key_index}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as k:
+            def qv(name):
+                try:
+                    return winreg.QueryValueEx(k, name)[0]
+                except OSError:
+                    return None
+            return bool(qv("EnableGpuFirmware") == 1 or qv("RmDisableGspLoad") is None)
+    except OSError:
+        return False
 
 
 def display_key_checks(key_index: str, expected_dev: str | None = None, gsp: bool = False) -> list[str]:
@@ -4732,15 +4798,19 @@ def reset_display_policy(log=None, installer_exe=None) -> dict:
             "cfg_blocking": cfg_blocking, "disable_exit": disable_code}
 
 
-def resolve_v19_for_write(v19_path=None, dump_path=None, log=None) -> tuple[Path, str, str]:
+def resolve_v19_for_write(v19_path=None, dump_path=None, log=None,
+                          dpplus: bool = False) -> tuple[Path, str, str]:
     """返回 (V19 文件路径, SHA256, 来源说明)。
 
     - 都未指定：使用内置原版 V19（90.06.67.00.06 变体，dfe7ed94…）；
     - ``dump_path``：原始 ASUS VBIOS dump（90.06.67.00.06 / 90.06.67.00.04，327168 字节裸 ROM 或
-      1047040 字节整卡 dump）或已生成的 V19；原始 dump 会调用上游 v3.2.1 patch_vbios.py
-      在本地生成 V19（不需要用户安装 Python），并校验输出哈希；
+      1047040 字节整卡 dump）或已生成的 V19；原始 dump 会调用上游 patch_vbios.py 在本地生成标准 V19
+      （不需要用户安装 Python），并校验输出哈希；
+    - ``dpplus=True`` 时还会接受已生成的 J1 DP++ 镜像（0.06 → 8664544f… / 0.04 → 46842511…）；
+      传标准 V19 或原厂 ROM 时由官方 -display-enable-dpplus 在安装器内部生成 DP++ 镜像；
     - ``v19_path``：兼容旧调用，等价于 ``dump_path``。
     """
+    dpplus = bool(dpplus)
     if dump_path or v19_path:
         src = Path(dump_path or v19_path)
         if not src.is_file():
@@ -4750,11 +4820,19 @@ def resolve_v19_for_write(v19_path=None, dump_path=None, log=None) -> tuple[Path
         if len(data) == EXPECTED_V19_LEN and sha in EXPECTED_V19_SHA256S:
             variant = "90.06.67.00.04" if sha == V19_04_SHA256 else "90.06.67.00.06"
             return src, sha, f"自定义 V19（{src.name}，{variant} 变体）"
-        # 原始 ASUS ROM / 整卡 dump：用上游 v3.2.1 patch_vbios.py 生成 V19
+        if len(data) == EXPECTED_V19_LEN and sha in EXPECTED_V19_DPPLUS_SHA256S:
+            if not dpplus:
+                raise RuntimeError(
+                    "所选文件是 J1 DP++ 镜像；只有勾选“J1 DP++（被动 DP→HDMI 转接线）”时才可使用"
+                    "（或改选标准 V19 / 原厂 ROM）。"
+                )
+            variant = "90.06.67.00.04" if sha == V19_04_DPPLUS_SHA256 else "90.06.67.00.06"
+            return src, sha, f"自定义 J1 DP++ 镜像（{src.name}，{variant} 变体）"
+        # 原始 ASUS ROM / 整卡 dump：用上游 patch_vbios.py 生成标准 V19
         out = WORK_DIR / "v19" / f"v19_{sha[:12]}.bin"
         generated = False
         if not (out.is_file() and hashlib.sha256(out.read_bytes()).hexdigest() in EXPECTED_V19_SHA256S):
-            _log(log, f"检测到原始 ASUS VBIOS dump：{src}（{len(data)} 字节），调用上游 v3.2.1 patch_vbios.py 生成 V19……")
+            _log(log, f"检测到原始 ASUS VBIOS dump：{src}（{len(data)} 字节），调用上游 patch_vbios.py 生成 V19……")
             res = patch_vbios(src, out, profile="v19", log=log)
             if res.get("sha256") not in EXPECTED_V19_SHA256S:
                 raise RuntimeError(
@@ -4773,13 +4851,34 @@ def resolve_v19_for_write(v19_path=None, dump_path=None, log=None) -> tuple[Path
     return v19, EXPECTED_V19_SHA256, "内置原版 V19（90.06.67.00.06 变体）"
 
 
+def display_action_for(dev_id: str, gsp: bool = False, dpplus: bool = False) -> str:
+    """按设备与选项返回官方显示解锁参数（-display-enable*）。
+
+    - 标准 V19：1F0B → -display-enable；1F07/1F06 → -display-enable-swap
+    - GSP 开（仅 1F07/1F06）→ -display-enable-swap-gsp
+    - J1 DP++（被动 DP→HDMI 转接线）：1F0B/1F06/1F07 → -display-enable-dpplus（GSP 关）
+      或 -display-enable-dpplus-gsp（仅 1F07/1F06 且 GSP 开）
+    """
+    dev = (dev_id or "").lower()
+    gsp = bool(gsp)
+    dpplus = bool(dpplus)
+    if gsp and dev == "1f0b":
+        raise ValueError("“V19 启用 GSP”仅支持已切换的 1F07 / 1F06（请先完成 2070 / 2060S 模式切换并装好官方驱动）。")
+    if dpplus:
+        return "-display-enable-dpplus-gsp" if gsp else "-display-enable-dpplus"
+    if dev == "1f0b":
+        return "-display-enable"
+    return "-display-enable-swap-gsp" if gsp else "-display-enable-swap"
+
+
 def display_enable(v19_path=None, dev_id=None, log=None, installer_exe=None,
-                   gsp: bool = False, dump_path=None) -> dict:
-    """调用官方 -display-enable（1F0B）/ -display-enable-swap（1F07/1F06）/
-    -display-enable-swap-gsp（1F07/1F06 且启用 GSP），随后打显存恒频补丁（仅 0.06 变体）。"""
+                   gsp: bool = False, dump_path=None, dpplus: bool = False) -> dict:
+    """调用官方显示解锁参数（标准 V19 / GSP / J1 DP++ 组合，见 display_action_for），
+    随后打显存恒频补丁（仅 0.06 变体：标准 V19 或 J1 DP++ 镜像）。"""
     require_admin()
     exe = _official_installer(installer_exe, deploy=True, log=log)
-    v19, v19_sha, v19_src = resolve_v19_for_write(v19_path, dump_path, log=log)
+    gsp = bool(gsp)
+    dpplus = bool(dpplus)
     if dev_id is None:
         key = _pick_cmp_key()
         if key is None:
@@ -4787,13 +4886,16 @@ def display_enable(v19_path=None, dev_id=None, log=None, installer_exe=None,
         dev = (key.get("dev") or "1f0b").lower()
     else:
         dev = str(dev_id).lower()
-    gsp = bool(gsp)
-    if gsp and dev == "1f0b":
-        raise RuntimeError("“V19 启用 GSP”仅支持已切换的 1F07 / 1F06（请先完成 2070 / 2060S 模式切换并装好官方驱动）。")
-    if dev == "1f0b":
-        action = "-display-enable"
-    else:
-        action = "-display-enable-swap-gsp" if gsp else "-display-enable-swap"
+    try:
+        action = display_action_for(dev, gsp=gsp, dpplus=dpplus)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if dpplus and not detect_installer_kind(exe).get("has_dpplus"):
+        raise RuntimeError(
+            "当前 40HXInstaller.exe 不支持 J1 DP++（缺少 -display-enable-dpplus 参数）。"
+            "请使用工具内置新版安装器（上游 7d56b33 起），或取消勾选“J1 DP++”。"
+        )
+    v19, v19_sha, v19_src = resolve_v19_for_write(v19_path, dump_path, log=log, dpplus=dpplus)
     rc, _ = _run_official([action, str(v19), "-silent"], installer_exe=exe, deploy=False, timeout=180, log=log)
     if rc != 0:
         tail = _official_log_tail(6)
@@ -4806,17 +4908,23 @@ def display_enable(v19_path=None, dev_id=None, log=None, installer_exe=None,
         raise RuntimeError(f"官方 {action} 已返回成功，但找不到设备 {dev.upper()} 的显示类注册表键，无法写入显存恒频修复。")
     fix = apply_stripe_fix(log=log, key_index=idx)
     issues = display_key_checks(idx, expected_dev=dev, gsp=gsp)
+    if dpplus:
+        vb_now = vbios_state(_reg_query_binary(f"{CLASS_ROOT}\\{idx}", "vbios"))
+        if not vb_now.get("dpplus"):
+            issues.append("J1 DP++ 镜像未生效（vbios 不是 DP++ 镜像，可能使用了不支持 DP++ 的旧版安装器）")
     if issues:
         raise RuntimeError("官方显示配置回读校验失败：" + "；".join(issues[:6]))
     _log(
         log,
         f"官方 {action} 已启用（设备 {dev.upper()}，Class 键 {idx}，GSP {'开启' if gsp else '关闭'}，"
-        f"V19 来源：{v19_src}）：V19 vbios + 显示键 + 备份 CMP40HXDisplayBackupV1 + DISPLAY.CFG 已写入并回读一致；"
+        f"J1 DP++ {'开启' if dpplus else '关闭'}，V19 来源：{v19_src}）："
+        f"{'J1 DP++ ' if dpplus else ''}V19 vbios + 显示键 + 备份 CMP40HXDisplayBackupV1 + DISPLAY.CFG 已写入并回读一致；"
         f"显存恒频修复改写 {fix['changed']} 个键。",
         "ok",
     )
     return {"action": action, "dev": dev, "key_index": idx, "stripe_fix": fix, "exit_code": rc,
-            "v19": str(v19), "v19_sha256": v19_sha, "v19_source": v19_src, "gsp": gsp}
+            "v19": str(v19), "v19_sha256": v19_sha, "v19_source": v19_src,
+            "gsp": gsp, "dpplus": dpplus}
 
 
 def display_disable(log=None, installer_exe=None) -> dict:
@@ -4838,11 +4946,12 @@ def display_status(log=None) -> str:
 
 
 def apply_registry(vbios_path=None, log=None, force_j5: bool = False, installer_exe=None,
-                   gsp: bool = False) -> str:
+                   gsp: bool = False, dpplus: bool = False) -> str:
     """（覆盖旧版）用官方 v3.2.1 显示配置写入 V19 + 显示键 + 备份 + DISPLAY.CFG + 恒频补丁。
 
-    ``vbios_path``：可选，原始 ASUS VBIOS dump（v3.2.1 内置 V19 生成）或已生成的 V19；
+    ``vbios_path``：可选，原始 ASUS VBIOS dump（内置 V19 生成）或已生成的 V19（勾选 DP++ 时也可是 DP++ 镜像）；
     留空使用内置原版 V19。``gsp``：仅 1F07 / 1F06 可用（-display-enable-swap-gsp）。
+    ``dpplus``：J1 被动 DP→HDMI 转接线（-display-enable-dpplus / -display-enable-dpplus-gsp）。
     """
     require_admin()
     env = detect_env()
@@ -4867,10 +4976,12 @@ def apply_registry(vbios_path=None, log=None, force_j5: bool = False, installer_
             + (",".join(reset["managed_left"]) or "无")
             + f"；DISPLAY.CFG 仍启用={reset['cfg_blocking']}）。请先运行“回滚全部改动”或手动执行 40HXInstaller.exe -display-disable 后再试。"
         )
-    en = display_enable(log=log, installer_exe=installer_exe, gsp=bool(gsp), dump_path=vbios_path or None)
+    en = display_enable(log=log, installer_exe=installer_exe, gsp=bool(gsp), dpplus=bool(dpplus),
+                        dump_path=vbios_path or None)
     return (
         f"device={en['dev']} action={en['action']} key={en['key_index']} "
-        f"v19={en['v19_sha256'][:12]} gsp={'on' if en['gsp'] else 'off'}"
+        f"v19={en['v19_sha256'][:12]} gsp={'on' if en['gsp'] else 'off'} "
+        f"dpplus={'on' if en['dpplus'] else 'off'}"
     )
 
 
@@ -6404,26 +6515,33 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                                 f"Class 键 {idx} 的 RMPcieLinkSpeed={cur}（应为 0x5）",
                                 "运行“一键安装 / 修复”或“应用 Gen3 优化”。"))
         vb = vbios_state(_reg_query_binary(f"{CLASS_ROOT}\\{idx}", "vbios"))
-        d_issues = display_key_checks(idx, expected_dev=target["dev"])
+        gsp_eff = _display_gsp_active(idx)
+        d_issues = display_key_checks(idx, expected_dev=target["dev"], gsp=gsp_eff)
         bk = display_backup_info(idx)
+        img_txt = "J1 DP++ 镜像（被动 DP→HDMI 转接线）" if vb["dpplus"] else "V19"
         if vb["is_v19"] and not d_issues:
             if vb["patched"]:
                 items.append(_vitem("display_registry", "显示解锁注册表 (V19)", "ok",
-                                    f"V19 vbios 显存恒频修复版（{EXPECTED_V19_LEN} B, {vb['sha'][:12]}…）+ 16 官方显示键 + "
-                                    f"恢复备份（设备 {bk['device']}）+ 冲突键清理 全部一致（P 状态切换不再触发显存跳频白条纹）"))
+                                    f"{img_txt} vbios 显存恒频修复版（{EXPECTED_V19_LEN} B, {vb['sha'][:12]}…）+ 16 官方显示键"
+                                    f"（GSP {'开' if gsp_eff else '关'}）+ 恢复备份（设备 {bk['device']}）+ 冲突键清理 全部一致"
+                                    f"（P 状态切换不再触发显存跳频白条纹）"))
             else:
                 items.append(_vitem("display_registry", "显示解锁注册表 (V19)", "warn",
-                                    f"V19 vbios 原版未打显存恒频修复（{EXPECTED_V19_LEN} B, {vb['sha'][:12]}…）",
+                                    f"{img_txt} vbios 原版未打显存恒频修复（{EXPECTED_V19_LEN} B, {vb['sha'][:12]}…）",
                                     "144/120Hz 操作时可能出现局部白条纹；运行“一键安装 / 修复”会自动补写修复。"))
+            if vb["dpplus"]:
+                items.append(_vitem("display_dpplus", "J1 DP++ 显示镜像", "ok",
+                                    "当前 vbios 为 J1 DP++ 镜像（适合 J1 接被动式 DP→HDMI 转接线/转接头）；"
+                                    "若使用原生 DP 显示器、有源转换器或 J5，请在“一键运行”取消勾选 J1 DP++ 后重新安装"))
         else:
             why = []
             if not vb["is_v19"]:
-                why.append("未写入 vbios" if not vb["present"] else f"vbios 非 V19（{vb['length']} B, {vb['sha'][:12]}…）")
+                why.append("未写入 vbios" if not vb["present"] else f"vbios 非 V19 / J1 DP++（{vb['length']} B, {vb['sha'][:12]}…）")
             if d_issues:
                 why.extend(d_issues[:6])
             items.append(_vitem("display_registry", "显示解锁注册表 (V19)", "fail",
                                 f"Class 键 {idx}：" + "；".join(why),
-                                "运行“一键安装 / 修复”（官方 -display-enable / -display-enable-swap 写入备份 + 16 显示键 + V19 + DISPLAY.CFG）；仅 ASUS CMP 40HX（SUBSYS 8804）适用。"))
+                                "运行“一键安装 / 修复”（官方 -display-enable* 写入备份 + 16 显示键 + V19 / J1 DP++ + DISPLAY.CFG）；仅 ASUS CMP 40HX（SUBSYS 8804）适用。"))
 
     # 4) 运行态：算力 / Gen3 / 显示输出
     checks: dict = {"route": route, "pre_reboot": bool(pre_reboot)}
@@ -7798,6 +7916,7 @@ ONE_CLICK_DEFAULTS = {
     "auto_reboot": False,
     "pcie_mode": "gen3",      # gen3（默认）| gen2（仅 Gen2：-gen2-only，移除 RMPcieLinkSpeed=0x5）
     "display_gsp": False,     # True：V19 启用 GSP（-display-enable-swap-gsp，仅 1F07/1F06）
+    "display_dpplus": False,  # True：J1 DP++（被动 DP→HDMI 转接线：-display-enable-dpplus[-gsp]）
     "vbios_dump": "",         # 可选：原始 VBIOS 文件（原 ROM / 整卡 dump），自动生成 V19
     "sm_unlock": True,        # True：官方 EFI，+2 SM 解锁开启（36 SM）；False：自编译 EFI + SM.CFG=0，保持 34 SM
     "clean_driver": True,     # 方案 A 装官方驱动前：若仅单张 NVIDIA 显卡，清理旧驱动残留（pnputil）
@@ -7820,6 +7939,7 @@ def _norm_opts(opts: dict | None = None) -> dict:
     pm = str(out.get("pcie_mode") or "gen3").lower()
     out["pcie_mode"] = "gen2" if pm in ("gen2", "gen2-only", "2", "g2") else "gen3"
     out["display_gsp"] = bool(out.get("display_gsp", False))
+    out["display_dpplus"] = bool(out.get("display_dpplus", False))
     out["vbios_dump"] = str(out.get("vbios_dump") or "").strip()
     out["sm_unlock"] = bool(out.get("sm_unlock", True))
     out["clean_driver"] = bool(out.get("clean_driver", True))
@@ -7840,6 +7960,7 @@ def oneclick_plan_commands(opts: dict | None = None) -> list[str]:
     route = o["route"]
     gen2 = o["pcie_mode"] == "gen2"
     gsp = bool(o["display_gsp"]) and route == "A"
+    dpplus = bool(o["display_dpplus"])
     dump = o["vbios_dump"]
     pcie_cmd = (
         f"{exe} -gen2-enable -silent           # 仅 Gen2：登录任务改为 -gen2-only -silent，并移除 RMPcieLinkSpeed=0x5"
@@ -7847,7 +7968,11 @@ def oneclick_plan_commands(opts: dict | None = None) -> list[str]:
         f"{exe} -gen3-enable -silent           # 写 RMPcieLinkSpeed=0x5 + Gen3 登录任务（随后改为自动重试包装）"
     )
     v19_src = (f"（由原始 VBIOS 自动生成 V19：{dump}）" if dump else "（内置 V19）")
-    if gsp:
+    if gsp and dpplus:
+        disp_a = f"{exe} -display-enable-dpplus-gsp \"{v19}\" -silent   # J1 DP++ + GSP 开（仅 1F07/1F06：EnableGpuFirmware=1、移除 RmDisableGspLoad）{v19_src}"
+    elif dpplus:
+        disp_a = f"{exe} -display-enable-dpplus \"{v19}\" -silent   # J1 DP++ 镜像 + 16 显示键 + 备份 + DISPLAY.CFG（被动 DP→HDMI 转接线，GSP 关）{v19_src}"
+    elif gsp:
         disp_a = f"{exe} -display-enable-swap-gsp \"{v19}\" -silent   # V19 + GSP 开（EnableGpuFirmware=1、移除 RmDisableGspLoad）{v19_src}"
     elif route == "A":
         disp_a = f"{exe} -display-enable-swap \"{v19}\" -silent   # V19 + 16 显示键 + 备份 + DISPLAY.CFG（GSP 关）{v19_src}"
@@ -7874,7 +7999,8 @@ def oneclick_plan_commands(opts: dict | None = None) -> list[str]:
                         "（仅单张 NVIDIA 显示适配器时执行；多 N 卡自动跳过）")
         cmds.append("NVIDIA驱动安装包.exe -s -noreboot（需要时第 2 次 -s -clean -noreboot；若当前 1F07/1F06 无官方驱动则立即执行，否则重启后由续跑执行）")
     if o["stripe_fix"]:
-        cmds.append("注册表 vbios（V19）就地改 12 字节 PS[0]/PS[3] 显存 7001 + 重算 ROM[3] 校验和 → 3f943584…")
+        cmds.append("注册表 vbios（V19 / J1 DP++ 镜像）就地改 12 字节 PS[0]/PS[3] 显存 7001 + 重算 ROM[3] 校验和 → "
+                    + ("45b1069f…（J1 DP++）" if dpplus else "3f943584…"))
     else:
         cmds.append("（未勾选显存恒频修复：保留原版 V19，高刷时可能出现局部白条纹）")
     cmds.extend([
@@ -7918,14 +8044,32 @@ def oneclick_plan(opts: dict | None = None) -> list[str]:
     ]
     if o["vbios_dump"]:
         plan.append(f"原始 VBIOS 自动生成 V19：{o['vbios_dump']}（SHA256 校验后由官方安装器写入）")
-    if o["display_gsp"]:
-        plan.append("V19 启用 GSP（仅 1F07/1F06）：官方 -display-enable-swap-gsp（EnableGpuFirmware=1 并移除 RmDisableGspLoad）")
+    disp_dpplus = bool(o["display_dpplus"])
+    disp_gsp_eff = bool(o["display_gsp"]) and route == "A"
+    if o["display_gsp"] and route == "A":
+        if disp_dpplus:
+            plan.append("V19 启用 GSP + J1 DP++（仅 1F07/1F06）：官方 -display-enable-dpplus-gsp（J1 DP++ 镜像 + EnableGpuFirmware=1 并移除 RmDisableGspLoad）")
+        else:
+            plan.append("V19 启用 GSP（仅 1F07/1F06）：官方 -display-enable-swap-gsp（EnableGpuFirmware=1 并移除 RmDisableGspLoad）")
+    elif o["display_gsp"]:
+        plan.append("已勾选“V19 启用 GSP”但当前是方案 B（原生 1F0B）：GSP 不生效，仅保留所选标准 V19 / J1 DP++ 显示配置")
+    if disp_dpplus:
+        plan.append(
+            "J1 DP++（被动 DP→HDMI 转接线）：官方 -display-enable-dpplus" + ("-gsp" if disp_gsp_eff else "")
+            + "（仅 J1 接被动式 DP→HDMI 转接线/转接头；原生 DP 显示器、有源转换器或 J5 不要勾；"
+              "上游对 1F06 与 0.04 版 ROM 的物理输出仍待验证）"
+        )
+    disp_a_name = (
+        ("-display-enable-dpplus-gsp" if disp_gsp_eff else "-display-enable-dpplus") if disp_dpplus
+        else ("-display-enable-swap-gsp" if disp_gsp_eff else "-display-enable-swap")
+    )
     if route == "A":
         plan += [
             "启用 DEVID 自动切换（DEVID.CFG=1：36 SM→RTX 2070 / 34 SM→RTX 2060 SUPER）",
             "准备 NVIDIA 官方驱动安装包（621.40 / 621.47）：启动时可选择自动下载到系统“下载”文件夹（"
             + str(driver_download_dir()) + "），也可手动放入该目录或 " + driver_dir_hint(),
-            "调用官方显示解锁：重启后设备变为 1F07/1F06 并装好官方驱动时，由续跑调用 -display-enable-swap（V19 + 16 显示键 + 备份 + DISPLAY.CFG）",
+            f"调用官方显示解锁：重启后设备变为 1F07/1F06 并装好官方驱动时，由续跑调用 {disp_a_name}"
+            f"（{'J1 DP++ 镜像' if disp_dpplus else 'V19'} + 16 显示键 + 备份 + DISPLAY.CFG）",
             (
                 "重启后自动静默安装官方驱动（安装前如仅单张 NVIDIA 卡，先清理旧 NVIDIA 驱动残留；-s -noreboot；必要时 -s -clean -noreboot）"
                 " → 写注册表 → 官方显示解锁 → 再次重启 → 最终校验"
@@ -7936,7 +8080,8 @@ def oneclick_plan(opts: dict | None = None) -> list[str]:
         ]
     else:
         plan += [
-            "保持原生 1F0B（DEVID.CFG=0），调用官方 -display-enable 写入 V19 vbios + 16 显示键 + 恢复备份 + DISPLAY.CFG",
+            f"保持原生 1F0B（DEVID.CFG=0），调用官方 {'-display-enable-dpplus' if disp_dpplus else '-display-enable'} "
+            f"写入 {'J1 DP++ 镜像' if disp_dpplus else 'V19'} vbios + 16 显示键 + 恢复备份 + DISPLAY.CFG",
         ]
     if o["stripe_fix"]:
         plan.append("高刷闪屏修复：对 V19 vbios 打显存恒频补丁（12 字节 + ROM[3] 校验和，P 状态切换不再触发显存跳频白条纹）")
@@ -8068,6 +8213,7 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "driver_exe": o.get("driver_exe") or "", "stripe_fix": bool(o["stripe_fix"]),
         "pcie_mode": o["pcie_mode"], "display_gsp": bool(o["display_gsp"]),
+        "display_dpplus": bool(o["display_dpplus"]),
         "vbios_dump": o.get("vbios_dump") or "",
         "sm_unlock": bool(o["sm_unlock"]), "clean_driver": bool(o["clean_driver"]),
         "install_log": str(install_log_path() or ""),
@@ -8197,20 +8343,21 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
             if not reset2["ok"]:
                 raise RuntimeError("复位显示策略失败，无法重新启用官方显示配置。")
             use_gsp = bool(o["display_gsp"]) and target_dev != "1f0b"
+            use_dpplus = bool(o["display_dpplus"])
             en = display_enable(dev_id=target_dev, log=log, installer_exe=exe,
-                                gsp=use_gsp, dump_path=(o["vbios_dump"] or None))
+                                gsp=use_gsp, dpplus=use_dpplus, dump_path=(o["vbios_dump"] or None))
             if not o["stripe_fix"]:
                 undo_stripe_fix(log=log)
-                _log(log, "未勾选显存恒频修复：保留原版 V19（高刷时可能出现局部白条纹）。", "warn")
+                _log(log, "未勾选显存恒频修复：保留原版 V19 / J1 DP++ 镜像（高刷时可能出现局部白条纹）。", "warn")
             display_changed = True
-            if use_gsp:
-                action_txt = "-display-enable-swap-gsp"
-            else:
-                action_txt = "-display-enable-swap" if target_dev != "1f0b" else "-display-enable"
-            _log(log, f"官方 {action_txt} 已启用：V19 vbios（{'GSP 开' if use_gsp else 'GSP 关'}）+ 16 显示键 + 备份 CMP40HXDisplayBackupV1 + DISPLAY.CFG 已写入 Class 键 {en['key_index']} 并回读一致。", "ok")
+            action_txt = en["action"]
+            _log(log, f"官方 {action_txt} 已启用：{'J1 DP++ ' if use_dpplus else ''}V19 vbios（GSP {'开' if use_gsp else '关'}，"
+                      f"J1 DP++ {'开' if use_dpplus else '关'}）+ 16 显示键 + 备份 CMP40HXDisplayBackupV1 + DISPLAY.CFG 已写入 Class 键 {en['key_index']} 并回读一致。", "ok")
         else:
             display_deferred = True
-            _log(log, "当前设备尚未切换到目标 ID / 未绑定官方驱动：显示解锁将在重启装好驱动后由官方 -display-enable-swap 自动写入（重启后自动续跑）。", "warn")
+            defer_act = ("-display-enable-dpplus-gsp" if (o["display_gsp"] and o["display_dpplus"])
+                         else ("-display-enable-dpplus" if o["display_dpplus"] else "-display-enable-swap"))
+            _log(log, f"当前设备尚未切换到目标 ID / 未绑定官方驱动：显示解锁将在重启装好驱动后由官方 {defer_act} 自动写入（重启后自动续跑）。", "warn")
 
         # 6) 电源保护 / 旧版清理 / 启动项置顶
         apply_protective_power(snap, log=log)
@@ -8483,7 +8630,9 @@ def _resume_final(state: dict, route: str, log=None) -> dict:
     return {"ok": res["passed"], "stage": "final", "result": res, "state": state}
 
 
-def _fail_resume(state: dict, message: str, advice: str, log=None) -> dict:
+def _fail_resume(state: dict, message: str, advice: str, log=None,
+                 popup: bool = False, popup_title: str = "显卡驱动自动安装失败",
+                 popup_heading: str | None = None) -> dict:
     _log(log, "续跑失败：" + message, "err")
     if advice:
         _log(log, "处理建议：" + advice)
@@ -8497,6 +8646,14 @@ def _fail_resume(state: dict, message: str, advice: str, log=None) -> dict:
         f"电源/环境快照：{POWER_SNAP_DIR}",
         "修复后可重新运行“一键安装 / 修复”（幂等）；如需退回安装前状态，运行“回滚全部改动”。",
     ])
+    if popup:
+        try:
+            kwargs = {}
+            if popup_heading:
+                kwargs["heading"] = popup_heading
+            popup_resume_failure(message, advice, log=log, title=popup_title, **kwargs)
+        except Exception as exc:
+            _log(log, f"失败提醒弹窗显示失败（不影响日志记录）：{exc}", "warn")
     return {"ok": False, "error": message, "advice": advice, "state": state}
 
 
@@ -8520,6 +8677,20 @@ def _resume_driver(state: dict, log=None) -> dict:
                 notice.set_progress(percent, step=step, text=text)
             except Exception:
                 pass
+
+    def _fail(message: str, advice: str):
+        """第二次重启安装驱动阶段失败：先关掉进度弹窗，再弹“失败提醒”弹窗。"""
+        if notice is not None:
+            try:
+                notice.close()
+                # 等待旧弹窗线程退出后再开新弹窗，避免两个 tkinter root 同时跨线程存在。
+                th = getattr(notice, "_thread", None)
+                if th is not None and th.is_alive():
+                    th.join(timeout=1.5)
+            except Exception:
+                pass
+        return _fail_resume(state, message, advice, log, popup=True,
+                            popup_title="显卡驱动自动安装失败")
 
     try:
         _log(log, "识别 DEVID 切换后的新设备（1F07 / 1F06）……")
@@ -8552,8 +8723,8 @@ def _resume_driver(state: dict, log=None) -> dict:
                 _log(log, "常见原因：本次开机没有走 40HX Unlock，或还没有真正重启 / 完全关机。已保留登录后续跑任务："
                           "请完全关机（不是重启）后再开机走 40HX Unlock；下次登录会自动继续（最多尝试 3 次）。", "warn")
                 return {"ok": True, "wait_again": True, "attempt": attempt, "state": state}
-            return _fail_resume(state, f"DEVID 切换未生效（已等待 {attempt} 次）：当前设备仍为 {','.join(cur) or '未检测到'}，而不是 1F07/1F06。",
-                                "请完全关机（不是重启）再开机，启动时让电脑走 40HX Unlock（已设为第一启动项）。若仍无效，重新运行“一键安装 / 修复”。", log)
+            return _fail(f"DEVID 切换未生效（已等待 {attempt} 次）：当前设备仍为 {','.join(cur) or '未检测到'}，而不是 1F07/1F06。",
+                         "请完全关机（不是重启）再开机，启动时让电脑走 40HX Unlock（已设为第一启动项）。若仍无效，重新运行“一键安装 / 修复”。")
         dev_id = dev["dev"]
         _log(log, f"检测到切换后的设备：{dev_id.upper()}（状态 {dev.get('status') or '?'}）", "ok")
         _upd(None,
@@ -8565,7 +8736,7 @@ def _resume_driver(state: dict, log=None) -> dict:
             _log(log, "注意：驱动更换 / 安装不在自动回滚范围内；如安装失败需要手动重装驱动。", "warn")
             drv = find_driver_package(state.get("driver_exe") or None)
             if drv is None:
-                return _fail_resume(state, "缺少 NVIDIA 官方驱动安装包，无法继续安装驱动。", driver_manual_hint(), log)
+                return _fail("缺少 NVIDIA 官方驱动安装包，无法继续安装驱动。", driver_manual_hint())
             _log(log, f"使用驱动安装包：{drv}")
             _upd(None,
                  "步骤 2 / 4 · 正在自动安装 NVIDIA 官方显卡驱动",
@@ -8575,11 +8746,15 @@ def _resume_driver(state: dict, log=None) -> dict:
                 if state.get("clean_driver", True):
                     clean_nvidia_driver_residue(log=log)
                 res = install_driver_silently(drv, target_dev=dev_id, log=log)
-            finally:
-                pass
+            except Exception as exc:
+                _log(log, f"NVIDIA 官方驱动静默安装异常：{type(exc).__name__}: {exc}", "err")
+                return _fail(f"NVIDIA 官方驱动静默安装异常：{type(exc).__name__}: {exc}",
+                             "可能是旧魔改驱动残留、安装包异常或系统待重启：请重启电脑后再运行“一键执行”；"
+                             "仍失败请用 DDU 清理 NVIDIA 驱动后重跑，或改用方案 B。")
             if not res.get("ok"):
-                return _fail_resume(state, "NVIDIA 官方驱动静默安装失败（" + str(res.get("reason")) + "）。",
-                                    "可能是旧魔改驱动残留或待重启：请重启一次后再运行“一键安装 / 修复”；仍失败请用 DDU 清理 NVIDIA 驱动后重跑，或改用方案 B。", log)
+                return _fail("NVIDIA 官方驱动静默安装失败（" + str(res.get("reason")) + "）。",
+                             "可能是旧魔改驱动残留或待重启：请重启一次后再运行“一键安装 / 修复”；"
+                             "仍失败请用 DDU 清理 NVIDIA 驱动后重跑，或改用方案 B。")
             official = res["device"]
             _log(log, f"官方驱动安装成功：{official['desc']}（Class 键 {official['index']}）", "ok")
         else:
@@ -8612,19 +8787,21 @@ def _resume_driver(state: dict, log=None) -> dict:
         for n in reset["notes"]:
             _log(log, n)
         if not reset["ok"]:
-            return _fail_resume(state, "无法复位现有显示策略（官方备份残留或 DISPLAY.CFG 仍启用）。",
-                                "重新运行“一键安装 / 修复”自动修复，或手动执行 40HXInstaller.exe -display-disable。", log)
+            return _fail("无法复位现有显示策略（官方备份残留或 DISPLAY.CFG 仍启用）。",
+                         "重新运行“一键安装 / 修复”自动修复，或手动执行 40HXInstaller.exe -display-disable。")
         target = _verify_target("A", detect_env())
         if target is None:
-            return _fail_resume(state, "驱动装好后仍找不到已绑定驱动的 1F07/1F06 目标设备。", "重新运行“一键安装 / 修复”。", log)
+            return _fail("驱动装好后仍找不到已绑定驱动的 1F07/1F06 目标设备。", "重新运行“一键安装 / 修复”。")
         use_gsp = bool(state.get("display_gsp"))
+        use_dpplus = bool(state.get("display_dpplus"))
         en = display_enable(dev_id=target["dev"], log=log, installer_exe=exe,
-                            gsp=use_gsp, dump_path=(state.get("vbios_dump") or None))
+                            gsp=use_gsp, dpplus=use_dpplus, dump_path=(state.get("vbios_dump") or None))
         if not state.get("stripe_fix", True):
             undo_stripe_fix(log=log)
-            _log(log, "本次安装未勾选显存恒频修复：保留原版 V19。", "warn")
-        act = "-display-enable-swap-gsp" if use_gsp else "-display-enable-swap"
-        _log(log, f"官方 {act} 已启用：V19（{'GSP 开' if use_gsp else 'GSP 关'}）+ 16 显示键 + 备份 CMP40HXDisplayBackupV1 + "
+            _log(log, "本次安装未勾选显存恒频修复：保留原版 V19 / J1 DP++ 镜像。", "warn")
+        act = en["action"]
+        _log(log, f"官方 {act} 已启用：{'J1 DP++ ' if use_dpplus else ''}V19（GSP {'开' if use_gsp else '关'}，"
+                  f"J1 DP++ {'开' if use_dpplus else '关'}）+ 16 显示键 + 备份 CMP40HXDisplayBackupV1 + "
                   f"DISPLAY.CFG=CMP40HX_DISPLAY_V2={target['dev'].upper()} 并回读一致（Class 键 {en['key_index']}）。", "ok")
         with _esp_mounted(log) as letter:
             g3 = Path(f"{letter}:{ESP_GEN3_CFG}")
@@ -8642,7 +8819,7 @@ def _resume_driver(state: dict, log=None) -> dict:
         pre = verify_all(route="A", pre_reboot=True, log=log, do_check=False)
         if pre["failures"]:
             why = "；".join(f"{x['title']}：{x['detail']}" for x in pre["failures"][:3])
-            return _fail_resume(state, "驱动装好后的预检未通过：" + why, "重新运行“一键安装 / 修复”自动修复。", log)
+            return _fail("驱动装好后的预检未通过：" + why, "重新运行“一键安装 / 修复”自动修复。")
         state.update({
             "stage": "reboot2", "phase": "awaiting-reboot",
             "stage_set_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -8670,6 +8847,11 @@ def _resume_driver(state: dict, log=None) -> dict:
             shutdown_restart(15, notice=restart_step + "\n" + restart_txt)
         _log(log, "15 秒后自动重启（如需取消：管理员命令行 shutdown /a）。", "warn")
         return {"ok": True, "reboot": True, "stage": "reboot2", "result": pre, "state": state}
+    except Exception as exc:
+        _log(log, f"续跑驱动阶段异常：{type(exc).__name__}: {exc}", "err")
+        return _fail(f"续跑驱动阶段异常：{type(exc).__name__}: {exc}",
+                     "请重新运行“一键安装 / 修复”；若仍失败请查看桌面安装日志，"
+                     "或用 DDU 清理 NVIDIA 驱动后重装。")
     finally:
         if notice is not None and not keep_notice:
             try:
@@ -8834,8 +9016,9 @@ def dry_run(log=None, opts: dict | None = None) -> dict:
         else:
             try:
                 vb = validate_vbios_file(dp)
-                if vb.get("sha256") in EXPECTED_V19_SHA256S:
-                    add("vbios_dump", "原始 VBIOS 文件", "ok", f"已是 V19（{vb.get('sha256', '')[:12]}…）")
+                if vb.get("sha256") in (EXPECTED_V19_SHA256S + EXPECTED_V19_DPPLUS_SHA256S):
+                    add("vbios_dump", "原始 VBIOS 文件", "ok",
+                        f"已是 {'J1 DP++ 镜像' if vb.get('dpplus') else 'V19'}（{vb.get('sha256', '')[:12]}…）")
                 elif vb.get("exact_stock"):
                     add("vbios_dump", "原始 VBIOS 文件", "ok",
                         f"原厂 ROM {vb.get('stock_variant') or ''}（{vb.get('sha256', '')[:12]}…）→ 将自动生成对应 V19")

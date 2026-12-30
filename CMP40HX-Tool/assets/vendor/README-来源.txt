@@ -1,34 +1,44 @@
 本目录中的脚本与二进制来自以下开源仓库/上游发行包（MIT License 或原作者条款）。
 v1.4.0 起工具同步上游官方工具链；v1.4.8 起同步上游 v3.2.1（目录 v321/）。
+v1.5.0 起 v321/ 三个 exe 与显示工具升级到上游 7d56b33（J1 DP++，2026-12-28 提交，上游尚未为新提交打 tag / 发 Release）：
+三个 exe 为本地按上游源码自行编译，EFI 与 V19 原版不变。
 旧的自编译 EFI 与旧 PowerShell 覆盖脚本已移除。
 
 ===============================================================================
-1) 上游官方 v3.2.1 组件（v1.4.8 内置，目录 v321/）
+1) 上游 v3.2.1 + 7d56b33 组件（v1.4.8 内置 v3.2.1；v1.5.0 内置 7d56b33，目录 v321/）
 ===============================================================================
-来源：上游 CMP40HX-Windows-v3.2.1（官方 40HXInstaller / 40HXCheck / 40HXUninstaller 与
-      官方 v3.2.1 FULL EFI、V19 VBIOS、显示工具）；版权归原作者所有。
-      发布包 SHA256SUMS.txt 已核对通过；display/*.py 在发布包中为 CRLF，LF 化后与 tag 一致。
+来源：上游 Cyridd/cmpunlocker（MIT）：
+      - v3.2.1 tag（commit 7fbf611）发布包 CMP40HX-Windows-v3.2.1 提供官方 v3.2.1 FULL EFI、V19 VBIOS 等；
+      - 提交 7d56b33 “Add J1 DP++ and optional GSP support to the Windows installer”（2026-12-28）提供
+        J1 DP++ 安装器改动与 display/*.py 更新；该提交没有改动 EFI；
+      - 40HXInstaller / 40HXCheck / 40HXUninstaller 三个 exe 由本地按 7d56b33 源码自行编译（非上游 Release 二进制）：
+        Go 1.27.5，CGO_ENABLED=0，GOOS=windows，GOARCH=amd64，-trimpath -ldflags="-H=windowsgui -s -w"；
+        上游 go test（40hxcore / display / inst40hx / check40x）全部通过。上游 main 在 7d56b33 之后的提交
+        （ACP=936 / 注释过滤 / 文档）未纳入。
 
   v321/40HXInstaller.exe
-    8,319,488 字节
-    SHA256 ce027cf04153b1026930a8f3a6b84af4845220919a1d4210e725c2cb2904bdf9
-    官方 v3.2.1 安装器：-y -silent -lang zh（部署 FULL EFI 到 \EFI\40HX\40HXUNLK.EFI 与
+    8,924,160 字节
+    SHA256 af22461eeab115ee0182f4ae9c3efc43cc849b63d8f71e5b0c3322c0d4d468cc
+    v3.2.1+DP++ 安装器（上游 7d56b33 源码自编译）：-y -silent -lang zh（部署 FULL EFI 到 \EFI\40HX\40HXUNLK.EFI 与
     \EFI\Boot\bootx64.efi，原文件备份 bootx64.efi.40hx.bak，注册启动项 “40HX Unlock”）；
     -gen3-enable / -gen3 / -gen3-delay-ms <200..60000> / -gen3-status / -gen2-only / -gen2-enable；
     -rebar；-devid-swap / -nodevid-swap；
     -display-enable / -display-enable-swap <V19> / -display-enable-swap-gsp <rom|v19> /
+    -display-enable-dpplus <rom|v19>（J1 被动 DP→HDMI，1F0B / 1F06 / 1F07，GSP 关）/
+    -display-enable-dpplus-gsp <rom|v19>（仅 1F06 / 1F07，GSP 开）/
     -display-disable / -display-status；
     -pcie-resume <dddd:bb:ss.0>（清除 PCIe 暂停）。
-    内置 V19 生成：接受 327,168 B 原厂 ROM、1,047,040 B 整卡 dump 或已生成 V19；
-    支持 90.06.67.00.06（→ V19 dfe7ed94…）与 90.06.67.00.04（→ V19 b295b4ac…）两个变体。
+    内置 V19 生成：接受 327,168 B 原厂 ROM、1,047,040 B 整卡 dump 或已生成 V19（DP++ 选项额外接受已生成的 DP++ 镜像）；
+    支持 90.06.67.00.06（→ V19 dfe7ed94… / DP++ 8664544f…）与 90.06.67.00.04
+    （→ V19 b295b4ac… / DP++ 46842511…）两个变体。
   v321/40HXCheck.exe
-    4,231,168 字节
-    SHA256 306d9a8f6768bbc648c6ae5c28320d1d0c75cf479540f3eaa69e4e5c127c9c85
-    只读状态检查器（工具在 verify_all 中按需调用 -json；新增 pcie.logon_target_gen 字段）。
+    4,844,032 字节
+    SHA256 b5160fb25f5f93c669be82813f56dabc5e96721380dd0ff17fab21af3a436e42
+    只读状态检查器（工具在 verify_all 中按需调用 -json；含 pcie.logon_target_gen 字段；7d56b33 源码自编译）。
   v321/40HXUninstaller.exe
-    3,808,768 字节
-    SHA256 07bfb33b5a81620f20a8d4fe8abaed97368d3f2281d5f2e09688ed913c679d61
-    官方卸载器（-y -silent）：移除部署的 EFI、启动项并恢复 bootx64.efi 备份。
+    4,359,680 字节
+    SHA256 cae96d12a12a2dcf5e6be9534501ca9556e2004fd55ffab4c02ec105a6c67d10
+    官方卸载器（-y -silent；7d56b33 源码自编译）：移除部署的 EFI、启动项并恢复 bootx64.efi 备份。
   v321/efi/40HXUNLK-v3.2.1-full.efi
     513,024 字节
     SHA256 627fa2c011786562064f837a6f47c98db3143bb5ac4ae01295cd14e1f849f648
@@ -50,34 +60,38 @@ v1.4.0 起工具同步上游官方工具链；v1.4.8 起同步上游 v3.2.1（�
     由官方 -display-enable 写入，工具可再就地打“高刷显存恒频补丁”（12 字节 + ROM[3] 校验和，
     打完后 SHA256 3f9435842bc75e8aaa243b75a7258d61c7b392f77d865c9c9bddd2842aa83a7a；
     幂等、可逆；仅 90.06.67.00.06 变体支持，0.04 变体不支持恒频补丁）。
+    v1.5.0 / 上游 7d56b33 新增 J1 DP++ 镜像（被动式 DP→HDMI 转接线；标准 V19 改 8 个块 / 24 字节）：
+    0.06 → 8664544fdca8c0f7212a1a8a8cbef1bbb3e93b5a46b99ae410ea3ca595e6e4d9，
+    0.04 → 468425115652b02dbedd3ffeee053b74351da4e2fd4f9ec3e709f058946e2ad7；
+    0.06 DP++ + 显存恒频补丁 → 45b1069f7ca046dd01798b36798c478d041cdf063005a5e584ae247fb28e7690（幂等、可逆）。
   v321/display/patch_vbios.py
-    16,538 字节
-    SHA256 09fd05014dca31e35c30306200c9158d1e93530b79c3c342e907657ae2291eb0
-    上游显示工具：由原始 VBIOS 生成 V19（v19/v17/v16 档位）。
+    18,544 字节
+    SHA256 f4f159361be224ec62af28d099678bcc7fa45eba7f1d317a8d8e9f472c9cfb89
+    上游 7d56b33 显示工具：由原始 VBIOS 生成 V19（v19/v17/v16 档位），新增 --profile dpplus（由标准 V19 生成 J1 DP++ 镜像）。
   v321/display/generate_v19.py
-    1,504 字节
-    SHA256 01f3ba35e66049f21d026dfac8b9f473b03e97fab99d467611f7f8138767450a
-    上游 V19 生成入口（v3.2.1 新增；调用 patch_vbios.py）。
+    2,254 字节
+    SHA256 f3af2e44752e3ad881ddbc641d56c5360763a89400881cb8af05ad01257b831e
+    上游 V19 / DP++ 生成入口（7d56b33 更新；调用 patch_vbios.py）。
   v321/display/verify_display_state.py
     14,891 字节
     SHA256 5f9204f099f008639ef698bd2df4fb7740c47de95907a0b5af2a93e96cd5d611
-    上游显示状态验证脚本（只读）。
+    上游显示状态验证脚本（只读；与上游 v3.2.1 内容一致，本地为 LF 行尾）。
   v321/display/LICENSE
-    1,081 字节
-    SHA256 9e7b10fb087c38523a5985f7715ea6f15944c364f16a58d9d2b96cb26a16e25a
-    上游显示工具许可文本。
+    1,132 字节
+    SHA256 9d899e02b7e99a7fa9ea5cd8a46cc97a281eda4c3cffa7ce9700d10478b9a363
+    上游显示工具许可文本（7d56b33 起新增 caot60002/cmp40hx-dpplus 的 MIT 声明）。
   v321/README-upstream-v3.2.1.md
-    44,046 字节
-    SHA256 42517b2af9f007b586002440d6afd770c33b9e0ca58f0479bd2ea19131a19f91
-    上游 v3.2.1 使用说明（windows/README.md）。
+    46,942 字节
+    SHA256 5a3533da1f4a20dee662793339fb89bb8c407e126e6296503e610a60501a7521
+    上游 windows/README.md（7d56b33，含 J1 DP++ 章节；文件名沿用 v3.2.1 时期）。
   v321/README-package-v3.2.1.md
-    11,051 字节
-    SHA256 5f228208064c752456f160dcf1e512b8d0071fbcd30636faa0d376132e416c06
-    上游发布包 README。
+    11,899 字节
+    SHA256 cb25a2b0efc647063a1b23fabab2a6860ab0bcf7f2e8764651e8ec97277709cc
+    上游 release-files/README.md（7d56b33）。
   v321/FORK_CHANGES-upstream-v3.2.1.md
-    9,298 字节
-    SHA256 c64e130b9028f0270e03b4822cdfc0f475331102cbe880ecb6f8a2b8bb7075b5
-    上游 fork 变更说明（v3.2.1 相对前版的新增功能）。
+    9,428 字节
+    SHA256 32adbdb244a81a0c5c866ec7a2d8f29998f30c34929d5f8da5d0e82874dd537c
+    上游 windows/FORK_CHANGES.md（7d56b33）。
   v321/EFI_RECOVERY-upstream-v3.2.1.md
     3,843 字节
     SHA256 f13a60feaf1bdc61b05872e28815fa2efaa925145dd644984e1436bc78ab6b26

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CMP 40HX 解锁工具：一键清除所有改动（还原到初始测试状态）。
+r"""CMP 40HX 解锁工具：一键清除所有改动（还原到初始测试状态）。
 
 本模块是“清除所有改动 / 一键还原所有设定”的共享实现，两处入口复用同一套逻辑：
   • 主工具界面一键卡片里的「清除所有改动」按钮（app.py 调用 run_reset）；
@@ -13,7 +13,9 @@
   5. 删除 ESP 上 40HX 解锁 EFI 与策略（整目录备份后清空，bootx64.efi 还原）、
      其它 40HX/CMP40HX 目录与散落文件；删除计划任务、固定运行组件和本地状态；
   6. 即使没有本工具备份，也通过官方 -display-disable / -nodevid-swap 复位显示与 DEVID，
-     并清理旧版驱动服务/驱动文件、官方日志目录与 Run 项；校验并留下 reset-all.log 与备份。
+     并清理旧版驱动服务（含 40hx_bridge 等）/ 驱动文件、策略键（HKLM\SOFTWARE\40HXUnlock 等）、
+     PCIe 暂停记录、Run 项、ESP 根目录与 \EFI\Boot 残留；重置后复核最多 256 个 UEFI 启动项、
+     显示 / Gen3 注册表值与全部数据目录，仍不干净会明确报未完成并保留备份。
 
 注意：完整重置会让下次开机回到未解锁、未改 Gen3 的状态；如 CMP 40HX 是无输出矿卡，
 重启前请准备核显 / 远程桌面或恢复 U 盘。只想保留当前显示解锁、仅清工具设置时，可用
@@ -78,7 +80,19 @@ LOCALAPPDATA = Path(
     or (Path.home() / "AppData" / "Local")
 )
 LEGACY_LOG_DIR = LOCALAPPDATA / "40HXUnlock"
-LEGACY_DRIVER_FILES = ("ThrottleStop.sys", "WinRing0x64.sys", "WinRing0ARM64.sys")
+LEGACY_DRIVER_FILES = (
+    "ThrottleStop.sys", "WinRing0x64.sys", "WinRing0ARM64.sys",
+    # 旧版 40HX 整合包自带的专用驱动（v3.2.0 时期）
+    "40hx_bridge.sys", "40hx_early.sys", "40hx_early-d.sys",
+)
+LEGACY_SERVICE_NAMES = ("40hx_bridge", "40hx_early", "40hx_early-d")
+# 第三方 / 旧版工具写入的策略与暂停记录键（完整清除时备份后一并删除）
+POLICY_REG_KEYS = (
+    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\40HXUnlock", "hklm-SOFTWARE-40HXUnlock"),
+    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\40HXUnlock", "hklm-WOW6432Node-40HXUnlock"),
+    (winreg.HKEY_CURRENT_USER, r"Software\40HXUnlock", "hkcu-Software-40HXUnlock"),
+    (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\CMP40HX", "hklm-SOFTWARE-CMP40HX"),
+)
 DRIVER_DIRS = (
     Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "drivers",
     Path(os.environ.get("SystemRoot") or r"C:\Windows") / "SysWOW64" / "drivers",
@@ -91,11 +105,12 @@ DISPLAY_EXPERIMENTAL_VALUES = (
     "vbios", "RmDisableDisplay", "RmDisableGsp", "RmDisableGspLoad",
     "RmDpuHdcpOffload", "RmDisableHdcp22", "RMHdcpOffload",
     "RMDisableDispNotifyCfgCmd", "RmDisableDisplayMux", "RMEnableIMP",
-    "EdidLock", "DevicesConnected", "RMDisableOptimalPowerForPadlinkPll",
+    "EdidLock", "DevicesConnected", "DisableDynamicPstate",
+    "RMDisableOptimalPowerForPadlinkPll",
     "RMDisableDispClkDisablement", "RmDispLowPowerFeatures",
     "RmDispInitLatencyDispclkOptimization", "RMI2cValidatedPortMask",
     "RMI2cRevalidateDdcPortWAR", "RMUseSwI2c", "RMPcieLinkSpeed",
-    "EnableGpuFirmware",
+    "EnableGpuFirmware", "RmForceEnableGen2",
 )
 _IS_FROZEN = bool(getattr(sys, "frozen", False))
 LOG_PATH: Path | None = None
@@ -217,7 +232,8 @@ def scan_legacy_services() -> list[dict]:
                 except OSError:
                     continue
                 low = image.lower()
-                if any(fn.lower() in low for fn in LEGACY_DRIVER_FILES):
+                if (str(name).lower() in LEGACY_SERVICE_NAMES
+                        or any(fn.lower() in low for fn in LEGACY_DRIVER_FILES)):
                     found.append({"name": name, "image": image})
     except OSError:
         pass
@@ -370,7 +386,8 @@ def dry_run(keep_unlock: bool, backup_base: str | Path | None = None) -> int:
         print("     \\EFI\\40HX 与 \\EFI\\40HX-DIAG 整目录备份后清空，\\EFI 下其它 40HX/CMP40HX 目录与散落文件一并清理；")
         print("     bootx64.efi 若仍是解锁 EFI：优先用 .40hx.bak 还原，无备份时用 bootmgfw.efi 恢复后删除残留备份")
     print("  6) 备份并移除旧版驱动服务（ImagePath 指向 ThrottleStop.sys / WinRing0x64.sys 等）与驱动文件")
-    print("  7) 删除 HKLM/HKCU Run/RunOnce 中所有指向 40HX / CMP40HX 的启动值")
+    print("  7) 删除 HKLM/HKCU Run/RunOnce 中所有指向 40HX / CMP40HX 的启动值；")
+    print("     备份并删除旧版 / 第三方策略键 HKLM\\SOFTWARE\\40HXUnlock、SOFTWARE\\CMP40HX（含 PCIe 暂停记录）")
     print("  8) 删除数据目录（存在即删，已先备份）:")
     for d in (WORK_DIR, TOOL_PD, GEN3_PD, LEGACY_LOG_DIR):
         print("     ", d)
@@ -384,9 +401,10 @@ def stop_running(include_self: bool = True) -> None:
 
     include_self=False 供主工具界面“清除所有改动”按钮调用：界面进程自己正在执行清除，
     不能执行 taskkill /IM CMP40HX_DisplayUnlock_Tool.exe（会把界面自己杀掉）。
+    官方辅助程序（安装器 / 检查器 / 卸载器）始终终止，避免它们占用固定运行目录。
     """
     log("== 停止可能正在运行的 CMP40HX 工具/安装器 ==")
-    images = ["40HXInstaller.exe"]
+    images = ["40HXInstaller.exe", "40HXCheck.exe", "40HXUninstaller.exe"]
     if include_self:
         images.insert(0, "CMP40HX_DisplayUnlock_Tool.exe")
     for image in images:
@@ -404,6 +422,30 @@ def stop_running(include_self: bool = True) -> None:
                 log(f"未结束 {image}（可能本来没运行）", "info")
         except Exception as exc:
             log(f"结束进程 {image} 时警告：{exc}", "warn")
+    # 结束仍在跑本工具 / 旧版工具常驻脚本的 PowerShell（会占用 Agent 目录脚本文件）。
+    try:
+        ps = textwrap.dedent(r'''
+            $ErrorActionPreference = 'SilentlyContinue'
+            $pat = '(?i)gen3_retry_run\.ps1|linkspeed_guard_run\.ps1|register_resume_task|gen3_retry_install'
+            Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" |
+              Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $pat } |
+              ForEach-Object {
+                Write-Output ('KILL|' + $_.ProcessId + '|' + $_.CommandLine)
+                Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+              }
+        ''')
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-Command", ps],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        txt = decode_console(r.stdout)
+        killed = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith("KILL|")]
+        if killed:
+            log("已结束残留 PowerShell 脚本进程：" + "；".join(killed[:4]))
+    except Exception as exc:
+        log(f"检查残留 PowerShell 脚本进程警告：{exc}", "warn")
 
 
 def make_backup() -> Path:
@@ -430,6 +472,23 @@ def make_backup() -> Path:
     try:
         env = core.detect_env()
         (backup / "registry").mkdir(exist_ok=True)
+        # 旧版 / 第三方策略键与 PCIe 暂停记录（完整清除前先导出备份）。
+        for hive, subkey, tag in POLICY_REG_KEYS:
+            if not _reg_key_exists(hive, subkey):
+                continue
+            hive_name = "HKLM" if hive == winreg.HKEY_LOCAL_MACHINE else "HKCU"
+            out_pol = backup / "registry" / f"{tag}-before-reset.reg"
+            r = subprocess.run(
+                ["reg.exe", "export", f"{hive_name}\\{subkey}", str(out_pol), "/y"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=30,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if r.returncode == 0 and out_pol.is_file():
+                log(f"已备份策略键：{hive_name}\\{subkey} -> {out_pol.name}")
+            else:
+                log(f"导出策略键 {subkey} 警告：{decode_console(r.stdout)[:200]}", "warn")
         for k in env.get("cmp_display_keys") or []:
             idx = str(k.get("index") or "")
             if not re.fullmatch(r"\d{4}", idx):
@@ -494,6 +553,153 @@ def make_backup() -> Path:
     except Exception as exc:
         log(f"保存注册表/清单快照警告：{exc}", "warn")
     return backup
+
+
+def _reg_key_exists(hive, subkey: str) -> bool:
+    try:
+        with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ):
+            return True
+    except OSError:
+        return False
+
+
+def _delete_reg_tree(hive, subkey: str) -> None:
+    """递归删除注册表键（子键先删；删除前应已备份）。"""
+    with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | winreg.KEY_WRITE) as key:
+        while True:
+            try:
+                child = winreg.EnumKey(key, 0)
+            except OSError:
+                break
+            _delete_reg_tree(hive, f"{subkey}\\{child}")
+    winreg.DeleteKey(hive, subkey)
+
+
+def cleanup_policy_keys(backup: Path) -> list[str]:
+    """备份并删除旧版 / 第三方策略键（HKLM\\SOFTWARE\\40HXUnlock 等）与 PCIe 暂停记录。"""
+    log("== 清理旧版 / 第三方策略注册表键（HKLM\\SOFTWARE\\40HXUnlock、SOFTWARE\\CMP40HX） ==")
+    failures: list[str] = []
+    out_dir = backup / "registry"
+    found = 0
+    for hive, subkey, tag in POLICY_REG_KEYS:
+        if not _reg_key_exists(hive, subkey):
+            continue
+        found += 1
+        hive_name = "HKLM" if hive == winreg.HKEY_LOCAL_MACHINE else "HKCU"
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            reg_file = out_dir / f"{tag}-before-reset.reg"
+            r = subprocess.run(
+                ["reg.exe", "export", f"{hive_name}\\{subkey}", str(reg_file), "/y"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=30,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if r.returncode == 0 and reg_file.is_file():
+                log(f"已备份策略键：{hive_name}\\{subkey} -> {reg_file.name}")
+            else:
+                log(f"导出策略键 {subkey} 警告：{decode_console(r.stdout)[:200]}", "warn")
+            _delete_reg_tree(hive, subkey)
+            if _reg_key_exists(hive, subkey):
+                failures.append(f"策略键仍存在：{hive_name}\\{subkey}")
+                log(f"策略键仍存在：{hive_name}\\{subkey}", "err")
+            else:
+                log(f"已移除策略键：{hive_name}\\{subkey}")
+        except Exception as exc:
+            failures.append(f"清理策略键 {hive_name}\\{subkey} 失败：{exc}")
+            log(f"清理策略键 {hive_name}\\{subkey} 失败：{exc}", "err")
+    if not found:
+        log("未发现旧版 / 第三方策略键或 PCIe 暂停记录。")
+    return failures
+
+
+def cleanup_leftover_display_registry() -> list[str]:
+    """兜底清理官方 -display-disable 之后仍残留的显示 / Gen3 注册表值。
+
+    覆盖：无 last-apply.json 时没有还原路径的 V19 / DP++ vbios、显示实验值、
+    RMPcieLinkSpeed=5（仅安装器管理的 0x5，保留用户自定义值）、RmForceEnableGen2；
+    若官方备份 CMP40HXDisplayBackupV1 仍存在则记为失败（需要人工/官方再还原）。
+    """
+    log("== 兜底清理残留的显示解锁 / Gen3 注册表值 ==")
+    failures: list[str] = []
+    cleaned = 0
+    try:
+        keys = [k for k in core._enum_display_class_keys() if k.get("cmp")]
+    except Exception as exc:
+        return [f"枚举当前 CMP 显示类键失败：{exc}"]
+    for k in keys:
+        idx = str(k.get("index") or "")
+        if not re.fullmatch(r"\d{4}", idx):
+            continue
+        kp = f"{core.CLASS_ROOT}\\{idx}"
+        try:
+            try:
+                bk = core.display_backup_info(idx)
+            except Exception:
+                bk = {"present": False}
+            if bk.get("present"):
+                failures.append(f"Class 键 {idx} 仍残留官方显示备份 {core.DISPLAY_BACKUP_NAME}")
+                log(f"  Class 键 {idx} 仍有官方显示备份 {core.DISPLAY_BACKUP_NAME}（官方 -display-disable 未完成）", "err")
+                continue
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, kp, 0,
+                               winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+                def qv(name):
+                    try:
+                        return winreg.QueryValueEx(key, name)[0]
+                    except OSError:
+                        return None
+
+                vb = core.vbios_state(qv("vbios"))
+                removed: list[str] = []
+                if vb.get("is_v19"):
+                    try:
+                        winreg.DeleteValue(key, "vbios")
+                        removed.append("vbios")
+                    except FileNotFoundError:
+                        pass
+                    for n in DISPLAY_EXPERIMENTAL_VALUES:
+                        if n == "vbios":
+                            continue
+                        try:
+                            winreg.DeleteValue(key, n)
+                            removed.append(n)
+                        except FileNotFoundError:
+                            pass
+                    for n in ("AdapterType", "EnableMsHybrid"):
+                        winreg.SetValueEx(key, n, 0, winreg.REG_DWORD, 1)
+                    log(f"  Class 键 {idx} 仍残留 V19 / DP++ vbios：已清理/重置 {len(removed)} 项")
+                else:
+                    for n in ("RmForceEnableGen2",):
+                        try:
+                            winreg.DeleteValue(key, n)
+                            removed.append(n)
+                        except FileNotFoundError:
+                            pass
+                    link = qv("RMPcieLinkSpeed")
+                    if isinstance(link, int) and link == getattr(core, "GEN3_LINK_SPEED_DWORD", 5):
+                        winreg.DeleteValue(key, "RMPcieLinkSpeed")
+                        removed.append("RMPcieLinkSpeed=0x5")
+                    for n in ("RmDisableGsp", "RmDisableDisplay", "EdidLock", "DisableDynamicPstate"):
+                        try:
+                            winreg.DeleteValue(key, n)
+                            removed.append(n)
+                        except FileNotFoundError:
+                            pass
+                if removed:
+                    cleaned += len(removed)
+                    log(f"  Class 键 {idx} 清理残留值：{', '.join(removed[:12])}"
+                        + ("…" if len(removed) > 12 else ""))
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            failures.append(f"清理 Class 键 {idx} 残留值失败：{exc}")
+            log(f"清理 Class 键 {idx} 残留值失败：{exc}", "err")
+    if cleaned == 0 and not failures:
+        log("未发现显示 / Gen3 注册表残留。")
+    elif cleaned:
+        log(f"[完成] 兜底清理显示 / Gen3 注册表残留 {cleaned} 项。", "ok")
+    return failures
 
 
 def rollback_registry_direct() -> bool:
@@ -689,19 +895,16 @@ def remove_tool_tasks(backup: Path) -> None:
     log("计划任务清理完成（存在的已删除，不存在的已跳过）。")
 
 
-def remove_extra_boot_entries() -> None:
-    """补充清掉官方整合包可能留下的 “40HX Unlock” 等 Boot 项。
+def scan_40hx_boot_slots(h) -> tuple[list[int], list[int]]:
+    """只读扫描全部 BootXXXX（最多 256 项）中描述 / 路径指向 40HX 的启动项。
 
-    uefi_boot_helper.py --remove-daily 只识别本工具的 “40HX Display Unlock Test”；
-    这里再按描述/路径精准识别 40HX，不碰 Windows Boot Manager。
+    返回 (命中的 Boot 槽位列表, 当前 BootOrder 槽位列表)；不动 Windows Boot Manager。
+    之前只扫 0..15，高编号 Boot 项（UEFI 反复增删后很容易出现 Boot0010+）会漏清。
     """
-    log("== 检查并清理其它 40HX UEFI 启动项（官方 40HX Unlock 等） ==")
-    h = core._vendor_module("uefi_boot_helper")
-    h.enable_sysenv_priv()
     bo = h.read_var("BootOrder")
     order = list(struct.unpack(f"<{len(bo)//2}H", bo)) if bo else []
-    removed: list[int] = []
-    for slot in range(16):
+    hits: list[int] = []
+    for slot in range(0x100):
         raw = h.read_var(f"Boot{slot:04X}")
         if raw is None:
             continue
@@ -723,7 +926,16 @@ def remove_extra_boot_entries() -> None:
             or "40hxunlk" in path_txt
         )
         if is_40hx:
-            removed.append(slot)
+            hits.append(slot)
+    return hits, order
+
+
+def remove_extra_boot_entries() -> None:
+    """补充清掉官方整合包可能留下的 “40HX Unlock” 等 Boot 项（最多扫 256 项）。"""
+    log("== 检查并清理其它 40HX UEFI 启动项（官方 40HX Unlock 等） ==")
+    h = core._vendor_module("uefi_boot_helper")
+    h.enable_sysenv_priv()
+    removed, order = scan_40hx_boot_slots(h)
     if not removed:
         log("未发现其它 40HX UEFI 启动项。")
         return
@@ -893,15 +1105,83 @@ def cleanup_esp(keep_unlock: bool, backup: Path | None = None) -> None:
                         except Exception as exc:
                             log(f"删除 {p} 失败：{exc}", "warn")
 
+        # ---- \EFI\Boot 内其它 40HX 文件（如旧版放进去的 40HXUNLK.EFI） ----
+        boot_dir2 = Path(f"{letter}:\\EFI\\Boot")
+        if boot_dir2.is_dir():
+            for p in sorted(boot_dir2.iterdir()):
+                low = p.name.lower()
+                if low == "bootx64.efi":
+                    continue
+                if not any(k in low for k in ("40hx", "cmp40hx", "unlock")):
+                    continue
+                _save(p, f"boot/{p.name}")
+                try:
+                    if p.is_dir():
+                        shutil.rmtree(p)
+                    else:
+                        p.unlink()
+                    log(f"已备份并删除 ESP 启动目录残留：{letter}:\\EFI\\Boot\\{p.name}")
+                except Exception as exc:
+                    log(f"删除 {p} 失败：{exc}", "warn")
+
+        # ---- ESP 根目录的 40HX 残留（如旧 C EFI 的 40hx_log.txt、第三方目录） ----
+        try:
+            esp_root = Path(f"{letter}:\\")
+            for entry in sorted(esp_root.iterdir()):
+                low = entry.name.lower()
+                if not any(k in low for k in ("40hx", "cmp40hx")):
+                    continue
+                _save(entry, f"root-{entry.name}")
+                try:
+                    if entry.is_dir():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
+                    log(f"已备份并删除 ESP 根目录残留：{letter}:\\{entry.name}")
+                except Exception as exc:
+                    log(f"删除 {entry} 失败：{exc}", "warn")
+        except Exception as exc:
+            log(f"扫描 ESP 根目录警告：{exc}", "warn")
+
+
+STARTUP_REG_PATHS = (
+    r"Software\Microsoft\Windows\CurrentVersion\Run",
+    r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
+    r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+    r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+)
+STARTUP_VALUE_PATTERN = re.compile(
+    r"40hx|cmp40hx|rmpcielinkspeed|linkspeed_guard|gen3_retry|register_resume_task",
+)
+
+
+def scan_startup_values() -> list[str]:
+    """只读枚举 Run/RunOnce 中仍指向本工具 / 旧版 40HX 的启动值。"""
+    out: list[str] = []
+    for hive, hname in ((winreg.HKEY_LOCAL_MACHINE, "HKLM"), (winreg.HKEY_CURRENT_USER, "HKCU")):
+        for path in STARTUP_REG_PATHS:
+            try:
+                key = winreg.OpenKey(hive, path, 0, winreg.KEY_QUERY_VALUE)
+            except OSError:
+                continue
+            try:
+                i = 0
+                while True:
+                    try:
+                        name, value, _typ = winreg.EnumValue(key, i)
+                        i += 1
+                    except OSError:
+                        break
+                    if STARTUP_VALUE_PATTERN.search(str(name).lower() + " " + str(value).lower()):
+                        out.append(f"{hname}\\{path}\\{name}")
+            finally:
+                winreg.CloseKey(key)
+    return out
+
 
 def remove_startup_values() -> None:
     log("== 清理本工具的 Run/RunOnce 启动项（若有） ==")
-    paths = [
-        r"Software\Microsoft\Windows\CurrentVersion\Run",
-        r"Software\Microsoft\Windows\CurrentVersion\RunOnce",
-        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
-        r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
-    ]
+    paths = list(STARTUP_REG_PATHS)
     found = 0
     for hive, hname in ((winreg.HKEY_LOCAL_MACHINE, "HKLM"), (winreg.HKEY_CURRENT_USER, "HKCU")):
         for path in paths:
@@ -918,12 +1198,7 @@ def remove_startup_values() -> None:
                         i += 1
                     except OSError:
                         break
-                    v = str(value).lower()
-                    name_l = str(name).lower()
-                    if re.search(
-                        r"40hx|cmp40hx|rmpcielinkspeed|linkspeed_guard|gen3_retry|register_resume_task",
-                        name_l + " " + v,
-                    ):
+                    if STARTUP_VALUE_PATTERN.search(str(name).lower() + " " + str(value).lower()):
                         to_del.append(name)
                 for name in to_del:
                     winreg.DeleteValue(key, name)
@@ -952,7 +1227,7 @@ def remove_legacy_drivers(backup: Path) -> list[str]:
 
     services = scan_legacy_services()
     if not services:
-        log("未发现引用 ThrottleStop.sys / WinRing0x64.sys 的驱动服务。")
+        log("未发现引用 ThrottleStop.sys / WinRing0x64.sys / 40hx_bridge.sys 等旧版驱动的服务。")
     for svc in services:
         name = svc["name"]
         try:
@@ -1003,19 +1278,36 @@ def cleanup_state_dirs() -> list[str]:
         if not path.exists():
             log(f"不存在，跳过：{path}")
             continue
-        try:
-            # 清掉只读属性后递归删除。
-            def onerror(func, p, _exc_info):
-                try:
-                    os.chmod(p, 0o700)
-                    func(p)
-                except Exception:
-                    raise
-            shutil.rmtree(path, onerror=onerror)
+        # 清掉只读/系统属性后递归删除；被杀软 / 任务 / 索引器短暂占用时重试几次。
+        def onerror(func, p, _exc_info):
+            try:
+                os.chmod(p, 0o700)
+                func(p)
+            except Exception:
+                raise
+
+        ok_del = False
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                shutil.rmtree(path, onerror=onerror)
+                ok_del = True
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    # 再结束一次可能重新启动的官方辅助程序，然后等待句柄释放。
+                    for image in ("40HXInstaller.exe", "40HXCheck.exe", "40HXUninstaller.exe"):
+                        with contextlib.suppress(Exception):
+                            subprocess.run(["taskkill.exe", "/IM", image, "/F", "/T"],
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                           timeout=15, creationflags=CREATE_NO_WINDOW)
+                    time.sleep(0.7)
+        if ok_del:
             log(f"已删除：{path}")
-        except Exception as exc:
-            failures.append(f"删除 {path} 失败：{exc}")
-            log(f"删除失败：{path}：{exc}", "err")
+        else:
+            failures.append(f"删除 {path} 失败：{last_exc}")
+            log(f"删除失败：{path}：{last_exc}", "err")
     # 官方安装器 / 检查器在临时目录写的 40HX 日志（不删系统 Temp 下其它内容）。
     for t in scan_temp_residue():
         try:
@@ -1028,6 +1320,7 @@ def cleanup_state_dirs() -> list[str]:
 
 
 def verify_after() -> list[str]:
+    """重置后只读复核：目录 / 任务 / 服务 / 注册表 / ESP / 启动项 / 策略键。"""
     log("== 重置后校验 ==")
     issues: list[str] = []
     for path in (WORK_DIR, TOOL_PD, GEN3_PD, LEGACY_LOG_DIR):
@@ -1049,6 +1342,45 @@ def verify_after() -> list[str]:
         issues.append(f"旧版驱动文件仍存在：{p}")
     for p in scan_temp_residue():
         issues.append(f"临时日志仍存在：{p}")
+    for st in scan_startup_values():
+        issues.append(f"仍残留 Run/RunOnce 启动项：{st}")
+    # 策略键 / PCIe 暂停记录 / 显示类注册表残留。
+    for hive, subkey, _tag in POLICY_REG_KEYS:
+        hive_name = "HKLM" if hive == winreg.HKEY_LOCAL_MACHINE else "HKCU"
+        if _reg_key_exists(hive, subkey):
+            issues.append(f"策略注册表键仍存在：{hive_name}\\{subkey}")
+        else:
+            log(f"[OK] 策略键不存在：{hive_name}\\{subkey}")
+    try:
+        for k in core._enum_display_class_keys():
+            if not k.get("cmp"):
+                continue
+            idx = str(k.get("index") or "")
+            if not re.fullmatch(r"\d{4}", idx):
+                continue
+            kp = f"{core.CLASS_ROOT}\\{idx}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, kp, 0, winreg.KEY_QUERY_VALUE) as key:
+                def qv(name):
+                    try:
+                        return winreg.QueryValueEx(key, name)[0]
+                    except OSError:
+                        return None
+
+                if core.display_backup_info(idx).get("present"):
+                    issues.append(f"Class 键 {idx} 仍残留官方显示备份 {core.DISPLAY_BACKUP_NAME}")
+                vb = core.vbios_state(qv("vbios"))
+                if vb.get("is_v19"):
+                    issues.append(f"Class 键 {idx} 仍残留 V19 / DP++ vbios（{vb.get('sha', '')[:12]}…）")
+                link = qv("RMPcieLinkSpeed")
+                if isinstance(link, int) and link == getattr(core, "GEN3_LINK_SPEED_DWORD", 5):
+                    issues.append(f"Class 键 {idx} 仍残留 RMPcieLinkSpeed=0x5")
+                if qv("RmForceEnableGen2") is not None:
+                    issues.append(f"Class 键 {idx} 仍残留 RmForceEnableGen2")
+                for n in ("RmDisableGsp", "RmDisableDisplay", "EdidLock", "DisableDynamicPstate"):
+                    if qv(n) is not None:
+                        issues.append(f"Class 键 {idx} 仍残留冲突键 {n}")
+    except Exception as exc:
+        log(f"显示类注册表只读复核警告：{exc}", "warn")
     # 只读核对 ESP 是否仍有 40HX 残留（需要管理员挂载）。
     try:
         with core._esp_mounted(log=log) as letter:
@@ -1058,8 +1390,42 @@ def verify_after() -> list[str]:
             boot = Path(f"{letter}:\\EFI\\Boot\\bootx64.efi")
             if _looks_like_40hx_efi(boot):
                 issues.append("ESP 的 \\EFI\\Boot\\bootx64.efi 仍是 40HX 解锁 EFI")
+            boot_dir = Path(f"{letter}:\\EFI\\Boot")
+            if boot_dir.is_dir():
+                for p in boot_dir.iterdir():
+                    low = p.name.lower()
+                    if low != "bootx64.efi" and any(k in low for k in ("40hx", "cmp40hx", "unlock")):
+                        issues.append(f"ESP 启动目录仍有残留：\\EFI\\Boot\\{p.name}")
+            try:
+                for p in Path(f"{letter}:\\").iterdir():
+                    low = p.name.lower()
+                    if any(k in low for k in ("40hx", "cmp40hx")):
+                        issues.append(f"ESP 根目录仍有残留：{p.name}")
+            except Exception:
+                pass
+            efi_root = Path(f"{letter}:\\EFI")
+            if efi_root.is_dir():
+                for p in efi_root.iterdir():
+                    low = p.name.lower()
+                    if low not in ("boot", "microsoft", "40hx", "40hx-diag") and any(
+                            k in low for k in ("40hx", "cmp40hx")):
+                        issues.append(f"ESP 仍有第三方 40HX 目录 / 文件：\\EFI\\{p.name}")
     except Exception as exc:
         log(f"ESP 只读复核警告：{exc}", "warn")
+    # 只读核对 UEFI 启动项（全部 BootXXXX，不只前 16 个）。
+    try:
+        h = core._vendor_module("uefi_boot_helper")
+        try:
+            h.enable_sysenv_priv()
+        except Exception:
+            pass
+        hits, _order = scan_40hx_boot_slots(h)
+        for slot in hits:
+            issues.append(f"UEFI 启动项仍存在 40HX 条目：Boot{slot:04X}")
+        if not hits:
+            log("[OK] UEFI 启动项无 40HX 残留")
+    except Exception as exc:
+        log(f"UEFI 启动项只读复核警告：{exc}", "warn")
     # 只读环境报告（此时任务应不存在；只做信息展示，ESP 的管理员检查由前面步骤完成）。
     try:
         rep = core.gen3_report(include_esp=False, log=None)
@@ -1120,6 +1486,18 @@ def _run_reset_inner(keep_unlock: bool, include_self: bool) -> int:
                     failures.append(f"官方显示/DEVID 复位返回异常：{rn}")
             except Exception as exc:
                 failures.append(f"官方显示配置 / DEVID 复位失败：{exc}")
+                log(traceback.format_exc(), "err")
+        # 1b) 策略键（HKLM\SOFTWARE\40HXUnlock 等）与 PCIe 暂停记录；显示 / Gen3 注册表兜底清理。
+        try:
+            failures.extend(cleanup_policy_keys(backup))
+        except Exception as exc:
+            failures.append(f"清理策略注册表键失败：{exc}")
+            log(traceback.format_exc(), "err")
+        if not keep_unlock:
+            try:
+                failures.extend(cleanup_leftover_display_registry())
+            except Exception as exc:
+                failures.append(f"清理显示 / Gen3 注册表残留失败：{exc}")
                 log(traceback.format_exc(), "err")
         # 2) Gen3/电源/快速启动/ASPM/ESP 策略（按首次备份）。
         log("--- 还原 Gen3 / 电源 / 快速启动 / ASPM / ESP 策略 ---")
