@@ -68,6 +68,8 @@ def run_selftest(out_path: str | None = None) -> int:
             "40HXCheck.exe",
             "40HXUninstaller.exe",
             "efi/40HXUNLK-v3.2.1-full.efi",
+            "efi/40HXUNLK-v3.2.1-sm.efi",
+            "efi/40HXUNLK-v3.2.1-audio.efi",
             "v19/cmp40hx_v19.bin",
             "display/patch_vbios.py",
             "display/generate_v19.py",
@@ -92,6 +94,8 @@ def run_selftest(out_path: str | None = None) -> int:
             raise AssertionError("missing assets/使用说明.txt")
         if core.bundled_efi_path("v321") is None:
             raise AssertionError("bundled v3.2.1 FULL EFI missing or SHA256 mismatch")
+        if core.bundled_efi_path("v321_sm") is None or core.bundled_efi_path("v321_audio") is None:
+            raise AssertionError("bundled self-built FULL EFI (sm / audio) missing or SHA256 mismatch")
         if core.bundled_efi_path("v310") is not None or core.bundled_efi_path("v300") is not None:
             raise AssertionError("old self-compiled EFIs should not be bundled anymore")
         if core.bundled_installer_path() is None:
@@ -984,6 +988,7 @@ def run_selftest(out_path: str | None = None) -> int:
         # 4) 一键默认选项 / Gen2-only / GSP 计划与命令
         o = core._norm_opts(None)
         assert o["pcie_mode"] == "gen3" and o["display_gsp"] is False and o["display_dpplus"] is False and o["vbios_dump"] == "", o
+        assert o["audio_unlock"] is False, o
         assert core._norm_opts({"pcie_mode": "gen2-only"})["pcie_mode"] == "gen2"
         plan2 = core.oneclick_plan({"route": "B", "pcie_mode": "gen2"})
         cmds2 = core.oneclick_plan_commands({"route": "B", "pcie_mode": "gen2"})
@@ -1056,10 +1061,15 @@ def run_selftest(out_path: str | None = None) -> int:
         assert core.parse_sm_cfg(b"garbage") == "invalid" and core.parse_sm_cfg(None) == "missing"
         assert core.efi_meta_for_mode(True) is core.BUNDLED_EFIS["v321"]
         assert core.efi_meta_for_mode(False) is core.BUNDLED_EFIS["v321_sm"]
+        assert core.efi_meta_for_mode(True, True) is core.BUNDLED_EFIS["v321_audio"]
+        assert core.efi_meta_for_mode(False, True) is core.BUNDLED_EFIS["v321_audio"]
         assert core.efi_kind_for_mode(True) == "v321"
         assert core.efi_kind_for_mode(False) == "v321_sm"
+        assert core.efi_kind_for_mode(True, True) == "v321_audio"
+        assert core.efi_kind_for_mode(False, True) == "v321_audio"
         assert core.current_efi_mode(True) is True and core.current_efi_mode(False) is False
         assert core.custom_sm_efi_sha() == info["sha256"] and core.official_efi_sha() == off_info["sha256"]
+        assert core.custom_audio_efi_sha() and core.custom_audio_efi_sha() not in (info["sha256"], off_info["sha256"])
         rt = core.runtime_efi_info()
         assert set(rt) >= {"path", "exists", "mode", "sha256"}, rt
 
@@ -1093,9 +1103,9 @@ def run_selftest(out_path: str | None = None) -> int:
         # 4) 驱动残留清理 / 常驻重试 / 自编译 EFI 注入
         assert callable(core.clean_nvidia_driver_residue)
         sig = _inspect.signature(core.deploy_efi)
-        assert "sm_unlock" in sig.parameters, sig
+        assert "sm_unlock" in sig.parameters and "audio_unlock" in sig.parameters, sig
         sig2 = _inspect.signature(core.install_runtime_copy)
-        assert "sm_unlock" in sig2.parameters, sig2
+        assert "sm_unlock" in sig2.parameters and "audio_unlock" in sig2.parameters, sig2
         try:
             csrc = Path(core.__file__).read_text(encoding="utf-8")
         except OSError:
@@ -1136,7 +1146,7 @@ def run_selftest(out_path: str | None = None) -> int:
                      "remove_extra_boot_entries", "remove_startup_values", "remove_legacy_drivers",
                      "cleanup_state_dirs", "verify_after", "dry_run",
                      "scan_40hx_boot_slots", "scan_startup_values", "cleanup_policy_keys",
-                     "cleanup_leftover_display_registry"):
+                     "cleanup_leftover_display_registry", "_kill_writer_processes"):
             assert callable(getattr(reset_all, func)), func
         for task_name in ("40HX PCIe Gen3 Bring-up", "40HX RMPcieLinkSpeed Guard", "40HX Unlock",
                           "40HX Display Unlock Test"):
@@ -1163,6 +1173,52 @@ def run_selftest(out_path: str | None = None) -> int:
 
         _hits, _order = reset_all.scan_40hx_boot_slots(_FakeBootH())
         assert _hits == [0x12] and _order == [0x0001, 0x0012], (_hits, _order)
+
+        # BCD 里的 40HX 固件对象（官方安装器用 bcdedit 建的 “40HX Unlock”）：只删 NVRAM 的
+        # Boot#### 会被后续 bcdedit /enum 重新同步回来（“Boot0000 删不掉”）；须先 bcdedit /delete。
+        _fw_sample = (
+            "Windows 启动管理器\n--------------------\n标识符                  {bootmgr}\n"
+            "description             Windows Boot Manager\n\n"
+            "固件应用程序(101fffff)\n--------------------\n"
+            "标识符                  {11111111-2222-3333-4444-555555555555}\n"
+            "description             40HX Unlock\n"
+            "path                    \\EFI\\40HX\\40HXUNLK.EFI\n\n"
+            "固件应用程序(101fffff)\n--------------------\n"
+            "标识符                  {aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\n"
+            "描述                    Windows 启动管理器\n"
+            "path                    \\EFI\\Microsoft\\Boot\\bootmgfw.efi\n"
+        )
+        _fw_targets = reset_all._firmware_40hx_blocks(_fw_sample)
+        assert _fw_targets == [("{11111111-2222-3333-4444-555555555555}", "40HX Unlock")], _fw_targets
+
+        class _FakeBCD:
+            def __init__(self):
+                self.vars = {
+                    "Boot0000": _struct.pack("<IH", 1, 6) + "40HX Unlock\x00".encode("utf-16le") + b"\x00\x00",
+                    "Boot0001": _struct.pack("<IH", 1, 6) + "Windows Boot Manager\x00".encode("utf-16le") + b"\x00\x00",
+                    "BootOrder": _struct.pack("<2H", 0x0000, 0x0001),
+                }
+            def read_var(self, n): return self.vars.get(n)
+            def write_var(self, n, d):
+                if d == b"": self.vars.pop(n, None)
+                else: self.vars[n] = d
+            def enable_sysenv_priv(self): pass
+            def parse_load_option(self, raw):
+                return 1, raw[6:].decode("utf-16le", "ignore").rstrip("\x00"), b"\x00"
+
+        _fh = _FakeBCD(); _calls = []
+        _orig = (reset_all.core._vendor_module, reset_all.core._bcd_firmware_raw, reset_all.core._run_capture, reset_all.time.sleep)
+        reset_all.core._vendor_module = lambda name: _fh
+        reset_all.core._bcd_firmware_raw = lambda: _fw_sample
+        reset_all.core._run_capture = lambda argv, timeout=20, cwd=None: (_calls.append(list(argv)) or (0, ""))
+        reset_all.time.sleep = lambda s: None
+        try:
+            reset_all.remove_extra_boot_entries()
+            assert any(c[:3] == ["bcdedit.exe", "/delete", "{11111111-2222-3333-4444-555555555555}"] for c in _calls), _calls
+            assert "Boot0000" not in _fh.vars and _fh.vars.get("BootOrder") == _struct.pack("<1H", 0x0001), _fh.vars
+            reset_all.remove_extra_boot_entries(final=True)
+        finally:
+            (reset_all.core._vendor_module, reset_all.core._bcd_firmware_raw, reset_all.core._run_capture, reset_all.time.sleep) = _orig
         try:
             rsrc = Path(reset_all.__file__).read_text(encoding="utf-8")
         except OSError:
@@ -1171,6 +1227,16 @@ def run_selftest(out_path: str | None = None) -> int:
             assert "range(0x100)" in rsrc, "boot scan must cover Boot0000..Boot00FF"
             assert "def cleanup_policy_keys" in rsrc and "def cleanup_leftover_display_registry" in rsrc
             assert "def scan_startup_values" in rsrc and "def scan_40hx_boot_slots" in rsrc
+            assert "def _firmware_40hx_blocks" in rsrc and "def remove_40hx_bcd_objects" in rsrc
+            assert "bcdedit.exe" in rsrc and "remove_extra_boot_entries(final=True)" in rsrc
+            # v1.6.3：先删计划任务 → 杀常驻脚本/续跑实例 → 收尾再杀一次 + 再清一次显示/Gen3 残留
+            assert "def _kill_writer_processes" in rsrc and "--resume" in rsrc
+            assert "gen3_retry_run" in rsrc and "linkspeed_guard_run" in rsrc
+            _i_run = rsrc.index("def _run_reset_inner")
+            _run_src = rsrc[_i_run:]
+            assert _run_src.index("remove_tool_tasks(backup)") < _run_src.index("recover_native_mode(")
+            assert _run_src.count("cleanup_leftover_display_registry()") >= 2
+            assert _run_src.count("_kill_writer_processes()") >= 1
             assert "策略注册表键仍存在" in rsrc and "仍残留 V19 / DP++ vbios" in rsrc
             assert "RmForceEnableGen2" in rsrc and "DisableDynamicPstate" in rsrc
         if not getattr(sys, "frozen", False):
@@ -1463,6 +1529,303 @@ def run_selftest(out_path: str | None = None) -> int:
         return (f"J1 DP++: image={dp_sha[:12]}… / stripe={dp_fix_sha[:12]}… / 8 action combos / "
                 "plan A+B+GSP / custom image gate / bundled installer has_dpplus OK")
 
+    def t_audio_chain():
+        """v1.6.1：音频输出合并进自编译音频版 FULL EFI（AUDIO.CFG）· 旧版 “40HX HDA” 启动项清理 · HDAEXP 解析 · 计划 / 预演 / 校验 / 界面断言。"""
+        class FakeH:
+            def __init__(self, order, boot):
+                self.vars = {"BootOrder": struct.pack(f"<{len(order)}H", *order)}
+                self.vars.update(boot)
+            def read_var(self, n):
+                return self.vars.get(n)
+            def write_var(self, n, d):
+                if d == b"":
+                    self.vars.pop(n, None)
+                else:
+                    self.vars[n] = d
+            def enable_sysenv_priv(self):
+                pass
+            def parse_load_option(self, raw):
+                attrs, fpl_len = struct.unpack_from("<IH", raw, 0)
+                pos = 6
+                desc = bytearray()
+                while pos + 2 <= len(raw):
+                    ch = raw[pos:pos + 2]
+                    pos += 2
+                    if ch == b"\x00\x00":
+                        break
+                    desc.extend(ch)
+                return attrs, desc.decode("utf-16le", errors="replace"), raw[pos:pos + fpl_len]
+            def build_load_option(self, hd_node, desc, path):
+                d = (desc + "\0").encode("utf-16le")
+                p = (path + "\0").encode("utf-16le")
+                fp = struct.pack("<BBH", 4, 4, 4 + len(p)) + p
+                fpl = hd_node + fp + struct.pack("<BBH", 0x7F, 0xFF, 4)
+                return struct.pack("<IH", 1, len(fpl)) + d + fpl
+            def find_esp_hd_node(self):
+                return b"HDNODE"
+
+        # 1) 旧版独立音频启动项（40HX HDA → 40HXHDA.EFI）清理 + 恢复 40HX Unlock 第一
+        mk = FakeH([], {})
+        wbm = mk.build_load_option(b"HDNODE", "Windows Boot Manager", r"\EFI\Microsoft\Boot\bootmgfw.efi")
+        unl = mk.build_load_option(b"HDNODE", "40HX Unlock", r"\EFI\40HX\40HXUNLK.EFI")
+        hda = mk.build_load_option(b"HDNODE", core.AUDIO_BOOT_DESC, core.ESP_AUDIO_EFI)
+        h = FakeH([3, 0, 5], {"Boot0000": wbm, "Boot0005": unl, "Boot0003": hda})
+        orig_helper = core._audio_boot_helper
+        core._audio_boot_helper = lambda: h
+        try:
+            st = core.audio_boot_state()
+            assert st["available"] and st["slots"] == [3] and st["first"], st
+            assert core.remove_audio_boot_entries() == [3]
+            assert h.read_var("Boot0003") is None
+            order = core._boot_slots_order(h)
+            assert order == [5, 0], order
+            st = core.audio_boot_state()
+            assert st["available"] and st["slots"] == [] and st["unlock_first"], st
+            assert core.remove_audio_boot_entries() == []
+        finally:
+            core._audio_boot_helper = orig_helper
+
+        # 2) 音频版 EFI 资产 / 策略标记 / 模式解析 / AUDIO.CFG 解析
+        a_path = core.bundled_efi_path("v321_audio")
+        assert a_path is not None, "bundled v321_audio EFI missing / sha mismatch"
+        a_info = core.validate_efi_file(a_path)
+        assert a_info["official_full"] and a_info["custom_build"] and a_info["sm_toggle_capable"], a_info
+        assert a_info["audio_capable"] and a_info["audio_cfg_reader"] and a_info["audio_policy"], a_info
+        assert "音频" in a_info["variant"] and a_info["sha256"] == core.custom_audio_efi_sha(), a_info
+        off_info = core.validate_efi_file(core.bundled_efi_path("v321"))
+        sm_info = core.validate_efi_file(core.bundled_efi_path("v321_sm"))
+        assert not off_info["audio_capable"] and not sm_info["audio_capable"], (off_info["audio_capable"], sm_info["audio_capable"])
+        assert core.efi_meta_for_mode(True) is core.BUNDLED_EFIS["v321"]
+        assert core.efi_meta_for_mode(False) is core.BUNDLED_EFIS["v321_sm"]
+        assert core.efi_meta_for_mode(True, True) is core.BUNDLED_EFIS["v321_audio"]
+        assert core.efi_meta_for_mode(False, True) is core.BUNDLED_EFIS["v321_audio"]
+        assert core.efi_kind_for_mode(True, True) == "v321_audio" and core.efi_kind_for_mode(False, True) == "v321_audio"
+        assert core.ESP_AUDIO_CFG.lower() == r"\efi\40hx\audio.cfg"
+        assert core.parse_audio_cfg(core.AUDIO_CFG_ENABLE) == "enabled"
+        assert core.parse_audio_cfg(core.AUDIO_CFG_DISABLE) == "disabled"
+        assert core.parse_audio_cfg(b"x") == "invalid" and core.parse_audio_cfg(None) == "missing"
+
+        # 3) HDAEXP.TXT 解析（新版 EXPOSED_AND_ASSIGNED / 旧版 NOT_VISIBLE）
+        sep = "=" * 80
+        block_new = ("\n" + sep + "\nCMPUNLOCKER-HDA-CHAIN version=3.2.1  time=2026-12-31 19:30:00  GPU_REGISTER_WRITES=at_most_1\n"
+                     + sep + "\nNVIDIA_DISPLAY_TARGETS=1\nRESULT: EXPOSED_AND_ASSIGNED\n\n"
+                     "EXPOSE_SUMMARY targets=1 unlock_state=ok result=EXPOSED_AND_ASSIGNED\n")
+        block_old = ("\n" + sep + "\nCMPUNLOCKER-HDA-EXPOSE version=3.2.1  time=2026-12-31 18:48:32  GPU_REGISTER_WRITES=at_most_1\n"
+                     + sep + "\nNVIDIA_DISPLAY_TARGETS=1\nRESULT: NOT_VISIBLE readback=0x4000000F fn1=0xffffffff\n")
+        p_new = core.parse_audio_log_result(block_old + block_new)
+        assert p_new["found"] and p_new["result"] == "EXPOSED_AND_ASSIGNED", p_new
+        assert "result=EXPOSED_AND_ASSIGNED" in p_new["summary"], p_new
+        p_old = core.parse_audio_log_result(block_old)
+        assert p_old["found"] and p_old["result"] == "NOT_VISIBLE", p_old
+        assert core.parse_audio_log_result("")["found"] is False
+        assert core.parse_audio_log_result("nothing here")["found"] is False
+
+        # 4) 选项 / 计划 / 命令 / 预演 / 结果分组 / 校验（重启前跳过）
+        assert core.ONE_CLICK_DEFAULTS["audio_unlock"] is False
+        assert core._norm_opts({})["audio_unlock"] is False
+        assert core._norm_opts({"audio_unlock": True})["audio_unlock"] is True
+        pl = core.oneclick_plan({"route": "B", "audio_unlock": True})
+        assert any("音频输出" in x and "AUDIO.CFG=1" in x for x in pl), pl
+        assert any("自编译音频版" in x and "AUDIO.CFG=1" in x for x in pl), pl
+        cm = core.oneclick_plan_commands({"route": "B", "audio_unlock": True})
+        assert any("-efi " in x and "AUDIO.CFG=1" in x and "SM.CFG=1" in x for x in cm), cm
+        cm_sm_off = core.oneclick_plan_commands({"route": "B", "audio_unlock": True, "sm_unlock": False})
+        assert any("-efi " in x and "AUDIO.CFG=1" in x and "SM.CFG=0" in x for x in cm_sm_off), cm_sm_off
+        cm_audio_off = core.oneclick_plan_commands({"route": "B"})
+        assert not any("AUDIO.CFG=1" in x for x in cm_audio_off), cm_audio_off
+        assert any("bcdedit /set {fwbootmgr} displayorder <40HX Unlock GUID> /addfirst" in x for x in cm_audio_off), cm_audio_off
+        grp = {g[0]: g[2] for g in core.RESULT_GROUP_DEFS}
+        assert "audio_result" in grp["efi"] and "cfg_audio" in grp["efi"], grp
+        dr = core.dry_run(opts={"route": "B", "audio_unlock": True})
+        a_item = [x for x in dr["items"] if x["id"] == "audio"]
+        assert a_item and a_item[0]["level"] == "ok" and "AUDIO.CFG=1" in a_item[0]["detail"], a_item
+        assets_item = [x for x in dr["items"] if x["id"] == "assets"]
+        assert assets_item and "音频" in assets_item[0]["detail"], assets_item
+        va = core.verify_all(route=None, pre_reboot=True, do_check=False, audio_unlock=True)
+        ai = [x for x in va["items"] if x["id"] == "audio_result"]
+        assert ai and ai[0]["level"] == "skip", ai
+        assert [x for x in va["items"] if x["id"] == "cfg_audio"], "cfg_audio item missing"
+        assert [x for x in va["items"] if x["id"] == "boot_entry"], "boot_entry item missing"
+
+        # 5) 源码 / 界面断言
+        try:
+            csrc = Path(core.__file__).read_text(encoding="utf-8")
+        except OSError:
+            csrc = ""
+        if csrc:
+            for needle in ("remove_audio_boot_entries", "enable_audio_output", "disable_audio_output",
+                           "parse_audio_log_result", "parse_audio_cfg", "ESP_AUDIO_CFG", "AUDIO_CFG_ENABLE",
+                           "CMPUNLOCKER-AUDIO: POLICY file=", "v321_audio", "audio_unlock"):
+                assert needle in csrc, needle
+            assert "ensure_audio_boot_first" not in csrc and "deploy_audio_efi" not in csrc
+        if not getattr(sys, "frozen", False):
+            import app as app_mod
+            asrc = Path(app_mod.__file__).read_text(encoding="utf-8")
+            assert "self.audio_unlock = tk.BooleanVar" in asrc
+            assert "解锁音频输出（HDA 暴露" in asrc
+            assert "self.btn_enable_audio" in asrc and "self.btn_disable_audio" in asrc
+        return ("audio merged EFI: legacy boot slot cleanup / AUDIO.CFG parse / v321_audio markers+mode / "
+                "HDAEXP parse / plan+commands / dry-run audio item / verify audio_result skip OK")
+
+    def t_utils():
+        import os as _os
+        import reset_all
+        import shutil as _shutil
+        import tempfile as _tempfile
+
+        # 1) OpenCL：在 DriverStore\FileRepository 里找最新 nvopencl64/32.dll（只看 nv* 目录、按修改时间取最新）
+        tmp = Path(_tempfile.mkdtemp(prefix="cmp_opencl_"))
+        try:
+            old_dir = tmp / "nv_old.inf_amd64_1"
+            new_dir = tmp / "nv_new.inf_amd64_2"
+            other_dir = tmp / "intel_whatever"
+            for d in (old_dir, new_dir, other_dir):
+                d.mkdir(parents=True)
+            (old_dir / "nvopencl64.dll").write_bytes(b"old")
+            (old_dir / "nvopencl32.dll").write_bytes(b"old32")
+            (new_dir / "nvopencl64.dll").write_bytes(b"new")
+            (new_dir / "nvopencl32.dll").write_bytes(b"new32")
+            (other_dir / "nvopencl64.dll").write_bytes(b"other")
+            _os.utime(old_dir / "nvopencl64.dll", (1000, 1000))
+            _os.utime(old_dir / "nvopencl32.dll", (1000, 1000))
+            _os.utime(new_dir / "nvopencl64.dll", (2000, 2000))
+            _os.utime(new_dir / "nvopencl32.dll", (2000, 2000))
+            _os.utime(other_dir / "nvopencl64.dll", (3000, 3000))
+            orig_repo = core._driverstore_repository
+            core._driverstore_repository = lambda: tmp
+            try:
+                found = core.find_opencl_dlls()
+                assert found["found"] and Path(found["dll64"]) == new_dir / "nvopencl64.dll", found
+                assert Path(found["dll32"]) == new_dir / "nvopencl32.dll", found
+            finally:
+                core._driverstore_repository = orig_repo
+        finally:
+            _shutil.rmtree(tmp, ignore_errors=True)
+
+        # 2) repair_opencl：写两条注册表值（64 + WOW6432Node），回读复核；无 dll 时明确报错
+        reg: dict = {core.OPENCL_KEY_64: set(), core.OPENCL_KEY_32: set()}
+        orig = (core.find_opencl_dlls, core._opencl_value_exists, core._set_reg_dword_create, core.require_admin)
+        logs: list = []
+        core.find_opencl_dlls = lambda: {"dll64": r"C:\Drv\nv_dispi\nvopencl64.dll", "dll32": r"C:\Drv\nv_dispi\nvopencl32.dll", "found": True}
+        core._opencl_value_exists = lambda key, name: name in reg.get(key, set())
+
+        def _fake_set(key, name, value):
+            assert value == 0
+            reg.setdefault(key, set()).add(name)
+
+        core._set_reg_dword_create = _fake_set
+        core.require_admin = lambda: None
+        try:
+            assert core.opencl_status()["ok"] is False
+            assert "未登记" in core.opencl_status_text()
+            res = core.repair_opencl(log=lambda m, l="info": logs.append(m))
+            assert res["ok"] and res["registered64"] and res["registered32"], res
+            assert r"C:\Drv\nv_dispi\nvopencl64.dll" in reg[core.OPENCL_KEY_64]
+            assert r"C:\Drv\nv_dispi\nvopencl32.dll" in reg[core.OPENCL_KEY_32]
+            assert any("已写入 64 位 OpenCL 注册表" in x for x in logs), logs
+            assert "已登记" in core.opencl_status_text()
+            core.find_opencl_dlls = lambda: {"dll64": "", "dll32": "", "found": False}
+            try:
+                core.repair_opencl()
+                raise AssertionError("missing dll should fail")
+            except RuntimeError as exc:
+                assert "nvopencl64.dll" in str(exc)
+        finally:
+            (core.find_opencl_dlls, core._opencl_value_exists, core._set_reg_dword_create, core.require_admin) = orig
+
+        # 3) 功耗上限：set / 拒绝超上限 / restore / 开机任务
+        state = {"limit": 184.0, "default": 184.0, "max": 220.0, "min": 110.0, "task": False, "ps1": None}
+
+        def _fake_run(argv, timeout=20, cwd=None):
+            a = " ".join(argv)
+            if "--query-gpu=" in a:
+                return 0, "0, NVIDIA GeForce RTX 2070, %.2f, %.2f, %.2f, %.2f\n" % (
+                    state["limit"], state["default"], state["max"], state["min"])
+            if "-pl" in argv:
+                w = int(argv[argv.index("-pl") + 1])
+                if w > state["max"]:
+                    return 1, "Requested power limit is above the maximum"
+                state["limit"] = float(w)
+                return 0, "Power limit for GPU 00000000:01:00.0 was set to %d.00 W" % w
+            return 1, "unexpected"
+
+        orig = (core._run_capture, core._get_task_info, core._run_ps1, core.require_admin)
+        core._run_capture = _fake_run
+        core._get_task_info = lambda name, timeout=20: (
+            {"exists": state["task"]} if name == core.POWER_LIMIT_TASK_NAME else {"exists": False})
+
+        def _fake_ps1(script, extra, timeout=300):
+            state["ps1"] = [str(script)] + list(extra)
+            if "-Action" in extra and extra[extra.index("-Action") + 1] == "Install":
+                state["task"] = True
+            elif "-Action" in extra and extra[extra.index("-Action") + 1] == "Remove":
+                state["task"] = False
+            return 0, "OK"
+
+        core._run_ps1 = _fake_ps1
+        core.require_admin = lambda: None
+        try:
+            st = core.power_limit_status()
+            assert st["ok"] and st["gpus"][0]["limit"] == 184.0 and st["gpus"][0]["max"] == 220.0, st
+            assert "当前 184W" in core.power_limit_text() and "未开启" in core.power_limit_text()
+            res = core.set_power_limit(220, persist=True)
+            assert res["watts"] == 220 and state["limit"] == 220.0 and state["task"] is True, (res, state)
+            assert "开机自动保持：已开启" in core.power_limit_text()
+            assert state["ps1"] and state["ps1"][0].endswith("power_limit_install.ps1") and "Install" in state["ps1"], state["ps1"]
+            try:
+                core.set_power_limit(260, persist=False)
+                raise AssertionError("260W should be rejected")
+            except RuntimeError as exc:
+                assert "超过" in str(exc)
+            res2 = core.restore_power_limit()
+            assert res2["task_removed"] and state["limit"] == 184.0 and state["task"] is False, (res2, state)
+            assert "开机自动保持：未开启" in core.power_limit_text()
+        finally:
+            (core._run_capture, core._get_task_info, core._run_ps1, core.require_admin) = orig
+
+        # 4) 源码 / 资产断言
+        try:
+            csrc = Path(core.__file__).read_text(encoding="utf-8")
+            rsrc = Path(reset_all.__file__).read_text(encoding="utf-8")
+        except OSError:
+            csrc, rsrc = "", ""
+        if csrc:
+            for needle in ("OPENCL_KEY_64", "OPENCL_KEY_32", "def find_opencl_dlls", "def repair_opencl",
+                           "def opencl_status_text", "POWER_LIMIT_TASK_NAME", "POWER_LIMIT_RUN_SCRIPT",
+                           "def power_limit_status", "def set_power_limit", "def restore_power_limit",
+                           "power_limit_install.ps1"):
+                assert needle in csrc, needle
+        if rsrc:
+            assert "40HX Power Limit 220W" in rsrc
+        for rel in ("assets/vendor/power_limit_install.ps1", "assets/vendor/power_limit_run.ps1"):
+            fp = core.resource_path(rel)
+            assert fp.is_file() and fp.stat().st_size > 300, rel
+            # Windows PowerShell 5.1 会把无 BOM 的 UTF-8 脚本当 ANSI 读：中文注释可能吞掉换行，脚本必须纯 ASCII
+            assert all(b < 128 for b in fp.read_bytes()), rel + " must be pure ASCII"
+        ps_txt = core.resource_path("assets/vendor/power_limit_install.ps1").read_text(encoding="ascii")
+        assert "$taskAction" in ps_txt
+        # 变量名不区分大小写：脚本里不能出现 `$action = ...` 赋值（会与 [ValidateSet] 参数 $Action 冲突）
+        for _ln in ps_txt.splitlines():
+            _s = _ln.strip().lower()
+            assert not (_s.startswith("$action =") or _s.startswith("$action=")), "power_limit_install.ps1 assigns $action"
+        # 真实跑一次脚本的 Remove 分支（不存在的任务名，只读安全）：能正常返回 MISSING 说明参数绑定 / 动作对象创建正常
+        import subprocess as _sp
+        _r = _sp.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(core.resource_path("assets/vendor/power_limit_install.ps1")),
+             "-Action", "Remove", "-TaskName", "CMP40HX Selftest NoSuch Task"],
+            stdout=_sp.PIPE, stderr=_sp.STDOUT, timeout=40, creationflags=core.CREATE_NO_WINDOW,
+        )
+        _out = _r.stdout.decode("utf-8", "replace")
+        assert _r.returncode == 0 and "MISSING" in _out and "ValidateSetFailure" not in _out, _out
+        if not getattr(sys, "frozen", False):
+            import app as app_mod
+            asrc = Path(app_mod.__file__).read_text(encoding="utf-8")
+            # 实用工具卡片放在“手动安装”分隔条上方；副标题不再写“与平台无关的小工具”
+            assert asrc.index("# 实用工具（OpenCL 注册表修复") < asrc.index("# 手动安装分隔条"), "utilities card must be above manual section"
+            assert "（与平台无关的小工具）" not in asrc
+        return "opencl dll discovery / registry write / power limit set+reject+restore / boot task / sources OK"
+
     chk("bundled assets", t_assets)
     chk("app icon", t_icon)
     chk("vendor imports", t_imports)
@@ -1492,6 +1855,8 @@ def run_selftest(out_path: str | None = None) -> int:
     chk("clear-all button (reset_all) / dry-run button removed", t_clear_all)
     chk("driver uninstall / progress popup / first-restart no notice / tab rename", t_driver_uninstall_progress)
     chk("J1 DP++ (passive DP->HDMI adapter) / DP++ stripe fix / display action combos", t_dpplus)
+    chk("audio output (merged audio EFI: AUDIO.CFG / legacy slot cleanup / HDAEXP parse / plan / dry-run / verify)", t_audio_chain)
+    chk("utilities (OpenCL registry repair + 220W power limit)", t_utils)
     lines.append("SELFTEST RESULT: " + ("PASS" if ok else "FAIL"))
     _write_report(lines, out_path)
     return 0 if ok else 1
@@ -1604,6 +1969,24 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and "display_gsp" in win._collect_oneclick_opts()
                     and "display_dpplus" in win._collect_oneclick_opts()
                     and "vbios_dump" in win._collect_oneclick_opts()
+                    # v1.6.1：音频输出合并进自编译音频版 FULL EFI（AUDIO.CFG）
+                    and hasattr(win, "audio_unlock")
+                    and hasattr(win, "btn_enable_audio")
+                    and hasattr(win, "btn_disable_audio")
+                    and hasattr(win, "lbl_audio")
+                    and win.audio_unlock.get() in (True, False)
+                    and "audio_unlock" in win._collect_oneclick_opts()
+                    and "启用音频输出" in win.btn_enable_audio.cget("text")
+                    and "关闭音频输出" in win.btn_disable_audio.cget("text")
+                    # v1.6.4：实用工具（OpenCL 注册表修复 · 功耗上限 220W）
+                    and hasattr(win, "btn_repair_opencl")
+                    and hasattr(win, "btn_power_220")
+                    and hasattr(win, "btn_power_restore")
+                    and hasattr(win, "lbl_opencl")
+                    and hasattr(win, "lbl_power")
+                    and "OpenCL" in win.btn_repair_opencl.cget("text")
+                    and "220W" in win.btn_power_220.cget("text")
+                    and "恢复默认" in win.btn_power_restore.cget("text")
                     # v1.4.8：SM 解锁切换 / 驱动残留清理
                     and hasattr(win, "sm_unlock")
                     and hasattr(win, "clean_driver")

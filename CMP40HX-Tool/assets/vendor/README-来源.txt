@@ -136,6 +136,51 @@ v1.5.0 起 v321/ 三个 exe 与显示工具升级到上游 7d56b33（J1 DP++，2
     用于构建 v321/efi/40HXUNLK-v3.2.1-sm.efi（Rust 1.100.1，目标 x86_64-unknown-uefi，
     cargo build --locked --offline --release --target x86_64-unknown-uefi -p cmp40-efi
     --bin cmp40-unlock-full --features unlock，PYTHON 指向 Python 3）。
+  cmpunlocker-v3.2.1-probe.patch（只读 HDA 音频探测，2026-12-31 新增）：
+    在 v3.2.1 + sm-toggle 补丁基础上再应用的源码补丁（6 个文件：core/src/pci.rs、
+    app/src/hardware.rs、app/src/lib.rs、app/Cargo.toml、新增 app/src/probe.rs 与 app/src/probe_bin.rs），
+    实现只读探测 EFI：只读 PCI 配置与 BAR0 寄存器（0x8A000 / 0x8A008 / 0x88488 / 0x8800C / 0x8A15C 等），
+    日志追加到 \EFI\40HX\PROBE.TXT，然后链式启动 \EFI\40HX\40HXUNLK.EFI；不写任何 GPU 寄存器
+    （仅固件未开 BAR0 内存解码时置位 PCI Command 的 Memory Space 位，日志会记录）。
+    用于构建 v321/efi/40HXPROBE.EFI（cargo build ... --bin cmp40-probe --features unlock）；
+    95,232 字节，SHA256 71fa1a89f390de847e265f732efa60512060f9799baba198e4bf65050649b8fc。
+    部署/读取脚本 CMP40HX-Tool/probe_hda.py；说明见仓库根目录《音频解锁-只读探测说明.md》。
+  cmpunlocker-v3.2.1-hda.patch（隐藏 HDA 暴露 + 资源修复实验，2026-12-31 新增；叠在 probe 补丁之上）：
+    相对“v3.2.1 + sm-toggle + probe”再应用的源码补丁（4 个文件：app/Cargo.toml、app/src/lib.rs、
+    新增 app/src/hda.rs 与 app/src/hda_bin.rs），实现暴露实验 EFI（参照 TuringUnlock 30HX 的
+    hda30x.h，v2 流程）：
+      1) 7 项前提全部满足且功能 1 仍隐藏时，向 BAR0+0x8A15C 写一次 0x4000000F（易失，重启恢复）；
+      2) 带 LoadOption --return-to-bootloader 链式启动 \EFI\40HX\40HXUNLK.EFI，让解锁 EFI 做完
+         熔丝/显示/DEVID 解锁后返回（而不是直接进 Windows）；
+      3) 解锁后再查功能 1（10DE:10F9 / class 040300）：实机发现第一版写入后 Windows 能枚举到该
+         设备，但报 Code 12 资源冲突（根端口非预取内存窗口刚好只有 GPU BAR0 的 16 MiB）；
+      4) 若功能 1 可见：把父级根端口（00:01.0）非预取内存窗口向下扩 1 MiB，在新槽位给 fn1 的
+         BAR0 分配地址并打开内存解码+总线主控；
+      5) 自己加载并启动 Windows Boot Manager（\EFI\Microsoft\Boot\bootmgfw.efi）。
+    全部是易失改动（含桥窗口寄存器、fn1 BAR/命令寄存器），不写 VBIOS/熔丝、不做 FLR；日志追加
+    \EFI\40HX\HDAEXP.TXT。v1.6.0 起已合并进主工具作日常可选功能（默认不勾；界面“解锁音频输出（HDA 暴露 · 实验性）”
+    或“启用音频输出 / 关闭音频输出”，由 core.ensure_audio_boot_first 把 “40HX HDA” 常驻 BootOrder 第一位）。
+    用于构建 v321/efi/40HXHDA.EFI（cargo build ... --bin cmp40-hda --features unlock）；
+    103,936 字节，SHA256 74841d615347acbb97e82d6c5b2b6a48dd60693bffe7d2c8df254d3789b62505。
+    （注：应用本补丁后源码树多了 hda 模块，再编 cmp40-probe 会得到 95,744 字节 / 600a05df…，
+    逻辑与已发布的 40HXPROBE.EFI 相同；仓库发布的 40HXPROBE.EFI 仍是仅 probe 补丁的构建。
+    另：hda.rs 在 v1.6.1 又追加了合并版用的 merged_header / commit_log 等，再编 cmp40-hda 哈希会变，
+    仓库的 40HXHDA.EFI 仍是本节的旧构建。）
+    部署/读取脚本 CMP40HX-Tool/hda_expose.py（研究用；会临时置顶并在 --read 后移出）；说明见
+    《音频解锁-只读探测说明.md》第七节（研究流程）与第八节（v1.6.0 已合并进主工具）。
+  cmpunlocker-v3.2.1-audio-pr75.patch（v1.6.5 同步上游 PR #75；对应 Cyridd/cmpunlocker#75 的 efi-rust 改动）：
+    相对上游 v3.2.1 的源码补丁（5 个文件：app/src/hardware.rs、新增 app/src/hda.rs、app/src/lib.rs、app/src/policy.rs、
+    app/src/unlock.rs），音频步骤直接编入默认 FULL EFI（不再有单独 bin/feature），由 \EFI\40HX\AUDIO.CFG
+    （CMP40HX_AUDIO_V1=1/0，--no-audio 可覆盖）控制，默认关闭：
+      1) 解锁事务前：expose_phase1 复核 7 项门槛并写一次 BAR0+0x8A15C=0x4000000F（易失）；
+      2) 解锁事务 + 熔丝 / 显示 / DEVID + ReBAR 完成后：phase2_after_unlock 重查功能 1，可见则扩根端口
+         非预取窗口 1 MiB、分配 fn1 BAR0、开内存解码 + 总线主控；
+      3) 结果追加 \EFI\40HX\HDAEXP.TXT（CMPUNLOCKER-HDA-CHAIN / RESULT / EXPOSE_SUMMARY），随后照常启动 Windows。
+    本工具的自编译音频版 EFI = v3.2.1 + 本补丁 + sm-toggle.patch（SM.CFG 运行时切换）+ probe 探测入口
+    （probe.rs/probe_bin.rs，不影响音频/解锁逻辑），产物 v321/efi/40HXUNLK-v3.2.1-audio.efi（540,160 字节，SHA256
+    39ae5df6c34bf15517004792d1a43d5d4faf7f32c1b1ecc54f0f4182d680f242；确定性构建）。
+    工具侧按勾选刷入不同 EFI：音频开 → 本版 + AUDIO.CFG=1；音频关 → 官方版（开 SM）或自编译 SM 版（关 SM）+ AUDIO.CFG=0；
+    旧版独立 “40HX HDA” 启动项会被自动清理。说明见《音频解锁-只读探测说明.md》第九、十节。
   LICENSE-upstream-cmpunlocker.txt：上游 CMPUnlocker 的 MIT 许可全文（Copyright (c) 2026 Cyridd）。
 
 ===============================================================================
@@ -159,6 +204,15 @@ v1.5.0 起 v321/ 三个 exe 与显示工具升级到上游 7d56b33（J1 DP++，2
   linkspeed_guard_run.ps1 / linkspeed_guard_install.ps1：
     RMPcieLinkSpeed 登录守护（AtLogOn + 5 秒，SYSTEM）；v1.4.8 起检测到任务为 -gen2-only
     模式时自动跳过（日志 “gen2-only mode: skip RMPcieLinkSpeed=0x5 guard”）。
+  power_limit_run.ps1 / power_limit_install.ps1（v1.6.4 新增，思路移植自社区 11 代补丁包的
+  220W功耗-开启/关闭.cmd，平台无关）：
+    install 脚本注册/移除开机任务 “40HX Power Limit 220W”（AtStartup + 20 秒，SYSTEM，
+    动作 powershell.exe -File power_limit_run.ps1 -Watts 220）；run 脚本等 nvidia-smi 就绪后
+    对每张卡执行 nvidia-smi -i <GPU> -pl <Watts> 并记录回读（日志
+    C:\ProgramData\CMP40HX-Unlock\logs\power_limit.log）。功耗上限是易失设置，重启后恢复默认，
+    所以每次开机由该任务重设一次。两个脚本保持纯 ASCII（Windows PowerShell 5.1 会把无 BOM 的 UTF-8
+    脚本按 ANSI 读取，中文注释可能吞掉换行）；install 脚本里任务动作变量用 $taskAction，不能写 $action
+    （变量名不区分大小写，会与 [ValidateSet] 参数 $Action 冲突）。
 
 ===============================================================================
 4) 文档（assets/docs/）

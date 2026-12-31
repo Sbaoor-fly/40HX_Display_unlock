@@ -9,7 +9,7 @@ r"""CMP 40HX 解锁工具：一键清除所有改动（还原到初始测试状�
   1. 先备份 tool 数据、当前 CMP 显示类注册表、BCD/任务快照到 reset-backups；
   2. 按工具写前备份还原显示类注册表（vbios / RMI2cValidatedPortMask / RM keys）；
   3. 按 Gen3 备份还原 RMPcieLinkSpeed / 电源计划 / PCIe ASPM / 快速启动 / ESP 策略；
-  4. 清除 BootNext、移除 40HX Display Unlock Test 启动项（含官方 40HX Unlock 残留）；
+  4. 清除 BootNext、移除 40HX Display Unlock Test / 40HX Unlock / 40HX HDA（音频链）等全部 40HX 启动项；
   5. 删除 ESP 上 40HX 解锁 EFI 与策略（整目录备份后清空，bootx64.efi 还原）、
      其它 40HX/CMP40HX 目录与散落文件；删除计划任务、固定运行组件和本地状态；
   6. 即使没有本工具备份，也通过官方 -display-disable / -nodevid-swap 复位显示与 DEVID，
@@ -72,6 +72,7 @@ TASK_NAMES = [
     "40HXGen2Retry",
     "40HXGspEnsure",
     "40HX Display Unlock Test",
+    "40HX Power Limit 220W",
 ]
 # 第三方 / 旧版工具可能留下的本地目录、驱动服务与文件（v1.4.2 起一并清理）。
 LOCALAPPDATA = Path(
@@ -382,7 +383,7 @@ def dry_run(keep_unlock: bool, backup_base: str | Path | None = None) -> int:
     if keep_unlock:
         print("  5) [--keep-unlock] 保留显示解锁 EFI、BootOrder 与 ESP 文件")
     else:
-        print("  5) 清除 BootNext，移除全部 40HX 固件启动项（含第三方命名/路径）；")
+        print("  5) 清除 BootNext，移除全部 40HX 固件启动项（含第三方命名/路径、音频链 “40HX HDA”）；")
         print("     \\EFI\\40HX 与 \\EFI\\40HX-DIAG 整目录备份后清空，\\EFI 下其它 40HX/CMP40HX 目录与散落文件一并清理；")
         print("     bootx64.efi 若仍是解锁 EFI：优先用 .40hx.bak 还原，无备份时用 bootmgfw.efi 恢复后删除残留备份")
     print("  6) 备份并移除旧版驱动服务（ImagePath 指向 ThrottleStop.sys / WinRing0x64.sys 等）与驱动文件")
@@ -394,6 +395,48 @@ def dry_run(keep_unlock: bool, backup_base: str | Path | None = None) -> int:
     print("     并删除 %TEMP% / Windows\\Temp 下 40HX*.log / 40HX*.txt 等临时日志")
     print("\n这是预览模式，未执行任何修改。")
     return 0
+
+
+def _kill_writer_processes() -> None:
+    """结束仍可能改写注册表/启动项的残留进程（不会动当前进程自身）。
+
+    覆盖两类：
+      1) 本工具常驻/重试 PowerShell 脚本（gen3_retry_run.ps1 每 ~6 秒会把
+         RMPcieLinkSpeed=5 写回；linkspeed_guard_run.ps1 登录时写回；以及续跑任务注册等）；
+      2) 其它正在跑的 “--resume” 续跑实例（CMP40HX_DisplayUnlock_Tool.exe --resume / main.py --resume）。
+    计划任务删除后这些进程不会自动退出；重置前后都要调用，否则清理过的
+    RMPcieLinkSpeed 会被重新写回，表现为“重置后仍有残留”。
+    """
+    ps = textwrap.dedent(r'''
+        $ErrorActionPreference = 'SilentlyContinue'
+        $pat = '(?i)gen3_retry_run\.ps1|linkspeed_guard_run\.ps1|register_resume_task|gen3_retry_install|CMP40HX-Unlock|40HXUnlock'
+        Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" |
+          Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $pat } |
+          ForEach-Object {
+            Write-Output ('KILL|' + $_.ProcessId + '|' + $_.CommandLine)
+            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+          }
+        $pat2 = '(?i)(CMP40HX_DisplayUnlock_Tool\.exe|main\.py).*--resume|--resume.*(CMP40HX_DisplayUnlock_Tool\.exe|main\.py)'
+        Get-CimInstance Win32_Process -Filter "Name='CMP40HX_DisplayUnlock_Tool.exe' OR Name='python.exe' OR Name='pythonw.exe'" |
+          Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $pat2 } |
+          ForEach-Object {
+            Write-Output ('KILLRESUME|' + $_.ProcessId + '|' + $_.CommandLine)
+            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+          }
+    ''')
+    try:
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-Command", ps],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        txt = decode_console(r.stdout)
+        killed = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith(("KILL|", "KILLRESUME|"))]
+        if killed:
+            log("已结束残留后台进程：" + "；".join(killed[:4]))
+    except Exception as exc:
+        log(f"检查残留后台进程警告：{exc}", "warn")
 
 
 def stop_running(include_self: bool = True) -> None:
@@ -422,30 +465,8 @@ def stop_running(include_self: bool = True) -> None:
                 log(f"未结束 {image}（可能本来没运行）", "info")
         except Exception as exc:
             log(f"结束进程 {image} 时警告：{exc}", "warn")
-    # 结束仍在跑本工具 / 旧版工具常驻脚本的 PowerShell（会占用 Agent 目录脚本文件）。
-    try:
-        ps = textwrap.dedent(r'''
-            $ErrorActionPreference = 'SilentlyContinue'
-            $pat = '(?i)gen3_retry_run\.ps1|linkspeed_guard_run\.ps1|register_resume_task|gen3_retry_install'
-            Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" |
-              Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $pat } |
-              ForEach-Object {
-                Write-Output ('KILL|' + $_.ProcessId + '|' + $_.CommandLine)
-                Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-              }
-        ''')
-        r = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-Command", ps],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        txt = decode_console(r.stdout)
-        killed = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith("KILL|")]
-        if killed:
-            log("已结束残留 PowerShell 脚本进程：" + "；".join(killed[:4]))
-    except Exception as exc:
-        log(f"检查残留 PowerShell 脚本进程警告：{exc}", "warn")
+    # 结束本工具常驻脚本（Gen3 重试 / RMPcieLinkSpeed 守护）与其它 --resume 续跑实例。
+    _kill_writer_processes()
 
 
 def make_backup() -> Path:
@@ -930,28 +951,102 @@ def scan_40hx_boot_slots(h) -> tuple[list[int], list[int]]:
     return hits, order
 
 
-def remove_extra_boot_entries() -> None:
-    """补充清掉官方整合包可能留下的 “40HX Unlock” 等 Boot 项（最多扫 256 项）。"""
-    log("== 检查并清理其它 40HX UEFI 启动项（官方 40HX Unlock 等） ==")
+def _firmware_40hx_blocks(raw: str) -> list[tuple[str, str]]:
+    """从 bcdedit /enum firmware 输出里挑出 40HX 相关条目（排除 Windows Boot Manager）。
+
+    返回 [(GUID, 描述)]。只用于“删除 BCD 里的 40HX 固件对象”，不改任何其它启动项。
+    """
+    out: list[tuple[str, str]] = []
+    if not raw:
+        return out
+    seen: set[str] = set()
+    for block in re.split(r"\r?\n[ \t]*\r?\n", raw):
+        low = block.lower()
+        if "windows boot manager" in low or "\\efi\\microsoft\\" in low or "bootmgfw.efi" in low:
+            continue
+        if not any(k in low for k in ("40hx", "cmp40hx", "display unlock")):
+            continue
+        gm = re.search(r"\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}", block)
+        if not gm:
+            continue
+        guid = gm.group(0)
+        if guid.lower() in seen:
+            continue
+        seen.add(guid.lower())
+        dm = re.search(r"(?m)^\s*(?:description|描述)\s+(.+?)\s*$", block)
+        desc = dm.group(1).strip() if dm else ""
+        if desc.strip().lower() in ("windows boot manager", "windows 启动管理器"):
+            continue
+        out.append((guid, desc))
+    return out
+
+
+def remove_40hx_bcd_objects() -> list[tuple[str, str]]:
+    """用 bcdedit 删除 BCD 中 40HX 相关的固件启动对象（返回已删的 [(GUID, 描述)]）。
+
+    官方安装器用 bcdedit 创建的 “40HX Unlock” 在 BCD 里留有固件对象；只删 NVRAM 的
+    Boot#### 变量的话，后续任何 bcdedit 调用（例如 _legacy_boot_entries 的
+    `bcdedit /enum firmware`）都会把对象重新同步回 NVRAM，表现为“删了又出现 Boot0000”。
+    所以必须先用 bcdedit /delete {guid} /f 把 BCD 对象也删掉。
+    """
+    raw = core._bcd_firmware_raw()
+    if not raw:
+        return []
+    removed: list[tuple[str, str]] = []
+    for guid, desc in _firmware_40hx_blocks(raw):
+        rc, out = core._run_capture(["bcdedit.exe", "/delete", guid, "/f"], timeout=25)
+        if rc == 0:
+            removed.append((guid, desc))
+        else:
+            log(f"bcdedit 删除 {guid}（{desc or '无描述'}）失败：rc={rc} {out.strip()[:140]}", "warn")
+    return removed
+
+
+def remove_extra_boot_entries(final: bool = False) -> None:
+    """清掉 “40HX Unlock” 等 40HX Boot 项（最多扫 256 项）。
+
+    顺序：先删 BCD 里的 40HX 固件对象（避免被 bcdedit 复活）→ 再删 NVRAM 的 Boot####
+    并重写 BootOrder/BootNext → 再扫一遍确认没有“删了又回来”。重复最多 3 轮。
+    """
+    if final:
+        log("== 最终复查 40HX UEFI 启动项 ==")
+    else:
+        log("== 检查并清理其它 40HX UEFI 启动项（官方 40HX Unlock 等） ==")
+    try:
+        objs = remove_40hx_bcd_objects()
+        if objs:
+            log("已删除 BCD 中的 40HX 固件启动对象：" + ", ".join(
+                f"{g}（{d or '无描述'}）" for g, d in objs))
+    except Exception as exc:
+        log(f"清理 BCD 40HX 固件对象失败（继续直接清 Boot####）：{exc}", "warn")
     h = core._vendor_module("uefi_boot_helper")
     h.enable_sysenv_priv()
-    removed, order = scan_40hx_boot_slots(h)
-    if not removed:
-        log("未发现其它 40HX UEFI 启动项。")
-        return
-    for slot in removed:
-        h.write_var(f"Boot{slot:04X}", b"")
-        if h.read_var(f"Boot{slot:04X}") is not None:
-            raise RuntimeError(f"Boot{slot:04X} 删除后仍存在")
-    kept = [slot for slot in order if slot not in removed]
-    packed = struct.pack(f"<{len(kept)}H", *kept)
-    h.write_var("BootOrder", packed)
-    if h.read_var("BootOrder") != packed:
-        raise RuntimeError("移除 40HX 启动项后 BootOrder 回读不一致")
-    bn = h.read_var("BootNext")
-    if bn is not None and len(bn) == 2 and struct.unpack("<H", bn)[0] in removed:
-        h.write_var("BootNext", b"")
-    log("已移除其它 40HX Boot 项：" + ", ".join(f"Boot{x:04X}" for x in removed) + "；BootOrder 现在：" + str([f"Boot{x:04X}" for x in kept]))
+    any_removed = False
+    for _attempt in range(3):
+        removed, order = scan_40hx_boot_slots(h)
+        if not removed:
+            break
+        any_removed = True
+        for slot in removed:
+            h.write_var(f"Boot{slot:04X}", b"")
+            if h.read_var(f"Boot{slot:04X}") is not None:
+                raise RuntimeError(f"Boot{slot:04X} 删除后仍存在")
+        kept = [slot for slot in order if slot not in removed]
+        packed = struct.pack(f"<{len(kept)}H", *kept)
+        h.write_var("BootOrder", packed)
+        if h.read_var("BootOrder") != packed:
+            raise RuntimeError("移除 40HX 启动项后 BootOrder 回读不一致")
+        bn = h.read_var("BootNext")
+        if bn is not None and len(bn) == 2 and struct.unpack("<H", bn)[0] in removed:
+            h.write_var("BootNext", b"")
+        log("已移除其它 40HX Boot 项：" + ", ".join(f"Boot{x:04X}" for x in removed)
+            + "；BootOrder 现在：" + str([f"Boot{x:04X}" for x in kept]))
+        time.sleep(0.15)
+    still, _ = scan_40hx_boot_slots(h)
+    if still:
+        raise RuntimeError("移除后仍反复出现 40HX 启动项：" + ", ".join(f"Boot{x:04X}" for x in still))
+    if not any_removed:
+        log("已复查：无 40HX UEFI 启动项残留。" if final else "未发现其它 40HX UEFI 启动项。")
 
 
 def cleanup_esp(keep_unlock: bool, backup: Path | None = None) -> None:
@@ -1459,6 +1554,13 @@ def _run_reset_inner(keep_unlock: bool, include_self: bool) -> int:
         LAST_BACKUP = backup
         log("")
         log("========== 开始还原 ==========")
+        # 0) 先删计划任务/守护：它们的定时/登录触发会重新启动 gen3_retry_run.ps1 把
+        #    RMPcieLinkSpeed=5 写回（重置后仍残留的根因之一），或再次拉起续跑实例。
+        try:
+            remove_tool_tasks(backup)
+        except Exception as exc:
+            failures.append(f"删除计划任务失败：{exc}")
+            log(traceback.format_exc(), "err")
         # 1) 注册表：只在工具写前备份 last-apply.json 仍在时执行，避免重复运行时误改基线。
         #    注意：不要调用厂商 PowerShell 的 strict 匹配。RTX 2070 模式下显示类键可能没有
         #    PNPDeviceID/SUBSYS_88041043，厂商脚本会报 No display class key matching 而退出。
@@ -1544,12 +1646,7 @@ def _run_reset_inner(keep_unlock: bool, include_self: bool) -> int:
         except Exception as exc:
             failures.append(f"清理 ESP 失败：{exc}")
             log(traceback.format_exc(), "err")
-        # 5) 计划任务（官方 Gen3 任务也删；工具自己的“回滚全部”原本保留它）。
-        try:
-            remove_tool_tasks(backup)
-        except Exception as exc:
-            failures.append(f"删除计划任务失败：{exc}")
-            log(traceback.format_exc(), "err")
+        # 5) 计划任务已在步骤 0 删除（先删，避免守护/定时任务把值写回）。
         # 6) 注册表 Run/RunOnce。
         try:
             remove_startup_values()
@@ -1571,6 +1668,26 @@ def _run_reset_inner(keep_unlock: bool, include_self: bool) -> int:
             log("请查看日志：" + str(LOG_PATH), "err")
             return 1
         failures.extend(cleanup_state_dirs())
+        # 收尾兜底：先杀掉可能又被拉起的后台写入进程（Gen3 重试脚本 / 续跑实例），
+        # 再清一次显示 / Gen3 注册表残留，最后再扫 UEFI 启动项（前面的 bcdedit 调用
+        # 可能把 BCD 里的 40HX 对象同步回 NVRAM）。
+        if not keep_unlock:
+            try:
+                _kill_writer_processes()
+            except Exception as exc:
+                log(f"最终清理残留后台进程警告：{exc}", "warn")
+            try:
+                late = cleanup_leftover_display_registry()
+                if late:
+                    failures.extend(late)
+            except Exception as exc:
+                failures.append(f"最终清理显示 / Gen3 注册表残留失败：{exc}")
+                log(traceback.format_exc(), "err")
+            try:
+                remove_extra_boot_entries(final=True)
+            except Exception as exc:
+                failures.append(f"最终复查/清理 40HX 启动项失败：{exc}")
+                log(traceback.format_exc(), "err")
         if failures:
             for f in failures:
                 log("  FAIL: " + f, "err")

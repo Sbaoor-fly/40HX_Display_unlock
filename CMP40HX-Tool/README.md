@@ -2,8 +2,87 @@
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
 图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程，发布形态为**单文件 exe**（assets 内嵌，启动时自动解压释放到临时目录）。
-当前工具版本 **`v1.5.0`**，基于上游官方 **v3.2.1** 组件：`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe` 按上游 **7d56b33**（J1 DP++）源码自编译，官方 FULL EFI `40HXUNLK-v3.2.1-full.efi`、`cmp40hx_v19.bin`、`generate_v19.py`，
+当前工具版本 **`v1.6.5`**，基于上游官方 **v3.2.1** 组件：`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe` 按上游 **7d56b33**（J1 DP++）源码自编译，官方 FULL EFI `40HXUNLK-v3.2.1-full.efi`、`cmp40hx_v19.bin`、`generate_v19.py`，
 并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
+
+**v1.6.5 变更（音频解锁实现同步上游 PR #75）**
+- 音频实现与上游 PR [Cyridd/cmpunlocker#75](https://github.com/Cyridd/cmpunlocker/pull/75)（移植自
+  [Qi-2007/TuringUnlock](https://github.com/Qi-2007/TuringUnlock)）对齐：音频步骤直接编入默认 FULL EFI（`AUDIO.CFG` 控制，
+  默认关闭，`--no-audio` 覆盖），`hda.rs` 精简为合并版专用；本工具音频版 EFI 继续保留 `SM.CFG` 运行时切换。
+- 重新编译内置音频版 EFI `assets/vendor/v321/efi/40HXUNLK-v3.2.1-audio.efi`（540,160 B，SHA256 `39ae5df6…`），
+  `BUNDLED_EFIS["v321_audio"]` 哈希已同步；源码补丁改为 `cmpunlocker-v3.2.1-audio-pr75.patch`。
+
+**v1.6.4 新增（实用工具：OpenCL 注册表修复 + 显卡功耗上限 220W）**
+- 移植自社区 11 代补丁包的两个平台无关小工具，放在第 1 页新增的“实用工具”卡片：
+  - **OpenCL 注册表修复**（同 `fix_opencl.bat`）：在 `DriverStore\FileRepository` 找最新 `nvopencl64.dll`（及同目录 `nvopencl32.dll`），
+    写 `HKLM\SOFTWARE\Khronos\OpenCL\Vendors` → `"<完整路径>"=0`（32 位写 `WOW6432Node`），回读复核；只改两条注册表值，重启后生效；
+  - **功耗上限 220W**（同 `220W功耗-开启/关闭`）：`nvidia-smi -i <GPU> -pl 220`（默认 184W，最大 220W，越界拒绝）并注册开机任务
+    `40HX Power Limit 220W`（开机 +20 秒由 SYSTEM 重设；功耗上限重启后会恢复默认）；“恢复默认功耗”按 `power.default_limit` 恢复并移除该任务；
+    “刷新功耗状态”显示每张卡当前 / 默认 / 最大值与开机任务状态；不改 VBIOS / 熔丝。
+- 实现：`core.py` 新增 OpenCL / 功耗上限函数；`assets/vendor/power_limit_install.ps1` / `power_limit_run.ps1`（纯 ASCII；
+  任务动作变量用 `$taskAction`，避免与 `[ValidateSet]` 参数 `$Action` 大小写冲突）；`app.py` “实用工具”卡片；
+  `reset_all.py` 的 `TASK_NAMES` 加入 `40HX Power Limit 220W`（清除所有改动会删掉该任务）；自检新增第 31 项 `t_utils` 与 GUI 断言。
+
+**v1.6.3 修复（「清除所有改动」后仍残留 RMPcieLinkSpeed=0x5）**
+- 根因：`40HX PCIe Gen3 Bring-up` 计划任务带 TimeTrigger（每 3 分钟），重置过程中在删任务前被再次触发，
+  新拉起的 `gen3_retry_run.ps1` 每 ~6 秒把 `RMPcieLinkSpeed=5` 写回候选键（`40HX OneClick Resume` 的 `--resume` 实例也在跑）——
+  任务删除不会结束已在运行的子进程，所以先清掉的 0x5 又被写回。
+- 修复：`reset_all.py` 顺序调整为先删计划任务（`remove_tool_tasks` 提前到“开始还原”第一步）→ 再做注册表 / Gen3 / ESP 清理；
+  新增 `_kill_writer_processes()`（结束后台脚本 `gen3_retry_run.ps1` / `linkspeed_guard_run.ps1` 等与其它 `--resume` 实例），
+  `stop_running` 与重置收尾各调用一次；收尾在 `verify_after()` 之前再执行一次 `cleanup_leftover_display_registry()` + `remove_extra_boot_entries(final=True)`。
+  自检增补对应源码顺序 / 函数断言。
+
+**v1.6.2 修复（「清除所有改动」/ 一键还原后仍残留 Boot0000）**
+- 根因：官方安装器用 `bcdedit` 创建的 “40HX Unlock” 在 Windows BCD 里留有固件对象；旧逻辑只删 NVRAM 的 `Boot####`，
+  后续 `bcdedit /enum firmware` 会把 BCD 对象重新同步回 NVRAM，表现为先报“已移除 … Boot0000”、复核又出现 Boot0000。
+- 修复：`reset_all.py` 新增 `_firmware_40hx_blocks` / `remove_40hx_bcd_objects`，先用 `bcdedit /delete {guid} /f` 删除
+  BCD 中的 40HX 固件对象（不动 Windows Boot Manager），再删 NVRAM `Boot####` 并重写 `BootOrder / BootNext`；
+  最多 3 轮确认不复活，收尾、校验前再跑一次 `remove_extra_boot_entries(final=True)`；自检补充 BCD 解析与模拟 NVRAM 断言。
+
+**v1.6.1 变更（音频输出合并进自编译音频版 FULL EFI，按选择刷入不同 EFI）**
+- 新增内置自编译固件 `assets/vendor/v321/efi/40HXUNLK-v3.2.1-audio.efi`（540,160 B，SHA256 `7aa70bb0…`）：
+  在 v3.2.1 自编译 FULL（`SM.CFG` 可切换）基础上合并音频步骤，由 `\EFI\40HX\AUDIO.CFG`（`CMP40HX_AUDIO_V1=1/0`）开关：
+  每次开机在解锁 EFI 内 复核 7 项门槛 → 写一次 `BAR0+0x8A15C=0x4000000F`（易失）→ 完成算力 / 显示 / DEVID 解锁 →
+  若 `10DE:10F9` 可见则把父级根端口非预取窗口向下扩 1 MiB、给 fn1 BAR0 分配地址并开内存解码 + 总线主控 → 启动 Windows；
+  结果追加 `\EFI\40HX\HDAEXP.TXT`（`EXPOSED_AND_ASSIGNED` 等，校验页据此判断）。
+- 按用户选择的功能刷入不同 EFI（`efi_meta_for_mode(sm_unlock, audio_unlock)` / `efi_kind_for_mode`）：
+  勾音频 → 自编译音频版 FULL EFI + `AUDIO.CFG=1`（`SM.CFG` 按“开启 SM 解锁”写 1 / 0）；不勾音频：开 SM → 官方
+  v3.2.1 FULL EFI（`SM.CFG=1`）；关 SM → 自编译 SM 可切换 FULL EFI（`SM.CFG=0`）；非音频模式一律写 `AUDIO.CFG=0`。
+- 删除旧版独立音频链（`40HX HDA → 40HXHDA.EFI`）：`ensure_audio_boot_first` / `deploy_audio_efi` 移除；`deploy_efi`、
+  一键流程、“启用 / 关闭音频输出”、自动回滚、“回滚全部改动”会清理旧版 `40HX HDA` 启动项并恢复 `40HX Unlock` 第一；
+  `parse_audio_log_result` / `audio_boot_state`（旧启动项检测）/ `remove_audio_boot_entries` / `AUDIO_CFG_*` / `parse_audio_cfg` /
+  `_audio_deploy_state` / `audio_output_status`（读 `AUDIO.CFG` + 已部署 EFI 是否音频版）保留。
+- “启用音频输出 / 关闭音频输出”改为按当前 SM 选择重新刷入对应 EFI（启用 → 音频版 + `AUDIO.CFG=1`；关闭 → 官方 / 自编译 SM 版 + `AUDIO.CFG=0`）。
+- `validate_efi_file` 新增音频标记（`audio_capable` / `audio_cfg_reader` / `audio_policy`）；`runtime_efi_info` 新增 `custom_audio` 模式，
+  `_run_official` 对 `custom_audio` 同样自动追加 `-efi`；`startup_integrity_report` 增加音频版 EFI 校验。
+- `verify_all`：新增 `cfg_audio`（音频输出策略，结果分组 `efi`）——启用时要求部署自编译音频版 EFI、`AUDIO.CFG=1`、无旧版
+  `40HX HDA`；未启用时要求 `AUDIO.CFG!=1` 且无旧版启动项；`SM.CFG` 对音频版 EFI 接受 0 / 1；`audio_result` 仍判本次开机
+  `HDAEXP.TXT` 为 `EXPOSED_AND_ASSIGNED`；`dry_run` 增加 `audio_cfg` 项且 `efi` / `boot_entry` / `sm_unlock` 文案按音频版更新。
+- 自检：`t_assets` 增加 `40HXUNLK-v3.2.1-audio.efi`；`t_sm_toggle` 增加音频版模式 / 签名断言；`t_audio_chain` 改为新模型
+  （旧启动项清理 / `AUDIO_CFG` 解析 / 音频版 EFI 标记与模式 / `HDAEXP` 解析 / 计划 / 命令 / 预演 / 校验 / 界面断言）。
+
+**v1.6.0 变更（音频输出：HDA 暴露链 “40HX HDA”，实验性，默认不勾）**
+- 实机确认隐藏音频设备 `10DE:10F9` 可被 Windows 枚举并出声后，把已验证的 v2 音频链 EFI
+  `assets/vendor/v321/efi/40HXHDA.EFI`（103,936 B，SHA256 `74841d61…b2505`）接入工具：
+  每次开机 `40HX HDA` 启动项 → 7 项门槛复核 → 写一次 `BAR0+0x8A15C=0x4000000F`（易失）→ `40HXUNLK.EFI --return-to-bootloader`
+  解锁 → 若 `10DE:10F9` 可见则把根端口非预取窗口向下扩 1 MiB、给 fn1 BAR0 分配地址并打开内存/总线主控 → 启动 Windows。
+  不改 VBIOS / 熔丝，重启 / 断电自动恢复；原 `40HX Unlock` 启动项保留在其后作为回退。
+- `core.py`：新增 `ESP_AUDIO_EFI` / `AUDIO_BOOT_DESC` / `AUDIO_LOG_ESP` / `EXPECTED_AUDIO_SHA256` / `AUDIO_EFI_SIZE`；
+  `audio_boot_state()` / `ensure_audio_boot_first()` / `remove_audio_boot_entries()` / `deploy_audio_efi()` /
+  `enable_audio_output()` / `disable_audio_output()` / `parse_audio_log_result()` / `audio_output_status()`
+  （经 `uefi_boot_helper` 读写 BootOrder，写入逐项回读校验；`enable/disable_audio_output` 同步状态文件 `audio_unlock`）。
+  `ONE_CLICK_DEFAULTS["audio_unlock"]=False`；`deploy_efi()` 部署后在音频链原本置顶时自动恢复置顶；`arm_oneshot()` 在音频链
+  生效时保持其第一；`verify_all(..., audio_unlock=None)`：启用音频时校验 `40HX HDA` 第一 + `40HXHDA.EFI` 哈希，重启后新增
+  `audio_result` 项（要求本次开机 `HDAEXP.TXT` 最新结果为 `EXPOSED_AND_ASSIGNED`；预检时 skip）；结果分组 `efi` 加入
+  `audio_result`；`_oneclick_inner` / `_resume_driver` / `_resume_final` / `plan` / `plan_commands` / `dry_run` / `_auto_rollback` /
+  `rollback_all` 均按 `audio_unlock` 处理；`boot_status` / `dry_run` 显示音频启动项状态。
+- `app.py`：新增 `self.audio_unlock` 复选框（一键卡片，“J1 DP++” 下方，默认不勾）、“部署与启动项”卡片
+  **“启用音频输出” / “关闭音频输出”** 按钮与 `lbl_audio` 状态行、`_do_enable_audio` / `_do_disable_audio` /
+  `_after_enable_audio` / `_after_disable_audio` / `_refresh_audio_hint`；一键确认弹窗增加音频风险提示；
+  一键 / 确认 / 清除成功回调同步更新标签、复选框与配置。
+- 自检：新增第 30 项 `t_audio_chain`；`t_v321_features` 增加 `audio_unlock=False` 默认断言；`--gui-selftest` 增加
+  `audio_unlock` / `btn_enable_audio` / `btn_disable_audio` / `lbl_audio` 断言。
+- 文档：`使用说明.txt`、`音频解锁-只读探测说明.md` 第八节、`assets/vendor/README-来源.txt`、仓库 `README.md`、`CHANGELOG.md` 同步。
 
 **v1.5.0 变更（J1 DP++ 被动 DP→HDMI 转接线支持：上游 7d56b33 自编译安装器 + 界面选项 + 恒频/校验适配）**
 - 界面“V19 启用 GSP”下方新增复选框 **“J1 DP++（被动 DP→HDMI 转接线）”**（`display_dpplus`，默认不勾）：
@@ -462,7 +541,7 @@ CMP40HX-Tool/
 
 > 顶部标题栏（深色）：左侧为标题，右侧为设备徽标与“风险说明”（`btn_risk`）；“↑ 回到顶部”“关于作者”快捷按钮已于 v1.4.7 删除；
 > 3 个标签页：**1 · 一键运行 / 2 · 验证与文档 / 3 · 关于作者**；
-> 状态栏显示 `v1.5.0 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.1 FULL EFI`。
+> 状态栏显示 `v1.6.5 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.1 FULL EFI`。
 
 1. **启动风险弹窗（每次启动）**：提示操作风险（注册表 / ESP / UEFI 启动项 / 电源与 PCIe 设置；
    需备份 ESP、准备核显/远程桌面/恢复 U 盘、关闭 Secure Boot）与接口点不亮原因（氧化锈死、积灰、
@@ -615,7 +694,7 @@ release\CMP40HX_DisplayUnlock_Tool.exe --gui-selftest 3 st.txt :: 打包后界�
 
 `--gui-selftest <秒> <输出文件> [标签页索引0-3]`。
 
-自检项（共 29 项，v1.5.0 新增 `t_dpplus`）：`t_assets`（v321 共 22 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
+自检项（共 30 项，v1.5.0 新增 `t_dpplus`，v1.6.0 新增 `t_audio_chain`）：`t_assets`（v321 共 22 个资产 + 旧 efis/旧安装器/旧脚本不存在断言）、
 `t_efi_validation`（v3.2.1 FULL 官方特征、兼容 v3.2.0、拒绝 ZERO/ARM64/非 EFI）、`t_installer_kind`
 （v3.2.1 新参数 / v3.2.0 / v3.1.5 / v3.1.0 / legacy 识别与内置安装器哈希）、`t_stripe_fix`（恒频补丁
 SHA `3f943584…`、幂等、Undo 逐字节还原、篡改拒绝）、`t_dry_run_plan`（B/A 计划与命令、`_norm_opts`、
@@ -636,7 +715,7 @@ SHA `3f943584…`、幂等、Undo 逐字节还原、篡改拒绝）、`t_dry_run
 桌面安装日志写入与结束、第一次重启无提示框、第二次重启动画步骤弹窗、标签页“一键运行”、
 `btn_uninstall_driver` 移到右侧并与 `btn_clear_all` 同列）、`t_dpplus`（J1 DP++：`DPPLUS_BY_V19` 生成 0.06 DP++ 镜像
 `8664544f…`、恒频版 `45b1069f…` 与撤销、8 种 `display_action_for` 组合、方案 A/B/GSP 计划与命令、自定义 DP++ 镜像门槛、
-内置安装器 `has_dpplus`、结果分组 `display_dpplus` 与界面断言）。
+内置安装器 `has_dpplus`、结果分组 `display_dpplus` 与界面断言）、`t_audio_chain`（v1.6.1 音频合并 EFI：旧版 `40HX HDA` 启动项清理、`AUDIO.CFG` 解析、音频版 EFI 标记 / 模式解析、`HDAEXP.TXT` 新旧结果解析、选项 / 计划 / 命令 / 预演 / 结果分组 `audio_result` / `cfg_audio`、`verify_all(audio_unlock=True)` 预检跳过项、源码与界面断言）。
 
 只读检查 / 命令行打补丁（同样支持 NVGI(IFR) 整卡转储自动提取）：
 

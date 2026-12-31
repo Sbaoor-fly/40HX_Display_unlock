@@ -35,7 +35,7 @@ import winreg
 from pathlib import Path
 
 APP_NAME = "小小怪40HX一键解锁工具"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.5"
 REPO_URL = "https://github.com/cat3399/cmp40hx-display-unlock"
 UPSTREAM_URL = "https://github.com/Cyridd/cmpunlocker"
 COMMUNITY_PACKAGE = "40HX-Silent-Boot-v3.1.0"
@@ -151,6 +151,13 @@ BUNDLED_INSTALLERS = {
 RETRY_WRAPPER_NAME = "gen3_retry_run.ps1"
 LINKSPEED_GUARD_TASK_NAME = "40HX RMPcieLinkSpeed Guard"
 LINKSPEED_GUARD_SCRIPT = "linkspeed_guard_run.ps1"
+# 实用工具：OpenCL 注册表修复（魔改 / 精简驱动下让 OpenCL 被系统发现；与社区 fix_opencl.bat 同源）
+OPENCL_KEY_64 = r"SOFTWARE\Khronos\OpenCL\Vendors"
+OPENCL_KEY_32 = r"SOFTWARE\WOW6432Node\Khronos\OpenCL\Vendors"
+# 实用工具：功耗上限（nvidia-smi -pl；与社区 220W 开关同源，平台无关）
+POWER_LIMIT_TASK_NAME = "40HX Power Limit 220W"
+POWER_LIMIT_WATTS = 220
+POWER_LIMIT_RUN_SCRIPT = "power_limit_run.ps1"
 AGENT_STATE_DIR = Path(os.environ.get("ProgramData") or r"C:\ProgramData") / "CMP40HX-Unlock"
 INSTALLER_STATE_DIR = Path(os.environ.get("ProgramData") or r"C:\ProgramData") / "40HXUnlock"
 GEN3_STATUS_PATH = INSTALLER_STATE_DIR / "gen3_status.txt"
@@ -3509,8 +3516,8 @@ def popup_notice(title: str, text: str, seconds: int = 0, icon: str = "info",
 
 RESULT_GROUP_DEFS = (
     ("efi", "解锁固件与启动项",
-     ("efi_deployed", "boot_entry", "cfg_sm", "cfg_devid", "cfg_rebar", "cfg_display",
-      "efi_log", "efi_backup", "esp")),
+     ("efi_deployed", "boot_entry", "cfg_sm", "cfg_audio", "cfg_devid", "cfg_rebar", "cfg_display",
+      "efi_log", "efi_backup", "esp", "audio_result")),
     ("device", "显卡与官方驱动", ("device_live",)),
     ("display", "显示解锁配置", ("display_registry", "display_dpplus", "display")),
     ("compute", "算力解锁", ("compute",)),
@@ -3607,7 +3614,7 @@ def shutdown_restart(delay_seconds: int = 5, notice: str | None = None, notice_t
 # 说明：以下定义在运行时覆盖本文件前部的旧版同名实现，保留旧常量与旧解析器
 #       以兼容自检；新逻辑全部使用官方 40HXInstaller v3.2.1。
 # =========================================================================== #
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.5"
 
 V321_DIR_REL = "assets/vendor/v321"
 ESP_EFI_PATH = r"\EFI\40HX\40HXUNLK.EFI"
@@ -3621,6 +3628,18 @@ DISPLAY_CFG_DISABLED = b"CMP40HX_DISPLAY_V1=0\n"
 ESP_SM_CFG = r"\EFI\40HX\SM.CFG"
 SM_CFG_ENABLE = b"CMP40HX_SM_UNLOCK_V1=1\n"
 SM_CFG_DISABLE = b"CMP40HX_SM_UNLOCK_V1=0\n"
+ESP_AUDIO_CFG = r"\EFI\40HX\AUDIO.CFG"
+AUDIO_CFG_ENABLE = b"CMP40HX_AUDIO_V1=1\n"
+AUDIO_CFG_DISABLE = b"CMP40HX_AUDIO_V1=0\n"
+EFI_AUDIO_MARKER = b"CMPUNLOCKER-AUDIO: POLICY file="
+EFI_AUDIO_CHAIN_MARKER = b"CMPUNLOCKER-HDA-CHAIN"
+# 旧版独立音频链（40HX HDA → 40HXHDA.EFI）：仅保留用于清理 / 迁移与历史日志解析
+ESP_AUDIO_EFI = r"\EFI\40HX\40HXHDA.EFI"
+AUDIO_BOOT_DESC = "40HX HDA"
+AUDIO_LOG_ESP = r"\EFI\40HX\HDAEXP.TXT"
+AUDIO_EFI_FILE = "assets/vendor/v321/efi/40HXHDA.EFI"
+EXPECTED_AUDIO_SHA256 = "74841d615347acbb97e82d6c5b2b6a48dd60693bffe7d2c8df254d3789b62505"
+AUDIO_EFI_SIZE = 103936
 DISPLAY_BACKUP_NAME = "CMP40HXDisplayBackupV1"
 DISPLAY_PROFILE = {
     "AdapterType": 1,
@@ -3684,6 +3703,13 @@ BUNDLED_EFIS["v321_sm"] = {
     "sha256": "ecefa104d1509dbb85dd3ad965694da5fd12c80e91d4c476a278b507ed7d8b0a",
     "size": 513536,
     "label": "v3.2.1 FULL EFI（自编译 · SM 解锁可切换：SM.CFG）",
+}
+# 自编译 v3.2.1 FULL EFI（SM 解锁可切换 + 音频输出合并：SM.CFG / AUDIO.CFG）
+BUNDLED_EFIS["v321_audio"] = {
+    "file": "assets/vendor/v321/efi/40HXUNLK-v3.2.1-audio.efi",
+    "sha256": "39ae5df6c34bf15517004792d1a43d5d4faf7f32c1b1ecc54f0f4182d680f242",
+    "size": 540160,
+    "label": "v3.2.1 FULL EFI（自编译 · SM 解锁可切换 + 音频输出合并：SM.CFG / AUDIO.CFG；音频实现同步上游 PR #75）",
 }
 BUNDLED_INSTALLERS = {
     "v321": {
@@ -3792,17 +3818,29 @@ def bundled_v19_path() -> Path | None:
 # --------------------------------------------------------------------------- #
 # SM 解锁切换（自编译 v3.2.1 FULL EFI + ESP \EFI\40HX\SM.CFG）
 # --------------------------------------------------------------------------- #
-def efi_meta_for_mode(sm_unlock: bool) -> dict:
-    """sm_unlock=True 用官方原版（36 SM）；False 用自编译可切换版（SM.CFG=0 → 保持 34 SM）。"""
+def efi_meta_for_mode(sm_unlock: bool, audio_unlock: bool = False) -> dict:
+    """按用户选择的功能选 EFI：
+
+    audio_unlock=True → 自编译音频版（SM 可切换 + 音频合并；无论 SM 选项）；
+    否则 sm_unlock=True → 官方原版（36 SM）；False → 自编译 SM 可切换版（SM.CFG=0 → 保持 34 SM）。
+    """
+    if audio_unlock:
+        return BUNDLED_EFIS["v321_audio"]
     return BUNDLED_EFIS["v321"] if sm_unlock else BUNDLED_EFIS["v321_sm"]
 
 
-def efi_kind_for_mode(sm_unlock: bool) -> str:
+def efi_kind_for_mode(sm_unlock: bool, audio_unlock: bool = False) -> str:
+    if audio_unlock:
+        return "v321_audio"
     return "v321" if sm_unlock else "v321_sm"
 
 
 def custom_sm_efi_sha() -> str:
     return str(BUNDLED_EFIS.get("v321_sm", {}).get("sha256") or "")
+
+
+def custom_audio_efi_sha() -> str:
+    return str(BUNDLED_EFIS.get("v321_audio", {}).get("sha256") or "")
 
 
 def official_efi_sha() -> str:
@@ -3819,8 +3857,18 @@ def parse_sm_cfg(raw) -> str:
     return "invalid"
 
 
+def parse_audio_cfg(raw) -> str:
+    if raw is None:
+        return "missing"
+    if raw == AUDIO_CFG_ENABLE:
+        return "enabled"
+    if raw == AUDIO_CFG_DISABLE:
+        return "disabled"
+    return "invalid"
+
+
 def runtime_efi_info() -> dict:
-    """检测固定运行目录里的 40HXUNLK.EFI 属于官方版还是自编译 SM 可切换版。"""
+    """检测固定运行目录里的 40HXUNLK.EFI 属于官方版 / 自编译 SM 版 / 自编译音频版。"""
     p = OC_INSTALL_DIR / "data" / "files" / "40HXUNLK.EFI"
     out = {"path": str(p), "exists": p.is_file(), "mode": "missing", "sha256": ""}
     if not out["exists"]:
@@ -3830,7 +3878,9 @@ def runtime_efi_info() -> dict:
     except OSError:
         return out
     out["sha256"] = sha
-    if sha and sha == custom_sm_efi_sha():
+    if sha and sha == custom_audio_efi_sha():
+        out["mode"] = "custom_audio"
+    elif sha and sha == custom_sm_efi_sha():
         out["mode"] = "custom"
     elif sha and sha == official_efi_sha():
         out["mode"] = "official"
@@ -3842,7 +3892,7 @@ def runtime_efi_info() -> dict:
 def runtime_sm_unlock_mode() -> bool | None:
     """从运行目录 EFI 推断当前模式：True=官方/开 SM，False=自编译/可关 SM，None=未知。"""
     mode = runtime_efi_info().get("mode")
-    if mode == "custom":
+    if mode in ("custom", "custom_audio"):
         return False
     if mode == "official":
         return True
@@ -3924,6 +3974,7 @@ def startup_integrity_report() -> dict:
         ("uninstaller", "官方卸载器 40HXUninstaller.exe", BUNDLED_UNINSTALLER),
         ("efi", "官方 FULL EFI 40HXUNLK-v3.2.1-full.efi", BUNDLED_EFIS["v321"]),
         ("efi_sm", "自编译 FULL EFI（SM 解锁可切换）40HXUNLK-v3.2.1-sm.efi", BUNDLED_EFIS["v321_sm"]),
+        ("efi_audio", "自编译音频版 FULL EFI 40HXUNLK-v3.2.1-audio.efi", BUNDLED_EFIS["v321_audio"]),
         ("v19", "官方原版 V19 镜像 cmp40hx_v19.bin", BUNDLED_V19),
     )
     for key, label, meta in specs:
@@ -4117,12 +4168,18 @@ def validate_efi_file(path) -> dict:
         "devid_policy": EFI_DEVID_MARKER in data,
         "sm_cfg_reader": ESP_SM_CFG.encode("utf-16le") in data,
         "sm_unlock_policy": EFI_SM_MARKER in data,
+        "audio_cfg_reader": ESP_AUDIO_CFG.encode("utf-16le") in data,
+        "audio_policy": EFI_AUDIO_MARKER in data,
+        "audio_chain": EFI_AUDIO_CHAIN_MARKER in data,
     }
     image_v32x = markers["image_v321"] or markers["image_v320"]
     official_full = all(
         markers[k] for k in ("display_cfg_reader", "display_policy", "fuse_display_v2")
     ) and image_v32x
     custom_sm = bool(official_full and markers["sm_cfg_reader"] and markers["sm_unlock_policy"])
+    custom_audio = bool(
+        custom_sm and markers["audio_cfg_reader"] and markers["audio_policy"] and markers["audio_chain"]
+    )
     legacy_policy = (
         EFI_POLICY_MARKERS[0] in data and EFI_POLICY_MARKERS[1] in data
     )
@@ -4130,7 +4187,12 @@ def validate_efi_file(path) -> dict:
     tpc_unlock = (b"FUSE_SHADOWS" in data) or (EFI_TPC_MARKER in data)
     silent = b"UNLOCKED (SS0" not in data
     if official_full:
-        if markers["image_v321"] and custom_sm:
+        if markers["image_v321"] and custom_audio:
+            variant = "v3.2.1 自编译 FULL（SM 解锁可切换 + 音频输出合并：SM.CFG / AUDIO.CFG）"
+            variant_note = ("基于上游官方 v3.2.1 源码的本地修改版（非上游官方发布）：SM.CFG 控制 +2 SM 解锁；"
+                            "AUDIO.CFG=1 时在解锁 EFI 内合并执行音频暴露（写 0x8A15C + 解锁后给 10DE:10F9 分配资源）；"
+                            "其余（显示 / DEVID / Gen3 / ReBAR）与官方一致")
+        elif markers["image_v321"] and custom_sm:
             variant = "v3.2.1 自编译 FULL（SM 解锁可切换：SM.CFG）"
             variant_note = ("基于上游官方 v3.2.1 源码的本地修改版（非上游官方发布）：SM.CFG=0 时跳过 TPC +2 SM 解锁保持 34 SM，"
                             "其余（显示/DISPLAY.CFG/DEVID/Gen3/ReBAR）与官方一致")
@@ -4156,6 +4218,9 @@ def validate_efi_file(path) -> dict:
         "official_full": bool(official_full),
         "custom_build": bool(custom_sm),
         "sm_toggle_capable": bool(custom_sm),
+        "audio_capable": bool(custom_audio),
+        "audio_cfg_reader": markers["audio_cfg_reader"],
+        "audio_policy": markers["audio_policy"],
         "sm_cfg_reader": markers["sm_cfg_reader"],
         "devid_policy": markers["devid_policy"],
         "devid_cfg_reader": markers["devid_cfg_reader"],
@@ -4220,17 +4285,26 @@ def _official_log_tail(lines: int = 6, name: str = "40HX_installer.log") -> str:
     return ""
 
 
-def install_runtime_copy(log=None, sm_unlock: bool | None = None) -> Path:
+def install_runtime_copy(log=None, sm_unlock: bool | None = None, audio_unlock: bool | None = None) -> Path:
     """把 v3.2.1 运行文件复制到固定目录 C:\\ProgramData\\40HXUnlock\\install。
 
     与上游布局一致：bin\\40HX*.exe · data\\files\\40HXUNLK.EFI · data\\v19\\cmp40hx_v19.bin。
-    sm_unlock=True → 官方 FULL EFI；False → 自编译 SM 可切换 FULL EFI；None → 沿用运行目录现有模式。
+    按用户选择的功能刷入不同 EFI：
+      audio_unlock=True → 自编译音频版 FULL EFI（SM 可切换 + 音频合并）；
+      audio_unlock=False → sm_unlock=True 官方 FULL EFI / False 自编译 SM 可切换 FULL EFI；
+      None → 沿用运行目录现有模式。
     每个源文件先做 SHA256 校验，复制后再回读校验。
     """
     require_admin()
     mode = current_efi_mode(sm_unlock)
-    efi_meta = efi_meta_for_mode(mode)
-    efi_label = "官方 v3.2.1 FULL EFI" if mode else "自编译 v3.2.1 FULL EFI（SM 解锁可切换）"
+    audio = (runtime_efi_info().get("mode") == "custom_audio") if audio_unlock is None else bool(audio_unlock)
+    efi_meta = efi_meta_for_mode(mode, audio)
+    if audio:
+        efi_label = "自编译 v3.2.1 FULL EFI（SM 可切换 + 音频输出合并）"
+    elif mode:
+        efi_label = "官方 v3.2.1 FULL EFI"
+    else:
+        efi_label = "自编译 v3.2.1 FULL EFI（SM 解锁可切换）"
     checks = [
         (BUNDLED_INSTALLERS["v321"], "bin/40HXInstaller.exe"),
         (BUNDLED_CHECK, "bin/40HXCheck.exe"),
@@ -4245,8 +4319,12 @@ def install_runtime_copy(log=None, sm_unlock: bool | None = None) -> Path:
             raise RuntimeError(
                 f"内置 v3.2.1 运行文件缺失或 SHA256 校验失败：{meta['file']}（请重新获取完整程序）。"
             )
-        if meta is efi_meta and mode is False and not validate_efi_file(src).get("sm_toggle_capable"):
-            raise RuntimeError("内置自编译 SM EFI 缺少 SM.CFG 策略标记，拒绝部署。")
+        if meta is efi_meta:
+            vinfo = validate_efi_file(src)
+            if audio and not vinfo.get("audio_capable"):
+                raise RuntimeError("内置自编译音频版 EFI 缺少音频策略标记，拒绝部署。")
+            if (not audio) and mode is False and not vinfo.get("sm_toggle_capable"):
+                raise RuntimeError("内置自编译 SM EFI 缺少 SM.CFG 策略标记，拒绝部署。")
         dst = OC_INSTALL_DIR / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         need_copy = True
@@ -4312,7 +4390,7 @@ def _run_official(args, installer_exe=None, deploy: bool = True, timeout: int = 
     exe = _official_installer(installer_exe, deploy=deploy, log=log)
     extra = []
     rt = runtime_efi_info()
-    if rt.get("mode") == "custom" and not any(str(a).lower() == "-efi" for a in args):
+    if rt.get("mode") in ("custom", "custom_audio") and not any(str(a).lower() == "-efi" for a in args):
         extra = ["-efi", rt["path"]]
     cmd = [str(exe), *[str(a) for a in args], *extra]
     _log(log, "运行官方安装器：" + " ".join(cmd))
@@ -5064,6 +5142,489 @@ def set_boot_entry_first(guid: str) -> bool:
     return bool(order) and order[0].lower() == guid.lower()
 
 
+# --------------------------------------------------------------------------- #
+# 音频输出（HDA 暴露链，2026-12-31 实机验证）：启动项 / 部署 / 日志解析
+#
+# 40HXHDA.EFI 链路（每次开机）：复核 7 项门槛 → 向 BAR0+0x8A15C 写一次 0x4000000F（易失）
+#   → 用 --return-to-bootloader 调用 \EFI\40HX\40HXUNLK.EFI 解锁 → 解锁后若 10DE:10F9 音频设备
+#   可见，则临时把根端口非预取窗口向下扩 1 MiB 并给 fn1 BAR0 分配地址、打开内存解码+总线主控
+#   → 启动 Windows。全部易失（重启/断电恢复），不改 VBIOS / 熔丝。
+# --------------------------------------------------------------------------- #
+def _audio_boot_helper():
+    h = _vendor_module("uefi_boot_helper")
+    h.enable_sysenv_priv()
+    return h
+
+
+def _boot_slots_order(h) -> list[int]:
+    bo = h.read_var("BootOrder")
+    if not bo or len(bo) % 2:
+        return []
+    return list(struct.unpack(f"<{len(bo) // 2}H", bo))
+
+
+def _boot_slot_desc_path(h, slot: int) -> tuple[str, str]:
+    try:
+        raw = h.read_var(f"Boot{slot:04X}")
+        if raw is None:
+            return "", ""
+        _attrs, desc, fpl = h.parse_load_option(raw)
+        return (desc or ""), (fpl or b"").decode("utf-16le", errors="ignore").replace("\x00", "").lower()
+    except Exception:
+        return "", ""
+
+
+def _audio_boot_slots(h) -> list[int]:
+    """描述为 “40HX HDA” 或路径含 40HXHDA.EFI 的 Boot#### 槽位。"""
+    slots: list[int] = []
+    for slot in range(0x100):
+        desc, path = _boot_slot_desc_path(h, slot)
+        if desc == AUDIO_BOOT_DESC or "40hxhda.efi" in path:
+            slots.append(slot)
+    return slots
+
+
+def _unlock_boot_slots(h) -> list[int]:
+    slots: list[int] = []
+    for slot in range(0x100):
+        desc, path = _boot_slot_desc_path(h, slot)
+        if desc == ESP_DESC or "40hxunlk.efi" in path:
+            slots.append(slot)
+    return slots
+
+
+def audio_boot_state() -> dict:
+    """读取音频启动链状态（只读；非管理员 / 读不到时 available=False）。"""
+    out = {"available": False, "slots": [], "in_order": [], "first": False,
+           "unlock_first": False, "order": []}
+    try:
+        h = _audio_boot_helper()
+        order = _boot_slots_order(h)
+        a_slots = _audio_boot_slots(h)
+        u_slots = _unlock_boot_slots(h)
+        out.update({
+            "available": True, "slots": a_slots, "order": order,
+            "in_order": [s for s in order if s in a_slots],
+            "first": bool(order) and order[0] in a_slots,
+            "unlock_first": bool(order) and order[0] in u_slots,
+        })
+    except Exception:
+        pass
+    return out
+
+
+def _write_boot_order(h, order: list[int], prev: list[int]) -> None:
+    packed = struct.pack(f"<{len(order)}H", *order)
+    h.write_var("BootOrder", packed)
+    if h.read_var("BootOrder") != packed:
+        with contextlib.suppress(Exception):
+            h.write_var("BootOrder", struct.pack(f"<{len(prev)}H", *prev) if prev else b"")
+        raise RuntimeError("写入 BootOrder 后回读不一致，已尝试还原原顺序。")
+
+
+def remove_audio_boot_entries(log=None) -> list[int]:
+    """（迁移 / 清理）删除旧版独立音频启动项 “40HX HDA”（含 BootOrder 外槽位），并把 40HX Unlock 放回第一。
+
+    新版音频输出已并入自编译音频版 FULL EFI（AUDIO.CFG=1），不再需要独立启动项。
+    """
+    h = _audio_boot_helper()
+    order = _boot_slots_order(h)
+    slots = _audio_boot_slots(h)
+    if not slots:
+        return []
+    for slot in slots:
+        h.write_var(f"Boot{slot:04X}", b"")
+        if h.read_var(f"Boot{slot:04X}") is not None:
+            raise RuntimeError(f"Boot{slot:04X}（旧版音频启动项）删除后仍存在")
+    kept = [x for x in order if x not in set(slots)]
+    if kept != order:
+        _write_boot_order(h, kept, order)
+    bn = h.read_var("BootNext")
+    if bn and len(bn) == 2 and struct.unpack("<H", bn)[0] in slots:
+        h.write_var("BootNext", b"")
+    # 把 40HX Unlock 放回第一，避免第一启动项变成 Windows Boot Manager / 其它项
+    u_slots = _unlock_boot_slots(h)
+    if len(kept) > 1 and u_slots and kept[0] not in u_slots:
+        target = next((s for s in kept if s in u_slots), None)
+        if target is not None:
+            _write_boot_order(h, [target] + [x for x in kept if x != target], kept)
+    _log(log, "已移除旧版独立音频启动项：" + ", ".join(f"Boot{x:04X}" for x in slots) + "；“40HX Unlock” 恢复为第一启动项。", "ok")
+    return slots
+
+
+def _current_sm_choice_from_esp() -> bool | None:
+    """读取 ESP 上现有 SM.CFG（1=开 +2 SM / 0=保持 34 SM）；读不到返回 None。"""
+    try:
+        with _esp_mounted(None) as letter:
+            p = Path(f"{letter}:{ESP_SM_CFG}")
+            st = parse_sm_cfg(p.read_bytes() if p.is_file() else None)
+        if st == "enabled":
+            return True
+        if st == "disabled":
+            return False
+    except Exception:
+        pass
+    return None
+
+
+def _audio_deploy_state() -> dict:
+    """只读读取音频输出实际部署状态：AUDIO.CFG 状态 + ESP 上的 EFI 是否音频版 + 旧版启动项。"""
+    out = {
+        "available": False, "cfg": "missing", "cfg_raw": None,
+        "efi_sha": "", "audio_efi": False, "legacy_slots": [], "legacy_first": False,
+    }
+    try:
+        st_b = audio_boot_state()
+        out["legacy_slots"] = list(st_b.get("slots") or [])
+        out["legacy_first"] = bool(st_b.get("first"))
+    except Exception:
+        pass
+    try:
+        with _esp_mounted(None) as letter:
+            p_cfg = Path(f"{letter}:{ESP_AUDIO_CFG}")
+            raw_cfg = p_cfg.read_bytes() if p_cfg.is_file() else None
+            efi_p = Path(f"{letter}:{ESP_EFI_PATH}")
+            sha = hashlib.sha256(efi_p.read_bytes()).hexdigest() if efi_p.is_file() else ""
+    except Exception:
+        return out
+    out.update({
+        "available": True, "cfg_raw": raw_cfg, "cfg": parse_audio_cfg(raw_cfg),
+        "efi_sha": sha, "audio_efi": bool(sha and sha == custom_audio_efi_sha()),
+    })
+    return out
+
+
+def parse_audio_log_result(text: str) -> dict:
+    """解析 HDAEXP.TXT 最近一次音频结果：返回 {found, result, summary, block}。"""
+    out = {"found": False, "result": "", "summary": "", "block": ""}
+    if not text:
+        return out
+    idx = text.rfind("CMPUNLOCKER-HDA-")
+    if idx < 0:
+        return out
+    block = text[idx:]
+    out["found"] = True
+    out["block"] = block
+    m = re.search(r"(?m)^RESULT: ([A-Z_]+)(.*)$", block)
+    out["result"] = m.group(1) if m else ""
+    m2 = re.search(r"(?m)^EXPOSE_SUMMARY\s+(.+)$", block)
+    out["summary"] = m2.group(1).strip() if m2 else ""
+    return out
+
+
+def audio_output_status() -> str:
+    """给界面 / 日志用的一句话状态（按 ESP 上实际部署的 EFI + AUDIO.CFG 判断）。"""
+    st = _audio_deploy_state()
+    if not st.get("available"):
+        return "无法读取（需要管理员）"
+    cfg = st.get("cfg")
+    audio_efi = st.get("audio_efi")
+    legacy = st.get("legacy_slots") or []
+    if cfg == "enabled":
+        base = ("已启用（自编译音频版 FULL EFI + AUDIO.CFG=1；重启后生效）" if audio_efi else
+                "AUDIO.CFG=1 但 ESP 上的 EFI 不是音频版（请点“启用音频输出”或重新一键执行）")
+        if legacy:
+            base += f"；旧版 “40HX HDA” 启动项仍在（Boot{legacy[0]:04X}，建议重新一键执行迁移）"
+        return base
+    if legacy:
+        return f"旧版独立音频链仍启用（Boot{legacy[0]:04X}；建议重新一键执行迁移为合并版）"
+    if cfg == "invalid":
+        return "AUDIO.CFG 内容无效（请重新一键执行）"
+    if audio_efi and cfg == "missing":
+        return "未启用（AUDIO.CFG 缺失，音频版 EFI 默认跳过音频步骤）"
+    return "未启用"
+
+
+def enable_audio_output(log=None) -> dict:
+    """启用音频输出：刷入自编译音频版 FULL EFI + AUDIO.CFG=1（并入 “40HX Unlock” 主启动项，下次开机生效）。"""
+    require_admin()
+    sm_choice = _current_sm_choice_from_esp()
+    deploy_efi(None, log=log, sm_unlock=sm_choice, audio_unlock=True)
+    removed = remove_audio_boot_entries(log=log)
+    be = unlock_boot_entry()
+    if be["present"]:
+        order = boot_display_order()
+        if not order or order[0].lower() != be["guid"].lower():
+            if not set_boot_entry_first(be["guid"]):
+                _log(log, "提示：bcdedit 置顶 40HX Unlock 未成功，请重启后检查启动顺序。", "warn")
+    st = state_load()
+    if st:
+        st["audio_unlock"] = True
+        state_save(st)
+    _log(log, "音频输出已启用：已刷入自编译音频版 FULL EFI 并写 AUDIO.CFG=1；重启后每次开机在 “40HX Unlock” 内"
+              "完成 音频暴露 → 解锁 → 给 10DE:10F9 分配资源 → Windows（全部易失，重启 / 断电自动复原）。", "ok")
+    return {"enabled": True, "removed_legacy": removed}
+
+
+def disable_audio_output(log=None) -> dict:
+    """关闭音频输出：按当前 SM 选择刷回普通 EFI（官方或自编译 SM 版）+ AUDIO.CFG=0，并清理旧版独立音频启动项。"""
+    require_admin()
+    sm_choice = _current_sm_choice_from_esp()
+    deploy_efi(None, log=log, sm_unlock=sm_choice, audio_unlock=False)
+    removed = remove_audio_boot_entries(log=log)
+    be = unlock_boot_entry()
+    if be["present"]:
+        order = boot_display_order()
+        if not order or order[0].lower() != be["guid"].lower():
+            if not set_boot_entry_first(be["guid"]):
+                _log(log, "提示：bcdedit 置顶 40HX Unlock 未成功，请重启后检查启动顺序。", "warn")
+    st = state_load()
+    if st:
+        st["audio_unlock"] = False
+        state_save(st)
+    _log(log, "音频输出已关闭：已刷回普通解锁 EFI 并写 AUDIO.CFG=0；下次开机回到 “40HX Unlock → Windows”"
+              "（不再执行音频暴露；本次开机内的音频仍有效到重启）。", "ok")
+    return {"enabled": False, "removed_legacy": removed}
+
+
+# --------------------------------------------------------------------------- #
+# 实用工具：OpenCL 注册表修复（魔改 / 精简驱动让 OpenCL 被系统发现）
+# --------------------------------------------------------------------------- #
+def _driverstore_repository() -> Path:
+    return Path(os.environ.get("SystemRoot") or r"C://Windows") / "System32" / "DriverStore" / "FileRepository"
+
+
+def find_opencl_dlls() -> dict:
+    """在 DriverStore\\FileRepository 里找最新的 nvopencl64.dll / nvopencl32.dll。
+
+    与社区 fix_opencl.bat 同一思路（按修改时间取最新）；只进入以 nv 开头的驱动目录，
+    避免遍历整个 FileRepository 太慢。返回 {"dll64", "dll32", "found"}。
+    """
+    out = {"dll64": "", "dll32": "", "found": False}
+    root = _driverstore_repository()
+    if not root.is_dir():
+        return out
+    best: dict[str, tuple[float, str]] = {}
+    try:
+        tops = [d.path for d in os.scandir(root) if d.is_dir() and d.name.lower().startswith("nv")]
+    except OSError:
+        return out
+    for top in tops:
+        for dirpath, _dirs, files in os.walk(top):
+            for fn in files:
+                low = fn.lower()
+                if low not in ("nvopencl64.dll", "nvopencl32.dll"):
+                    continue
+                fp = os.path.join(dirpath, fn)
+                try:
+                    mt = os.path.getmtime(fp)
+                except OSError:
+                    continue
+                cur = best.get(low)
+                if cur is None or mt > cur[0]:
+                    best[low] = (mt, fp)
+    out["dll64"] = best.get("nvopencl64.dll", (0.0, ""))[1]
+    out["dll32"] = best.get("nvopencl32.dll", (0.0, ""))[1]
+    out["found"] = bool(out["dll64"])
+    return out
+
+
+def _opencl_value_exists(key_path: str, name: str) -> bool:
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as k:
+            winreg.QueryValueEx(k, name)
+            return True
+    except OSError:
+        return False
+
+
+def _set_reg_dword_create(key_path: str, name: str, value: int) -> None:
+    with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_SET_VALUE) as k:
+        winreg.SetValueEx(k, name, 0, winreg.REG_DWORD, int(value) & 0xFFFFFFFF)
+
+
+def opencl_status() -> dict:
+    """只读：最新 nvopencl64/32.dll 是否已登记到 Khronos\\OpenCL\\Vendors（64 位 / WOW6432Node）。"""
+    info = find_opencl_dlls()
+    info["registered64"] = bool(info["dll64"]) and _opencl_value_exists(OPENCL_KEY_64, info["dll64"])
+    info["registered32"] = bool(info["dll32"]) and _opencl_value_exists(OPENCL_KEY_32, info["dll32"])
+    info["ok"] = bool(info["dll64"] and info["registered64"])
+    return info
+
+
+def opencl_status_text() -> str:
+    info = opencl_status()
+    if not info["found"]:
+        return "未找到 nvopencl64.dll（需先装带 OpenCL 的 NVIDIA 驱动）"
+    if info["ok"]:
+        extra = "，32 位已登记" if info["registered32"] else ("，32 位未登记" if info["dll32"] else "")
+        return f"已登记（{Path(info['dll64']).parent.name}{extra}）"
+    return "未登记（Khronos\\OpenCL\\Vendors 里没有最新 nvopencl64.dll）"
+
+
+def repair_opencl(log=None) -> dict:
+    """把最新的 nvopencl64.dll（及同目录 nvopencl32.dll）登记到 Khronos OpenCL Vendors 注册表。
+
+    只写两条注册表值（数据 0 = 启用），不改任何文件、不装驱动；重启后生效。
+    """
+    require_admin()
+    info = find_opencl_dlls()
+    if not info["dll64"]:
+        raise RuntimeError(
+            "未在 DriverStore\\FileRepository 找到 nvopencl64.dll：请确认已安装带 OpenCL 组件的 NVIDIA 驱动。"
+        )
+    _set_reg_dword_create(OPENCL_KEY_64, info["dll64"], 0)
+    if not _opencl_value_exists(OPENCL_KEY_64, info["dll64"]):
+        raise RuntimeError("写入 64 位 OpenCL 注册表后回读失败。")
+    _log(log, f"已写入 64 位 OpenCL 注册表：HKLM\\{OPENCL_KEY_64} → {info['dll64']} = 0", "ok")
+    if info["dll32"]:
+        _set_reg_dword_create(OPENCL_KEY_32, info["dll32"], 0)
+        if not _opencl_value_exists(OPENCL_KEY_32, info["dll32"]):
+            raise RuntimeError("写入 32 位 OpenCL 注册表后回读失败。")
+        _log(log, f"已写入 32 位 OpenCL 注册表：HKLM\\{OPENCL_KEY_32} → {info['dll32']} = 0", "ok")
+    else:
+        _log(log, "未找到 nvopencl32.dll（只写 64 位）。", "info")
+    after = opencl_status()
+    if not after["ok"]:
+        raise RuntimeError("OpenCL 注册表写入后复核未通过。")
+    _log(log, "OpenCL 注册表修复完成：重启后 OpenCL 程序（GPU 计算 / 渲染软件等）应能识别 NVIDIA 显卡。", "ok")
+    return after
+
+
+# --------------------------------------------------------------------------- #
+# 实用工具：功耗上限（nvidia-smi -pl；与社区 220W 开关同源，平台无关）
+# --------------------------------------------------------------------------- #
+def _nvidia_smi_exe() -> str:
+    p = Path(os.environ.get("SystemRoot") or r"C://Windows") / "System32" / "nvidia-smi.exe"
+    return str(p) if p.is_file() else "nvidia-smi"
+
+
+def power_limit_status() -> dict:
+    """只读：nvidia-smi 查询每张卡的当前 / 默认 / 最大 / 最小功耗上限，以及开机任务是否存在。"""
+    rc, out = _run_capture(
+        [_nvidia_smi_exe(),
+         "--query-gpu=index,name,power.limit,power.default_limit,power.max_limit,power.min_limit",
+         "--format=csv,noheader,nounits"],
+        timeout=25,
+    )
+    gpus: list[dict] = []
+    for line in (out or "").splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 6:
+            continue
+        try:
+            gpus.append({
+                "index": int(parts[0]),
+                "name": parts[1],
+                "limit": float(parts[2]),
+                "default": float(parts[3]),
+                "max": float(parts[4]),
+                "min": float(parts[5]),
+            })
+        except ValueError:
+            continue
+    task = _get_task_info(POWER_LIMIT_TASK_NAME)
+    return {"ok": rc == 0 and bool(gpus), "gpus": gpus, "raw": (out or "").strip(), "task": task}
+
+
+def _nvidia_smi_set_limit(watts: float, gpu_index: int | None = None) -> None:
+    argv = [_nvidia_smi_exe()]
+    if gpu_index is not None:
+        argv += ["-i", str(gpu_index)]
+    argv += ["-pl", str(int(round(watts)))]
+    rc, out = _run_capture(argv, timeout=30)
+    if rc != 0:
+        raise RuntimeError(
+            f"nvidia-smi {' '.join(argv[1:])} 失败（退出码 {rc}）：{(out or '').strip()[:200]}"
+        )
+
+
+def power_limit_text() -> str:
+    st = power_limit_status()
+    if not st["ok"]:
+        return "未检测到 NVIDIA 显卡 / nvidia-smi 不可用"
+    parts = [
+        f"GPU{g['index']} {g['name']}：当前 {g['limit']:.0f}W / 默认 {g['default']:.0f}W / 最大 {g['max']:.0f}W"
+        for g in st["gpus"]
+    ]
+    task_on = st["task"].get("exists") is True
+    return "；".join(parts) + (" · 开机自动保持：已开启" if task_on else " · 开机自动保持：未开启")
+
+
+def install_power_limit_task(watts: int = POWER_LIMIT_WATTS, log=None) -> dict:
+    """注册开机任务 “40HX Power Limit 220W”：开机 +20 秒由 SYSTEM 跑 nvidia-smi -pl <watts>。"""
+    require_admin()
+    INSTALLER_AGENT_DIR.mkdir(parents=True, exist_ok=True)
+    runner = INSTALLER_AGENT_DIR / POWER_LIMIT_RUN_SCRIPT
+    shutil.copyfile(vendor_dir() / POWER_LIMIT_RUN_SCRIPT, runner)
+    rc, text = _run_ps1(
+        vendor_dir() / "power_limit_install.ps1",
+        ["-Action", "Install", "-Watts", str(int(watts)), "-TaskName", POWER_LIMIT_TASK_NAME,
+         "-Runner", str(runner), "-DelaySeconds", "20"],
+        timeout=90,
+    )
+    _emit_lines(text, log)
+    if rc != 0:
+        raise RuntimeError(f"注册功耗上限开机任务失败（退出码 {rc}）：{(text or '').strip()[:200]}")
+    info = _get_task_info(POWER_LIMIT_TASK_NAME)
+    if info.get("exists") is not True:
+        raise RuntimeError(f"功耗上限任务 “{POWER_LIMIT_TASK_NAME}” 写入后回读不存在。")
+    return info
+
+
+def remove_power_limit_task(log=None) -> bool:
+    """移除开机任务 “40HX Power Limit 220W”；不存在返回 False。"""
+    info = _get_task_info(POWER_LIMIT_TASK_NAME)
+    if info.get("exists") is not True:
+        return False
+    rc, text = _run_ps1(
+        vendor_dir() / "power_limit_install.ps1",
+        ["-Action", "Remove", "-TaskName", POWER_LIMIT_TASK_NAME],
+        timeout=60,
+    )
+    _emit_lines(text, log)
+    if rc != 0:
+        raise RuntimeError(f"移除功耗上限开机任务失败（退出码 {rc}）：{(text or '').strip()[:200]}")
+    if _get_task_info(POWER_LIMIT_TASK_NAME).get("exists") is True:
+        raise RuntimeError(f"功耗上限任务 “{POWER_LIMIT_TASK_NAME}” 移除后仍存在。")
+    return True
+
+
+def set_power_limit(watts: int = POWER_LIMIT_WATTS, persist: bool = True, log=None) -> dict:
+    """把显卡功耗上限设为 watts（默认 220W），并可选注册开机任务保持（重启后自动重新设置）。"""
+    require_admin()
+    st = power_limit_status()
+    if not st["ok"]:
+        raise RuntimeError("nvidia-smi 没有读到 NVIDIA 显卡（请确认驱动已装好）：" + (st.get("raw") or "")[:160])
+    watts = int(watts)
+    for g in st["gpus"]:
+        if watts > int(g["max"]):
+            raise RuntimeError(f"功耗上限 {watts}W 超过显卡允许的最大值 {int(g['max'])}W。")
+        if watts < int(g["min"]):
+            raise RuntimeError(f"功耗上限 {watts}W 低于显卡允许的最小值 {int(g['min'])}W。")
+    for g in st["gpus"]:
+        _nvidia_smi_set_limit(watts, g["index"])
+    after = power_limit_status()
+    for g in after["gpus"]:
+        if abs(g["limit"] - watts) > 0.5:
+            raise RuntimeError(f"GPU{g['index']} 功耗上限写入后回读为 {g['limit']:.0f}W，不是 {watts}W。")
+    _log(log, f"已把 {len(after['gpus'])} 张显卡的功耗上限设为 {watts}W（回读确认）。", "ok")
+    task_info: dict = {}
+    if persist:
+        task_info = install_power_limit_task(watts, log=log)
+        _log(log, f"已注册开机任务 “{POWER_LIMIT_TASK_NAME}”（开机 +20 秒自动重新设为 {watts}W）。", "ok")
+    return {"watts": watts, "gpus": after["gpus"], "task": task_info}
+
+
+def restore_power_limit(log=None) -> dict:
+    """把每张显卡功耗上限恢复为驱动默认值（nvidia-smi 的 power.default_limit），并移除开机任务。"""
+    require_admin()
+    st = power_limit_status()
+    if not st["ok"]:
+        raise RuntimeError("nvidia-smi 没有读到 NVIDIA 显卡（请确认驱动已装好）：" + (st.get("raw") or "")[:160])
+    for g in st["gpus"]:
+        _nvidia_smi_set_limit(int(round(g["default"])), g["index"])
+    after = power_limit_status()
+    for g in after["gpus"]:
+        if abs(g["limit"] - g["default"]) > 0.5:
+            raise RuntimeError(f"GPU{g['index']} 恢复默认功耗后回读为 {g['limit']:.0f}W（默认 {g['default']:.0f}W）。")
+    _log(log, "已把功耗上限恢复为驱动默认值：" + "、".join(f"GPU{g['index']} {g['limit']:.0f}W" for g in after["gpus"]), "ok")
+    removed = remove_power_limit_task(log=log)
+    if removed:
+        _log(log, f"已移除开机任务 “{POWER_LIMIT_TASK_NAME}”。", "ok")
+    return {"gpus": after["gpus"], "task_removed": removed}
+
+
 def _legacy_boot_entries() -> list[dict]:
     """旧版（v1.3.x）自建启动项：描述 40HX Display Unlock Test / 路径含 40HX-DIAG。"""
     raw = _bcd_firmware_raw()
@@ -5107,36 +5668,49 @@ def remove_legacy_efi_entries(log=None) -> int:
     return removed
 
 
-def deploy_efi(efi_path=None, log=None, sm_unlock: bool | None = None) -> str:
-    """部署 v3.2.1 FULL EFI 到双路径并注册 40HX Unlock 启动项。
+def deploy_efi(efi_path=None, log=None, sm_unlock: bool | None = None, audio_unlock: bool | None = None) -> str:
+    """按用户选择的功能刷入并部署 v3.2.1 FULL EFI 到双路径并注册 40HX Unlock 启动项。
 
-    sm_unlock=True（默认/沿用运行目录）→ 官方 FULL EFI + SM.CFG=1；
-    sm_unlock=False → 自编译 SM 可切换 FULL EFI + SM.CFG=0（保持 34 SM）。
+    audio_unlock=True → 自编译音频版 FULL EFI（SM 可切换 + 音频合并）+ AUDIO.CFG=1；
+    audio_unlock=False → sm_unlock=True 官方 FULL EFI + SM.CFG=1 / False 自编译 SM 可切换 FULL EFI + SM.CFG=0；
+    并写 AUDIO.CFG=0、清理旧版独立 “40HX HDA” 音频启动项。
+    sm_unlock=None 时沿用 ESP 现有 SM.CFG（读不到按运行目录模式）；audio_unlock=None 沿用运行目录 EFI。
     """
     require_admin()
-    mode = current_efi_mode(sm_unlock)
-    efi_kind = efi_kind_for_mode(mode)
+    if audio_unlock is None:
+        audio = runtime_efi_info().get("mode") == "custom_audio"
+    else:
+        audio = bool(audio_unlock)
+    if sm_unlock is None:
+        mode = current_efi_mode(_current_sm_choice_from_esp())
+    else:
+        mode = bool(sm_unlock)
+    efi_kind = efi_kind_for_mode(mode, audio)
     bundled_efi = bundled_efi_path(efi_kind)
     if bundled_efi is None:
-        raise RuntimeError(
-            ("内置 v3.2.1 FULL EFI" if mode else "内置自编译 v3.2.1 SM 可切换 EFI")
-            + " 缺失或 SHA256 校验失败，无法部署。"
-        )
+        label = "自编译音频版" if audio else ("官方" if mode else "自编译 SM 可切换")
+        raise RuntimeError(f"内置 {label} v3.2.1 FULL EFI 缺失或 SHA256 校验失败，无法部署。")
     exp = validate_efi_file(bundled_efi)
-    if mode and exp.get("custom_build"):
+    if audio:
+        if not exp.get("audio_capable"):
+            raise RuntimeError("内置自编译音频版 EFI 缺少音频策略标记，拒绝部署。")
+    elif mode and exp.get("custom_build"):
         raise RuntimeError("官方模式却解析到自编译 EFI，内置资产异常。")
-    if not mode and not exp.get("sm_toggle_capable"):
+    elif (not mode) and not exp.get("sm_toggle_capable"):
         raise RuntimeError("自编译 SM EFI 缺少 SM.CFG 策略标记，拒绝部署。")
     if efi_path and str(efi_path).strip():
         info = validate_efi_file(efi_path)
         if not info.get("official_full"):
             raise ValueError(
-                "只支持上游官方 v3.2.1 FULL EFI 或本工具内置的自编译 SM 可切换 EFI（两者均需 FULL 标记）。"
+                "只支持上游官方 v3.2.1 FULL EFI 或本工具内置的自编译 FULL EFI（音频版 / SM 可切换版）。"
             )
         if info["sha256"] != exp["sha256"]:
-            want = "官方 v3.2.1 FULL EFI" if mode else "自编译 SM 可切换 EFI"
-            raise ValueError(f"所选 EFI 与当前模式期望的 {want} 不一致；请使用内置 EFI 或在界面切换 SM 解锁选项。")
-    exe = install_runtime_copy(log=log, sm_unlock=mode)
+            want = ("自编译音频版 FULL EFI" if audio
+                    else ("官方 v3.2.1 FULL EFI" if mode else "自编译 SM 可切换 FULL EFI"))
+            raise ValueError(
+                f"所选 EFI 与当前选择期望的 {want} 不一致；请使用内置 EFI 或在界面切换 SM 解锁 / 音频选项。"
+            )
+    exe = install_runtime_copy(log=log, sm_unlock=mode, audio_unlock=audio)
     rc = -1
     last_err = ""
     for attempt in (1, 2, 3):
@@ -5153,12 +5727,17 @@ def deploy_efi(efi_path=None, log=None, sm_unlock: bool | None = None) -> str:
                     raise RuntimeError("未部署 \\EFI\\Boot\\bootx64.efi")
                 if hashlib.sha256(e_b.read_bytes()).hexdigest() != exp["sha256"]:
                     raise RuntimeError("ESP 上的 \\EFI\\Boot\\bootx64.efi 哈希与所选 v3.2.1 FULL EFI 不一致")
-                # 写入 SM.CFG（官方 EFI 忽略；自编译 EFI 读取：0=保持 34 SM）
+                # 写入 SM.CFG（1=开 +2 SM / 0=保持 34 SM）与 AUDIO.CFG（1=音频合并 / 0=关闭）
                 sm_blob = SM_CFG_ENABLE if mode else SM_CFG_DISABLE
                 p_sm = Path(f"{letter}:{ESP_SM_CFG}")
                 p_sm.write_bytes(sm_blob)
                 if p_sm.read_bytes() != sm_blob:
                     raise RuntimeError("写入 SM.CFG 后回读内容不一致")
+                a_blob = AUDIO_CFG_ENABLE if audio else AUDIO_CFG_DISABLE
+                p_au = Path(f"{letter}:{ESP_AUDIO_CFG}")
+                p_au.write_bytes(a_blob)
+                if p_au.read_bytes() != a_blob:
+                    raise RuntimeError("写入 AUDIO.CFG 后回读内容不一致")
                 rb = Path(f"{letter}:{ESP_REBAR_CFG}")
                 rb_raw = rb.read_bytes() if rb.is_file() else b""
                 if rb_raw != REBAR_CFG_DISABLE:
@@ -5184,15 +5763,24 @@ def deploy_efi(efi_path=None, log=None, sm_unlock: bool | None = None) -> str:
                 time.sleep(2)
     else:
         raise RuntimeError("部署 v3.2.1 FULL EFI / 启动项失败：" + last_err)
+    # 旧版独立音频启动项（40HX HDA → 40HXHDA.EFI）迁移清理：音频已并入自编译音频版 EFI
+    try:
+        remove_audio_boot_entries(log=log)
+    except Exception as exc:
+        _log(log, f"清理旧版独立音频启动项失败（可稍后运行“关闭音频输出”清理）：{exc}", "warn")
     be = unlock_boot_entry()
+    if audio:
+        efi_label = "自编译 v3.2.1 FULL EFI（SM 可切换 + 音频输出合并）"
+    elif mode:
+        efi_label = "官方 v3.2.1 FULL EFI"
+    else:
+        efi_label = "自编译 v3.2.1 FULL EFI（SM 解锁可切换）"
     _log(
         log,
-        (
-            f"官方 v3.2.1 FULL EFI 已部署到 {ESP_EFI_PATH} 与 \\EFI\\Boot\\bootx64.efi（哈希校验一致；SM.CFG=1 开启 SM 解锁；REBAR.CFG=0）；"
-            if mode else
-            f"自编译 v3.2.1 FULL EFI（SM 解锁可切换）已部署到 {ESP_EFI_PATH} 与 \\EFI\\Boot\\bootx64.efi（哈希校验一致；SM.CFG=0 保持 34 SM；REBAR.CFG=0）；"
-        )
-        + f"固件启动项 40HX Unlock 已注册（{be['guid']}）",
+        f"{efi_label} 已部署到 {ESP_EFI_PATH} 与 \\EFI\\Boot\\bootx64.efi（哈希校验一致；"
+        f"SM.CFG={'1 开启 SM 解锁' if mode else '0 保持 34 SM'}；"
+        f"AUDIO.CFG={'1 音频输出合并' if audio else '0 关闭音频'}；REBAR.CFG=0）；"
+        f"固件启动项 40HX Unlock 已注册（{be['guid']}）",
         "ok",
     )
     return ESP_EFI_PATH
@@ -5212,6 +5800,11 @@ def boot_status(log=None) -> str:
             lines.append(f"40HX Unlock：已注册 {be['guid']}  path={be['path'] or '?'}  第一启动项={'是' if first else '否'}")
         else:
             lines.append("40HX Unlock：未注册（请运行“部署 EFI / 启动项”）")
+        try:
+            audio_txt = audio_output_status()
+        except Exception as exc:
+            audio_txt = f"无法读取（{exc}）"
+        lines.append("音频输出（HDA 暴露）：" + audio_txt)
         if order:
             lines.append("固件显示顺序：" + " → ".join(order[:6]))
         legacy = _legacy_boot_entries()
@@ -5229,6 +5822,11 @@ def arm_oneshot(log=None, efi_path: str = None, desc: str = None) -> str:
     if not be["present"]:
         deploy_efi(None, log=log)
         be = unlock_boot_entry()
+    try:
+        remove_audio_boot_entries(log=log)
+    except Exception as exc:
+        _log(log, f"清理旧版独立音频启动项失败：{exc}", "warn")
+    be = unlock_boot_entry()
     order = boot_display_order()
     if be["present"] and (not order or order[0].lower() != be["guid"].lower()):
         if set_boot_entry_first(be["guid"]):
@@ -6124,8 +6722,11 @@ def _verify_target(route: str, env: dict | None = None) -> dict | None:
 
 
 def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
-               do_check: bool | None = None) -> dict:
-    """综合校验（只读）：返回三级结果（pass / warn / fail）与条目清单。"""
+               do_check: bool | None = None, audio_unlock: bool | None = None) -> dict:
+    """综合校验（只读）：返回三级结果（pass / warn / fail）与条目清单。
+
+    audio_unlock=None 时自动判断（音频链在第一启动项 → 按启用音频校验）；True/False 则按一键流程的勾选校验。
+    """
     route = (route or "auto").lower()
     if route not in ("a", "b"):
         route = _detect_route().lower()
@@ -6136,23 +6737,25 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
 
     # 1) 内置资产 / 运行副本
     missing_assets = [m["file"] for m in (BUNDLED_INSTALLERS["v321"], BUNDLED_CHECK, BUNDLED_UNINSTALLER,
-                                          BUNDLED_EFIS["v321"], BUNDLED_EFIS["v321_sm"], BUNDLED_V19)
+                                          BUNDLED_EFIS["v321"], BUNDLED_EFIS["v321_sm"], BUNDLED_EFIS["v321_audio"],
+                                          BUNDLED_V19)
                       if _verify_bundled(m) is None]
     exp_efi = bundled_efi_path("v321")
     exp_efi_sm = bundled_efi_path("v321_sm")
+    exp_efi_audio = bundled_efi_path("v321_audio")
     if missing_assets:
         items.append(_vitem("pkg_core", "内置文件完整性", "fail",
                             "以下内置文件缺失或 SHA256 不符：" + "、".join(missing_assets),
                             "请重新获取完整的本工具程序（不要在压缩包里直接运行，确认杀毒软件未隔离文件）。"))
     else:
         items.append(_vitem("pkg_core", "内置文件完整性", "ok",
-                            "v3.2.1 安装器 / 检查器 / 卸载器 / FULL EFI（官方 + 自编译 SM 可切换）/ V19 哈希全部匹配"))
+                            "v3.2.1 安装器 / 检查器 / 卸载器 / FULL EFI（官方 + 自编译 SM 可切换 + 自编译音频版）/ V19 哈希全部匹配"))
     rt_inst = OC_INSTALL_DIR / "bin" / "40HXInstaller.exe"
     if rt_inst.is_file():
         rt_bad = []
         rt_efi = runtime_efi_info()
-        if rt_efi.get("mode") not in ("official", "custom"):
-            rt_bad.append("data/files/40HXUNLK.EFI 哈希既不是官方也不是自编译 SM 版本")
+        if rt_efi.get("mode") not in ("official", "custom", "custom_audio"):
+            rt_bad.append("data/files/40HXUNLK.EFI 哈希既不是官方 / 自编译 SM / 自编译音频版本")
         for meta, rel in ((BUNDLED_INSTALLERS["v321"], "bin/40HXInstaller.exe"),
                           (BUNDLED_CHECK, "bin/40HXCheck.exe"),
                           (BUNDLED_UNINSTALLER, "bin/40HXUninstaller.exe"),
@@ -6166,10 +6769,10 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
             items.append(_vitem("runtime_copy", "固定运行目录", "fail", "；".join(rt_bad),
                                 "运行“一键安装 / 修复”重建固定运行目录。"))
         else:
+            rt_mode_txt = {"custom": "自编译 SM 可切换", "custom_audio": "自编译音频版（SM 可切换 + 音频合并）",
+                           "official": "官方 v3.2.1"}.get(rt_efi.get("mode"), rt_efi.get("mode") or "?")
             items.append(_vitem("runtime_copy", "固定运行目录", "ok",
-                                f"{OC_INSTALL_DIR} 完整（不依赖本工具所在位置；EFI："
-                                + ("自编译 SM 可切换" if rt_efi.get("mode") == "custom" else "官方 v3.2.1")
-                                + "）"))
+                                f"{OC_INSTALL_DIR} 完整（不依赖本工具所在位置；EFI：{rt_mode_txt}）"))
     else:
         items.append(_vitem("runtime_copy", "固定运行目录", "warn",
                             f"尚未建立 {OC_INSTALL_DIR}", "运行“一键安装 / 修复”可建立固定运行目录。"))
@@ -6192,6 +6795,11 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
     sm_off_expected = False
     sm_cfg_state = "missing"
     deployed_efi_mode = ""
+    audio_cfg_raw = None
+    audio_cfg_state = "missing"
+    audio_log_raw = None
+    audio_log_mtime = 0.0
+    audio_expected = False
     if esp_letter:
         items.append(_vitem("esp", "EFI 系统分区", "ok", f"已挂载到 {esp_letter}: 并读取"))
         try:
@@ -6203,12 +6811,15 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                 sha_b = hashlib.sha256(e_b.read_bytes()).hexdigest() if e_b.is_file() else ""
                 exp_sha_off = validate_efi_file(exp_efi)["sha256"] if exp_efi else ""
                 exp_sha_custom = validate_efi_file(exp_efi_sm)["sha256"] if exp_efi_sm else ""
-                if sha_a and exp_sha_custom and sha_a == exp_sha_custom:
+                exp_sha_audio = validate_efi_file(exp_efi_audio)["sha256"] if exp_efi_audio else ""
+                if sha_a and exp_sha_audio and sha_a == exp_sha_audio:
+                    exp_sha, deployed_efi_mode = exp_sha_audio, "custom_audio"
+                elif sha_a and exp_sha_custom and sha_a == exp_sha_custom:
                     exp_sha, deployed_efi_mode = exp_sha_custom, "custom"
                 elif sha_a and exp_sha_off and sha_a == exp_sha_off:
                     exp_sha, deployed_efi_mode = exp_sha_off, "official"
                 else:
-                    exp_sha = exp_sha_off or exp_sha_custom
+                    exp_sha = exp_sha_off or exp_sha_custom or exp_sha_audio
                 sm_p = Path(f"{letter}:{ESP_SM_CFG}")
                 sm_raw = sm_p.read_bytes() if sm_p.is_file() else None
                 sm_cfg_state = parse_sm_cfg(sm_raw)
@@ -6219,7 +6830,7 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                 if not sha_b:
                     esp_issues.append("缺少 \\EFI\\Boot\\bootx64.efi")
                 if exp_sha and not deployed_efi_mode:
-                    esp_issues.append(f"{ESP_EFI_PATH} 哈希不符（{sha_a[:12]}…，既不是官方也不是自编译 SM 版本）")
+                    esp_issues.append(f"{ESP_EFI_PATH} 哈希不符（{sha_a[:12]}…，既不是官方 / 自编译 SM / 自编译音频版本）")
                 if deployed_efi_mode and exp_sha:
                     if sha_a and sha_a != exp_sha:
                         esp_issues.append(f"{ESP_EFI_PATH} 哈希不符（{sha_a[:12]}…）")
@@ -6229,11 +6840,26 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                     items.append(_vitem("efi_deployed", "解锁 EFI 部署", "fail", "；".join(esp_issues),
                                         "运行“一键安装 / 修复”或“部署 EFI / 启动项”重装对应 v3.2.1 FULL EFI。"))
                 elif exp_sha:
-                    efi_desc = ("自编译 v3.2.1 FULL EFI（SM 解锁可切换）" if deployed_efi_mode == "custom"
-                                else "上游官方 v3.2.1 FULL EFI")
+                    efi_desc = {
+                        "custom_audio": "自编译 v3.2.1 FULL EFI（SM 可切换 + 音频输出合并）",
+                        "custom": "自编译 v3.2.1 FULL EFI（SM 解锁可切换）",
+                        "official": "上游官方 v3.2.1 FULL EFI",
+                    }.get(deployed_efi_mode, "v3.2.1 FULL EFI")
                     items.append(_vitem("efi_deployed", "解锁 EFI 部署", "ok",
                                         f"双路径均已部署且哈希一致（{exp_sha[:12]}…，{efi_desc}）"))
-                if deployed_efi_mode == "custom":
+                if deployed_efi_mode == "custom_audio":
+                    if sm_cfg_state == "enabled":
+                        items.append(_vitem("cfg_sm", "SM 解锁策略 (SM.CFG)", "ok",
+                                            "CMP40HX_SM_UNLOCK_V1=1（自编译音频版 EFI：+2 SM 解锁开启，健康卡 36 SM / 2304 CUDA）"))
+                    elif sm_cfg_state == "disabled":
+                        items.append(_vitem("cfg_sm", "SM 解锁策略 (SM.CFG)", "ok",
+                                            "CMP40HX_SM_UNLOCK_V1=0（自编译音频版 EFI：跳过 +2 SM 解锁，保持 34 SM / 2176 CUDA）"))
+                    else:
+                        cur = re.sub(r"\s+", " ", decode_bytes(sm_raw)).strip() if sm_raw else "（缺失）"
+                        items.append(_vitem("cfg_sm", "SM 解锁策略 (SM.CFG)", "warn",
+                                            f"已部署自编译音频版 EFI，但 SM.CFG 异常：{cur}（按默认开启 +2 SM 处理）",
+                                            "运行“一键安装 / 修复”会按所选 SM 选项写回 SM.CFG。"))
+                elif deployed_efi_mode == "custom":
                     if sm_cfg_state == "disabled":
                         items.append(_vitem("cfg_sm", "SM 解锁策略 (SM.CFG)", "ok",
                                             "CMP40HX_SM_UNLOCK_V1=0（自编译 EFI：跳过 +2 SM 解锁，保持 34 SM / 2176 CUDA）"))
@@ -6265,6 +6891,13 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                 disp_raw = disp_p.read_bytes() if disp_p.is_file() else None
                 # 必须在挂载上下文内读取 EFI 日志：退出 with 后临时挂载会卸载，之后再读会误判为“没有日志”。
                 efi_log_info = _latest_efi_log(letter)
+                a_cfg_p = Path(f"{letter}:{ESP_AUDIO_CFG}")
+                audio_cfg_raw = a_cfg_p.read_bytes() if a_cfg_p.is_file() else None
+                audio_cfg_state = parse_audio_cfg(audio_cfg_raw)
+                a_log_p = Path(f"{letter}:{AUDIO_LOG_ESP}")
+                if a_log_p.is_file():
+                    audio_log_raw = a_log_p.read_bytes()
+                    audio_log_mtime = a_log_p.stat().st_mtime
             exp_dev_raw = DEVID_CFG_ENABLE if route == "A" else DEVID_CFG_DISABLE
             if d_raw == exp_dev_raw:
                 items.append(_vitem("cfg_devid", "DEVID 切换策略 (DEVID.CFG)", "ok",
@@ -6307,6 +6940,43 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                                 "请重新运行校验；仍失败请挂载 ESP 检查文件系统。"))
         be = unlock_boot_entry()
         order = boot_display_order()
+        a_st = audio_boot_state()
+        legacy_audio = list(a_st.get("slots") or [])
+        audio_expected = (audio_unlock is True) or (
+            audio_unlock is None and (audio_cfg_state == "enabled" or bool(a_st.get("first")))
+        )
+        audio_issues = []
+        if audio_expected:
+            if deployed_efi_mode != "custom_audio":
+                cur_efi = {"custom": "自编译 SM 可切换版", "official": "官方版"}.get(deployed_efi_mode, "未知/缺失")
+                audio_issues.append("音频输出需要自编译音频版 FULL EFI（当前部署：" + cur_efi + "）")
+            if audio_cfg_state != "enabled":
+                cur_a = re.sub(r"\s+", " ", decode_bytes(audio_cfg_raw)).strip() if audio_cfg_raw else "（缺失）"
+                audio_issues.append("AUDIO.CFG 期望 CMP40HX_AUDIO_V1=1，实际：" + cur_a)
+            if legacy_audio:
+                audio_issues.append("仍存在旧版独立音频启动项 “40HX HDA”（" + ", ".join(f"Boot{x:04X}" for x in legacy_audio[:2]) + "）")
+            if audio_issues:
+                items.append(_vitem("cfg_audio", "音频输出策略 (AUDIO.CFG)", "fail", "；".join(audio_issues),
+                                    "运行“一键安装 / 修复”（勾选“解锁音频输出”）或点“启用音频输出”：会改刷自编译音频版 FULL EFI、写 AUDIO.CFG=1 并清理旧版 “40HX HDA” 启动项。"))
+            else:
+                items.append(_vitem("cfg_audio", "音频输出策略 (AUDIO.CFG)", "ok",
+                                    "AUDIO.CFG=CMP40HX_AUDIO_V1=1；已部署自编译音频版 FULL EFI（SM 可切换 + 音频合并；开机在 “40HX Unlock” 内完成音频暴露与资源分配）"))
+        elif legacy_audio:
+            items.append(_vitem("cfg_audio", "音频输出策略 (AUDIO.CFG)", "fail",
+                                "未启用音频输出，但仍有旧版 “40HX HDA” 独立音频启动项（" + ", ".join(f"Boot{x:04X}" for x in legacy_audio[:2]) + "）",
+                                "运行“一键安装 / 修复”（不勾选音频）或点“关闭音频输出”清理旧启动项并刷回普通 EFI。"))
+        elif deployed_efi_mode == "custom_audio" and audio_cfg_state == "enabled":
+            items.append(_vitem("cfg_audio", "音频输出策略 (AUDIO.CFG)", "fail",
+                                "AUDIO.CFG=1，但当前未启用音频输出（可能上次取消勾选后没有重新执行）",
+                                "重新运行“一键安装 / 修复”（不勾选“解锁音频输出”）或点“关闭音频输出”写回 AUDIO.CFG=0。"))
+        elif deployed_efi_mode == "custom_audio":
+            items.append(_vitem("cfg_audio", "音频输出策略 (AUDIO.CFG)", "ok",
+                                "音频输出未启用（AUDIO.CFG=" + ("CMP40HX_AUDIO_V1=0" if audio_cfg_state == "disabled" else "缺失，默认关闭") + "；音频版 EFI 会跳过音频步骤）"))
+        elif audio_cfg_state == "enabled":
+            cur_efi = {"official": "官方版", "custom": "自编译 SM 版"}.get(deployed_efi_mode, "未知版本")
+            items.append(_vitem("cfg_audio", "音频输出策略 (AUDIO.CFG)", "fail",
+                                "AUDIO.CFG=1，但 ESP 上的 EFI 不支持音频输出（当前为" + cur_efi + "）",
+                                "运行“一键安装 / 修复”（勾选“解锁音频输出”）或点“启用音频输出”刷入自编译音频版 FULL EFI。"))
         if be["present"]:
             b_issues = []
             if be["path"] and not re.fullmatch(r"\\EFI\\40HX\\40HXUNLK\.EFI", be["path"], re.IGNORECASE):
@@ -6318,9 +6988,12 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                 items.append(_vitem("boot_entry", "固件启动项", "ok",
                                     f"40HX Unlock 已注册且为第一启动项（{be['guid']}）"))
             elif not b_issues:
+                hint_txt = ("当前第一启动项是旧版独立音频链；请重新运行“一键安装 / 修复”或点“关闭音频输出”迁移清理。"
+                            if a_st.get("first") else
+                            f"运行“部署 EFI / 启动项”会自动置顶；或手动：bcdedit /set {{fwbootmgr}} displayorder {be['guid']} /addfirst")
                 items.append(_vitem("boot_entry", "固件启动项", "fail",
                                     f"40HX Unlock 已注册，但不是第一启动项（当前第一：{order[0] if order else '未知'}）",
-                                    f"运行“部署 EFI / 启动项”会自动置顶；或手动：bcdedit /set {{fwbootmgr}} displayorder {be['guid']} /addfirst"))
+                                    hint_txt))
             else:
                 items.append(_vitem("boot_entry", "固件启动项", "fail", "；".join(b_issues),
                                     "运行“部署 EFI / 启动项”重写。"))
@@ -6436,6 +7109,31 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
                 else:
                     items.append(_vitem("efi_log", "EFI 运行日志", "fail", log_text + "；" + "；".join(l_issues),
                                         "确认已重启并走 40HX Unlock 启动、ESP 已部署 v3.2.1 FULL EFI 且 DISPLAY.CFG 生效；仍失败请重新运行“一键安装 / 修复”。"))
+
+    if audio_expected:
+        if pre_reboot:
+            items.append(_vitem("audio_result", "音频输出（HDA 暴露）", "skip",
+                                "重启前预检不检查（重启后首次开机生效，重启后自动校验）"))
+        elif audio_log_raw is None:
+            items.append(_vitem("audio_result", "音频输出（HDA 暴露）", "fail",
+                                "ESP 上没有音频日志 HDAEXP.TXT（本次开机没有经过音频版 EFI，或音频步骤没运行）",
+                                "确认已重新运行“一键安装 / 修复”（勾选“解锁音频输出”）并重启；仍失败请查看 \\EFI\\40HX\\HDAEXP.TXT。"))
+        else:
+            parsed_a = parse_audio_log_result(audio_log_raw.decode("utf-8", errors="replace"))
+            res_code = parsed_a.get("result") or "（无结果行）"
+            fresh_a = (not boot_t) or (audio_log_mtime >= boot_t - 120)
+            a_detail = (f"HDAEXP.TXT @ {time.strftime('%m-%d %H:%M:%S', time.localtime(audio_log_mtime))}；结果 {res_code}"
+                        + (f"；{parsed_a['summary']}" if parsed_a.get("summary") else ""))
+            if not fresh_a:
+                items.append(_vitem("audio_result", "音频输出（HDA 暴露）", "fail",
+                                    a_detail + "；日志早于本次开机（本次开机没有走音频版 EFI）",
+                                    "重启后生效；若重启后仍无日志，确认 ESP 上部署的是自编译音频版 FULL EFI 且 AUDIO.CFG=1、“40HX Unlock” 为第一启动项。"))
+            elif res_code == "EXPOSED_AND_ASSIGNED":
+                items.append(_vitem("audio_result", "音频输出（HDA 暴露）", "ok",
+                                    a_detail + "（10DE:10F9 音频设备已暴露并分配资源，Windows 应出现 NVIDIA High Definition Audio）"))
+            else:
+                items.append(_vitem("audio_result", "音频输出（HDA 暴露）", "fail", a_detail,
+                                    "音频步骤本次未成功（只影响当次开机，易失已恢复）：确认 ESP 上是自编译音频版 FULL EFI 且 AUDIO.CFG=1 后重启重试；仍失败请把 HDAEXP.TXT 发给作者。"))
 
     # 3) 设备 / 驱动 / 注册表 / 显示键
     expect_ids = ("1f07", "1f06") if route == "A" else ("1f0b",)
@@ -6657,6 +7355,11 @@ def verify_all(route: str | None = None, pre_reboot: bool = False, log=None,
         "cfg_state": sm_cfg_state,
         "deployed_efi": deployed_efi_mode,
         "expected_off": bool(sm_off_expected),
+    }
+    checks["audio"] = {
+        "cfg_state": audio_cfg_state,
+        "expected": bool(audio_expected),
+        "deployed_audio_efi": deployed_efi_mode == "custom_audio",
     }
     fails = [x for x in items if x["level"] == "fail"]
     warns = [x for x in items if x["level"] == "warn"]
@@ -7917,6 +8620,7 @@ ONE_CLICK_DEFAULTS = {
     "pcie_mode": "gen3",      # gen3（默认）| gen2（仅 Gen2：-gen2-only，移除 RMPcieLinkSpeed=0x5）
     "display_gsp": False,     # True：V19 启用 GSP（-display-enable-swap-gsp，仅 1F07/1F06）
     "display_dpplus": False,  # True：J1 DP++（被动 DP→HDMI 转接线：-display-enable-dpplus[-gsp]）
+    "audio_unlock": False,    # True：解锁音频输出（刷入自编译音频版 FULL EFI + AUDIO.CFG=1；每次开机在解锁 EFI 内写一次易失寄存器，需重启生效）
     "vbios_dump": "",         # 可选：原始 VBIOS 文件（原 ROM / 整卡 dump），自动生成 V19
     "sm_unlock": True,        # True：官方 EFI，+2 SM 解锁开启（36 SM）；False：自编译 EFI + SM.CFG=0，保持 34 SM
     "clean_driver": True,     # 方案 A 装官方驱动前：若仅单张 NVIDIA 显卡，清理旧驱动残留（pnputil）
@@ -7940,6 +8644,7 @@ def _norm_opts(opts: dict | None = None) -> dict:
     out["pcie_mode"] = "gen2" if pm in ("gen2", "gen2-only", "2", "g2") else "gen3"
     out["display_gsp"] = bool(out.get("display_gsp", False))
     out["display_dpplus"] = bool(out.get("display_dpplus", False))
+    out["audio_unlock"] = bool(out.get("audio_unlock", False))
     out["vbios_dump"] = str(out.get("vbios_dump") or "").strip()
     out["sm_unlock"] = bool(out.get("sm_unlock", True))
     out["clean_driver"] = bool(out.get("clean_driver", True))
@@ -7954,8 +8659,10 @@ def oneclick_plan_commands(opts: dict | None = None) -> list[str]:
     """返回一键流程将调用/写入的步骤命令（供 dry-run 展示，不含实际执行）。"""
     o = _norm_opts(opts)
     sm_on = bool(o["sm_unlock"])
+    audio_on = bool(o["audio_unlock"])
+    efi_kind = efi_kind_for_mode(sm_on, audio_on)
     efi_path = _official_path_text("data/files/40HXUNLK.EFI")
-    exe = _official_path_text("bin/40HXInstaller.exe") + ("" if sm_on else f' -efi "{efi_path}"')
+    exe = _official_path_text("bin/40HXInstaller.exe") + ("" if efi_kind == "v321" else f' -efi "{efi_path}"')
     v19 = _official_path_text("data/v19/cmp40hx_v19.bin")
     route = o["route"]
     gen2 = o["pcie_mode"] == "gen2"
@@ -7978,11 +8685,17 @@ def oneclick_plan_commands(opts: dict | None = None) -> list[str]:
         disp_a = f"{exe} -display-enable-swap \"{v19}\" -silent   # V19 + 16 显示键 + 备份 + DISPLAY.CFG（GSP 关）{v19_src}"
     else:
         disp_a = f"{exe} -display-enable \"{v19}\" -silent   # V19 + 16 显示键 + 备份 CMP40HXDisplayBackupV1 + DISPLAY.CFG=V1=1（GSP 关）{v19_src}"
-    efi_comment = (
-        f"部署官方 v3.2.1 FULL EFI（40HXUNLK.EFI + bootx64.efi）+ SM.CFG=1（开启 +2 SM）并注册 40HX Unlock"
-        if sm_on else
-        f"部署自编译 v3.2.1 FULL EFI（SM 解锁可切换：-efi \"{efi_path}\"）+ SM.CFG=0（保持 34 SM）并注册 40HX Unlock"
-    )
+    if audio_on:
+        efi_comment = (
+            f"部署自编译音频版 v3.2.1 FULL EFI（SM 可切换 + 音频合并：-efi \"{efi_path}\"）+ "
+            f"SM.CFG={1 if sm_on else 0} + AUDIO.CFG=1（音频输出）并注册 40HX Unlock"
+        )
+    elif sm_on:
+        efi_comment = "部署官方 v3.2.1 FULL EFI（40HXUNLK.EFI + bootx64.efi）+ SM.CFG=1（开启 +2 SM）并注册 40HX Unlock"
+    else:
+        efi_comment = (
+            f"部署自编译 v3.2.1 FULL EFI（SM 解锁可切换：-efi \"{efi_path}\"）+ SM.CFG=0（保持 34 SM）并注册 40HX Unlock"
+        )
     cmds = [
         f"{exe} -y -silent -lang zh            # {efi_comment}",
         pcie_cmd,
@@ -8011,7 +8724,8 @@ def oneclick_plan_commands(opts: dict | None = None) -> list[str]:
         (("任务：40HX PCIe Gen3 Bring-up（-gen2-only -silent + 自动重试包装，目标仅 Gen2）· 40HX OneClick Resume（登录后 25 秒续跑）")
          if gen2 else
          "任务：40HX PCIe Gen3 Bring-up（-gen3 -silent + 自动重试包装）· 40HX RMPcieLinkSpeed Guard · 40HX OneClick Resume（登录后 25 秒续跑）"),
-        "bcdedit /set {fwbootmgr} displayorder <40HX Unlock GUID> /addfirst",
+        ("bcdedit /set {fwbootmgr} displayorder <40HX Unlock GUID> /addfirst"
+         + ("（音频输出已并入该 EFI；同时清理旧版 “40HX HDA” 独立启动项）" if audio_on else "")),
         f"{exe} -display-status",
         "校验：verify_all（预检 + 重启后完整校验）；失败自动回滚",
     ])
@@ -8024,17 +8738,30 @@ def oneclick_plan(opts: dict | None = None) -> list[str]:
     route = o["route"]
     gen2 = o["pcie_mode"] == "gen2"
     sm_on = bool(o["sm_unlock"])
-    efi_plan = (
-        "部署上游官方 v3.2.1 FULL EFI（算力/RT/Gen3 + ASUS 显示解锁 + +2 SM）到 \\EFI\\40HX\\40HXUNLK.EFI 与 \\EFI\\Boot\\bootx64.efi，"
-        "写 SM.CFG=1，注册 “40HX Unlock” 启动项并设为第一启动项"
-        if sm_on else
-        "部署自编译 v3.2.1 FULL EFI（基于上游源码，仅新增 SM.CFG 运行时开关；非上游官方发布）到 \\EFI\\40HX\\40HXUNLK.EFI 与 "
-        "\\EFI\\Boot\\bootx64.efi，写 SM.CFG=0（跳过 TPC 解锁，保持 34 SM / 2176 CUDA；DEVID 自动 → 1F06 RTX 2060 SUPER），"
-        "注册 “40HX Unlock” 启动项并设为第一启动项"
-    )
+    audio_on = bool(o["audio_unlock"])
+    if audio_on:
+        efi_plan = (
+            "部署自编译音频版 v3.2.1 FULL EFI（基于上游源码：SM 解锁可切换 + 音频输出合并；非上游官方发布）到 "
+            "\\EFI\\40HX\\40HXUNLK.EFI 与 \\EFI\\Boot\\bootx64.efi，写 SM.CFG=" + ("1" if sm_on else "0")
+            + "、AUDIO.CFG=1（每次开机在解锁 EFI 内完成音频暴露与资源分配），清理旧版 “40HX HDA” 独立启动项，"
+            "注册 “40HX Unlock” 启动项并设为第一启动项"
+        )
+    elif sm_on:
+        efi_plan = (
+            "部署上游官方 v3.2.1 FULL EFI（算力/RT/Gen3 + ASUS 显示解锁 + +2 SM）到 \\EFI\\40HX\\40HXUNLK.EFI 与 \\EFI\\Boot\\bootx64.efi，"
+            "写 SM.CFG=1，注册 “40HX Unlock” 启动项并设为第一启动项"
+        )
+    else:
+        efi_plan = (
+            "部署自编译 v3.2.1 FULL EFI（基于上游源码，仅新增 SM.CFG 运行时开关；非上游官方发布）到 \\EFI\\40HX\\40HXUNLK.EFI 与 "
+            "\\EFI\\Boot\\bootx64.efi，写 SM.CFG=0（跳过 TPC 解锁，保持 34 SM / 2176 CUDA；DEVID 自动 → 1F06 RTX 2060 SUPER），"
+            "注册 “40HX Unlock” 启动项并设为第一启动项"
+        )
     plan = [
         "备份电源设置快照（.pow + /q + 睡眠/ASPM/快速启动/休眠原值）；失败自动回滚（EFI/注册表/任务/电源，不恢复显卡驱动）",
-        f"复制 v3.2.1 运行文件到 {OC_INSTALL_DIR}（之后可删除或移动本工具；EFI：{'官方原版' if sm_on else '自编译 SM 可切换版'}）",
+        f"复制 v3.2.1 运行文件到 {OC_INSTALL_DIR}（之后可删除或移动本工具；EFI："
+        + ("官方原版" if (sm_on and not audio_on) else
+           ("自编译音频版（SM 可切换 + 音频合并）" if audio_on else "自编译 SM 可切换版")) + "）",
         efi_plan,
         (
             "写入 REBAR.CFG=0（实验性 ReBAR 关闭），移除 RMPcieLinkSpeed=0x5，注册“仅 Gen2”登录任务（-gen2-only -silent + 常驻自动重试：前 20 分钟每 ~5 秒、之后每 3 分钟兜底）"
@@ -8063,6 +8790,12 @@ def oneclick_plan(opts: dict | None = None) -> list[str]:
         ("-display-enable-dpplus-gsp" if disp_gsp_eff else "-display-enable-dpplus") if disp_dpplus
         else ("-display-enable-swap-gsp" if disp_gsp_eff else "-display-enable-swap")
     )
+    if audio_on:
+        plan.append(
+            "音频输出（HDA 暴露，实验性）：已合并进自编译音频版 FULL EFI（AUDIO.CFG=1，无需独立启动项）；每次开机在 "
+            "“40HX Unlock” 内：复核门槛 → 写一次易失寄存器 0x8A15C=0x4000000F → 完成解锁 → 给 10DE:10F9 音频设备分配资源 "
+            "→ 启动 Windows（不改 VBIOS / 熔丝）"
+        )
     if route == "A":
         plan += [
             "启用 DEVID 自动切换（DEVID.CFG=1：36 SM→RTX 2070 / 34 SM→RTX 2060 SUPER）",
@@ -8214,6 +8947,7 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
         "driver_exe": o.get("driver_exe") or "", "stripe_fix": bool(o["stripe_fix"]),
         "pcie_mode": o["pcie_mode"], "display_gsp": bool(o["display_gsp"]),
         "display_dpplus": bool(o["display_dpplus"]),
+        "audio_unlock": bool(o["audio_unlock"]),
         "vbios_dump": o.get("vbios_dump") or "",
         "sm_unlock": bool(o["sm_unlock"]), "clean_driver": bool(o["clean_driver"]),
         "install_log": str(install_log_path() or ""),
@@ -8224,7 +8958,7 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
     display_changed = False
     try:
         state_save(state)
-        exe = install_runtime_copy(log=log, sm_unlock=o["sm_unlock"])
+        exe = install_runtime_copy(log=log, sm_unlock=o["sm_unlock"], audio_unlock=o["audio_unlock"])
         snap = snapshot_power(log=log)
         device_snapshot = {
             "key_index": key["index"] if key else None,
@@ -8241,7 +8975,7 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
         state_save(state)
 
         # 1) 部署 v3.2.1 FULL EFI（官方 v3.2.1 或自编译 SM 可切换版，并写 SM.CFG）+ 40HX Unlock 启动项
-        deploy_efi(None, log=log, sm_unlock=o["sm_unlock"])
+        deploy_efi(None, log=log, sm_unlock=o["sm_unlock"], audio_unlock=o["audio_unlock"])
 
         # 2) PCIe：Gen3（默认 -gen3-enable + RMPcieLinkSpeed=0x5）或仅 Gen2（-gen2-enable + 移除 0x5）
         gen2 = o["pcie_mode"] == "gen2"
@@ -8366,8 +9100,13 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
         be = unlock_boot_entry()
         if not be["present"]:
             raise RuntimeError("写入后找不到 “40HX Unlock” 固件启动项。")
+        if o["audio_unlock"]:
+            _log(log, "音频输出：已并入自编译音频版 FULL EFI（AUDIO.CFG=1；开机在 “40HX Unlock” 内完成音频暴露与资源分配，无需独立启动项）。", "ok")
+        else:
+            _log(log, "音频输出未启用（AUDIO.CFG=0）。")
         order = boot_display_order()
-        if not order or order[0].lower() != be["guid"].lower():
+        u_first = bool(order) and order[0].lower() == be["guid"].lower()
+        if not u_first:
             if not set_boot_entry_first(be["guid"]):
                 raise RuntimeError(
                     "无法把 “40HX Unlock” 设为第一固件启动项（可能被 BIOS / 安全策略锁定）。"
@@ -8378,7 +9117,8 @@ def _oneclick_inner(o: dict, env: dict, log=None) -> dict:
             _log(log, "40HX Unlock 已是第一固件启动项。")
 
         # 7) 重启前预检
-        pre = verify_all(route=route, pre_reboot=True, log=log, do_check=False)
+        pre = verify_all(route=route, pre_reboot=True, log=log, do_check=False,
+                         audio_unlock=bool(o["audio_unlock"]))
         warn_fails = [x for x in pre["failures"]]
         if warn_fails:
             detail = "；".join(f"{x['title']}：{x['detail']}" for x in warn_fails[:4])
@@ -8498,6 +9238,22 @@ def _auto_rollback(state: dict, log=None) -> dict:
             _set_reg_dword(POWER_KEY, "HiberbootEnabled", int(hb))
     except Exception as exc:
         errors.append(f"还原 HiberbootEnabled 失败：{exc}")
+    try:
+        if audio_boot_state().get("slots"):
+            remove_audio_boot_entries(log=None)
+            notes.append("已移除旧版独立音频启动项")
+        with _esp_mounted(None) as letter:
+            p_a = Path(f"{letter}:{ESP_AUDIO_CFG}")
+            if p_a.is_file() and p_a.read_bytes() != AUDIO_CFG_DISABLE:
+                p_a.write_bytes(AUDIO_CFG_DISABLE)
+                notes.append("已写回 AUDIO.CFG=0（关闭音频输出）")
+        be_rb = unlock_boot_entry()
+        if be_rb["present"]:
+            rb_order = boot_display_order()
+            if not rb_order or rb_order[0].lower() != be_rb["guid"].lower():
+                set_boot_entry_first(be_rb["guid"])
+    except Exception as exc:
+        errors.append(f"还原音频策略 / 启动项失败：{exc}")
     for n in notes:
         _log(log, n, "warn")
     for e in errors:
@@ -8605,7 +9361,8 @@ def _resume_final(state: dict, route: str, log=None) -> dict:
         gs = _gen3_status_fresh()
         _log(log, f"等待 240 秒仍未看到 {goal} 成功状态：" + (re.sub(r"\s+", " ", (gs.get("text") or "").strip()) or "无 gen3_status.txt")
              + "；将先做完整校验。", "warn")
-    res = verify_all(route=route, pre_reboot=False, log=log)
+    res = verify_all(route=route, pre_reboot=False, log=log,
+                     audio_unlock=state.get("audio_unlock") if "audio_unlock" in state else None)
     state["phase"] = "completed" if res["passed"] else "failed"
     state["stage"] = "done"
     state["needs_reboot"] = False
@@ -8764,10 +9521,13 @@ def _resume_driver(state: dict, log=None) -> dict:
              "步骤 3 / 4 · 正在同步 Gen3 与显示解锁配置",
              "请不要关闭电脑，也不要断电。")
         env = detect_env()
-        exe = install_runtime_copy(log=log, sm_unlock=bool(state.get("sm_unlock", True)))
+        exe = install_runtime_copy(log=log, sm_unlock=bool(state.get("sm_unlock", True)),
+                                   audio_unlock=bool(state.get("audio_unlock", False)))
         sm_on = bool(state.get("sm_unlock", True))
-        _log(log, "本次续跑 EFI 模式：" + ("官方 v3.2.1 FULL（+2 SM 解锁开启）" if sm_on
-                                         else "自编译 v3.2.1 FULL（SM.CFG=0：保持 34 SM）"))
+        au_on = bool(state.get("audio_unlock", False))
+        _log(log, "本次续跑 EFI 模式：" + (
+            "自编译音频版 v3.2.1 FULL（SM 可切换 + 音频合并：" + ("+2 SM 开启" if sm_on else "SM.CFG=0 保持 34 SM") + "）" if au_on
+            else ("官方 v3.2.1 FULL（+2 SM 解锁开启）" if sm_on else "自编译 v3.2.1 FULL（SM.CFG=0：保持 34 SM）")))
         gen2 = str(state.get("pcie_mode") or "gen3").lower() == "gen2"
         target_gen = 2 if gen2 else 3
         if gen2:
@@ -8809,6 +9569,8 @@ def _resume_driver(state: dict, log=None) -> dict:
                 g3.unlink()
         be = unlock_boot_entry()
         if be["present"]:
+            with contextlib.suppress(Exception):
+                remove_audio_boot_entries(log=log)
             order = boot_display_order()
             if not order or order[0].lower() != be["guid"].lower():
                 set_boot_entry_first(be["guid"])
@@ -8816,7 +9578,8 @@ def _resume_driver(state: dict, log=None) -> dict:
         _upd(None,
              "步骤 3 / 4 · 正在做重启前预检",
              "请不要关闭电脑，也不要断电。")
-        pre = verify_all(route="A", pre_reboot=True, log=log, do_check=False)
+        pre = verify_all(route="A", pre_reboot=True, log=log, do_check=False,
+                         audio_unlock=bool(state.get("audio_unlock")) if "audio_unlock" in state else None)
         if pre["failures"]:
             why = "；".join(f"{x['title']}：{x['detail']}" for x in pre["failures"][:3])
             return _fail("驱动装好后的预检未通过：" + why, "重新运行“一键安装 / 修复”自动修复。")
@@ -8878,14 +9641,16 @@ def dry_run(log=None, opts: dict | None = None) -> dict:
     add("admin", "管理员权限", "ok" if admin else "warn",
         "已以管理员身份运行（将可执行安装）" if admin else "当前非管理员：预演仅做只读检测（实际安装需要管理员）")
     if o["sm_unlock"]:
+        efi_txt = "自编译音频版 FULL EFI + SM.CFG=1" if o["audio_unlock"] else "官方 v3.2.1 FULL EFI + SM.CFG=1"
         add("sm_unlock", "SM 解锁（+2 SM）", "ok",
-            "开启：部署官方 v3.2.1 FULL EFI + SM.CFG=1（健康卡 36 SM / 2304 CUDA；DEVID 自动 → 1F07 RTX 2070）")
+            f"开启：部署{efi_txt}（健康卡 36 SM / 2304 CUDA；DEVID 自动 → 1F07 RTX 2070）")
     else:
-        sm_ok = bundled_efi_path("v321_sm") is not None and custom_sm_efi_sha() not in ("", "PENDING_SM_EFI_SHA256")
+        sm_kind = "v321_audio" if o["audio_unlock"] else "v321_sm"
+        sm_ok = bundled_efi_path(sm_kind) is not None
         add("sm_unlock", "SM 解锁（+2 SM）", "ok" if sm_ok else "fail",
-            ("关闭：部署自编译 v3.2.1 FULL EFI（非上游官方发布）+ SM.CFG=0，跳过 TPC 解锁保持 34 SM / 2176 CUDA"
-             "（DEVID 自动 → 1F06 RTX 2060 SUPER）") if sm_ok else
-            "关闭需要内置自编译 v3.2.1 SM 可切换 EFI，但该文件缺失或哈希不符；请重新获取完整程序或改用开启")
+            ("关闭：部署" + ("自编译音频版 FULL EFI" if o["audio_unlock"] else "自编译 v3.2.1 FULL EFI（非上游官方发布）")
+             + " + SM.CFG=0，跳过 TPC 解锁保持 34 SM / 2176 CUDA（DEVID 自动 → 1F06 RTX 2060 SUPER）") if sm_ok else
+            "关闭需要内置自编译 FULL EFI，但该文件缺失或哈希不符；请重新获取完整程序或改用开启")
     if o["clean_driver"]:
         add("clean_driver", "装驱动前清理旧驱动残留", "ok" if o["route"] == "A" else "skip",
             "方案 A 安装官方驱动前：仅单张 NVIDIA 显示适配器时用 pnputil 卸载旧 NVIDIA 显示驱动包并清残留；多 N 卡自动跳过"
@@ -8898,14 +9663,23 @@ def dry_run(log=None, opts: dict | None = None) -> dict:
         devs = ",".join(sorted({g["dev"] for g in gpus}))
         add("device", "CMP 40HX 设备", "ok", f"在位设备 ID：{devs}；候选显示类键 {len(env.get('cmp_display_keys') or [])} 个")
     sm_want = bool(o["sm_unlock"])
-    sm_meta = BUNDLED_EFIS["v321"] if sm_want else BUNDLED_EFIS["v321_sm"]
+    audio_want = bool(o["audio_unlock"])
+    sm_meta = efi_meta_for_mode(sm_want, audio_want)
     miss = [m["file"] for m in (BUNDLED_INSTALLERS["v321"], BUNDLED_CHECK, BUNDLED_UNINSTALLER,
                                 sm_meta, BUNDLED_V19) if _verify_bundled(m) is None]
     if miss:
         add("assets", "内置 v3.2.1 文件", "fail", "缺失或哈希不符：" + "、".join(miss))
     else:
+        efi_name = ("自编译音频版 FULL EFI（SM 可切换 + 音频合并）" if audio_want
+                    else ("官方 FULL EFI" if sm_want else "自编译 SM 可切换 FULL EFI"))
         add("assets", "内置 v3.2.1 文件", "ok",
-            "安装器 / 检查器 / 卸载器 / " + ("官方 FULL EFI" if sm_want else "自编译 SM 可切换 FULL EFI") + " / V19 哈希全部匹配")
+            "安装器 / 检查器 / 卸载器 / " + efi_name + " / V19 哈希全部匹配")
+    if audio_want:
+        a_p = bundled_efi_path("v321_audio")
+        add("audio", "音频输出（HDA 暴露）", "ok" if a_p is not None else "fail",
+            ("将刷入自编译音频版 FULL EFI 并写 AUDIO.CFG=1（并入 “40HX Unlock” 主启动项；每次开机：音频暴露 → 解锁 → "
+             "给 10DE:10F9 分配资源 → Windows；清理旧版 “40HX HDA” 独立启动项）")
+            if a_p is not None else "缺少内置音频版 EFI 或哈希不符：" + BUNDLED_EFIS["v321_audio"]["file"])
     inst = bundled_installer_path()
     if inst is None:
         add("installer", "v3.2.1 官方安装器", "fail", "内置安装器不可用")
@@ -8961,20 +9735,26 @@ def dry_run(log=None, opts: dict | None = None) -> dict:
             with _esp_mounted(log) as letter:
                 e_a = Path(f"{letter}:{ESP_EFI_PATH}")
                 cur_sha = hashlib.sha256(e_a.read_bytes()).hexdigest() if e_a.is_file() else ""
-                exp_mode = sm_want
-                exp_path = bundled_efi_path("v321" if exp_mode else "v321_sm")
+                exp_kind = efi_kind_for_mode(sm_want, audio_want)
+                exp_path = bundled_efi_path(exp_kind)
                 exp_sha = validate_efi_file(exp_path)["sha256"] if exp_path else ""
+                exp_label = {"v321": "官方 v3.2.1 FULL", "v321_sm": "自编译 SM 可切换 v3.2.1 FULL",
+                             "v321_audio": "自编译音频版 v3.2.1 FULL（SM 可切换 + 音频合并）"}.get(exp_kind, exp_kind)
                 if not cur_sha:
                     efi_txt = "未部署"
                 elif cur_sha == exp_sha and exp_sha:
-                    efi_txt = "已是本次将部署的 " + ("官方 v3.2.1 FULL" if exp_mode else "自编译 SM 可切换 v3.2.1 FULL") + f"（{cur_sha[:12]}…）"
+                    efi_txt = "已是本次将部署的 " + exp_label + f"（{cur_sha[:12]}…）"
                 else:
-                    efi_txt = f"当前为其他 EFI（{cur_sha[:12]}…），安装时会替换为 " + ("官方 v3.2.1 FULL" if exp_mode else "自编译 SM 可切换 v3.2.1 FULL")
+                    efi_txt = f"当前为其他 EFI（{cur_sha[:12]}…），安装时会替换为 " + exp_label
                 add("efi", "ESP 当前 EFI", "ok" if cur_sha == exp_sha and exp_sha else "warn", f"{ESP_EFI_PATH} {efi_txt}")
                 smp = Path(f"{letter}:{ESP_SM_CFG}")
                 sm_st = parse_sm_cfg(smp.read_bytes() if smp.is_file() else None)
                 add("sm_cfg", "ESP SM.CFG", "ok",
                     f"当前：{sm_st}（安装时将写入 {('1（开启 +2 SM）' if sm_want else '0（保持 34 SM）')}）")
+                acp = Path(f"{letter}:{ESP_AUDIO_CFG}")
+                a_st = parse_audio_cfg(acp.read_bytes() if acp.is_file() else None)
+                add("audio_cfg", "ESP AUDIO.CFG", "ok",
+                    f"当前：{a_st}（安装时将写入 {'1（启用音频输出）' if audio_want else '0（关闭音频）'}）")
                 dp = Path(f"{letter}:{ESP_DISPLAY_CFG}")
                 st = display_cfg_state(dp.read_bytes() if dp.is_file() else None)
                 add("display_cfg", "ESP DISPLAY.CFG", "ok", f"当前：{st['state']}（{st['text'] or '缺失'}）")
@@ -8988,7 +9768,11 @@ def dry_run(log=None, opts: dict | None = None) -> dict:
     # 启动项（bcdedit 通常需要管理员）
     be = unlock_boot_entry()
     raw_fw = _bcd_firmware_raw()
-    if not raw_fw:
+    if o["audio_unlock"]:
+        add("boot_entry", "固件启动项（音频输出）", "ok",
+            "音频输出已并入自编译音频版 FULL EFI：仍使用 “40HX Unlock” 主启动项（会清理旧版 “40HX HDA” 独立启动项）；"
+            "每次开机：音频暴露 → 解锁 → 给 10DE:10F9 分配资源 → 启动 Windows")
+    elif not raw_fw:
         add("boot_entry", "固件启动项", "skip", "无法读取 bcdedit（通常需要管理员）")
     elif be["present"]:
         order = boot_display_order()
@@ -9127,6 +9911,17 @@ def rollback_all(log=None, installer_exe=None) -> dict:
         notes.append(f"已移除登录任务 {GEN3_TASK_NAME}")
     _cleanup_legacy_tasks(log=log)
     remove_legacy_efi_entries(log=log)
+    try:
+        if audio_boot_state().get("slots"):
+            remove_audio_boot_entries(log=log)
+            notes.append("已移除旧版 “40HX HDA” 启动项，恢复 “40HX Unlock” 第一启动项")
+        with _esp_mounted(None) as letter:
+            p_a = Path(f"{letter}:{ESP_AUDIO_CFG}")
+            if p_a.is_file() and p_a.read_bytes() != AUDIO_CFG_DISABLE:
+                p_a.write_bytes(AUDIO_CFG_DISABLE)
+                notes.append("已写回 AUDIO.CFG=0（关闭音频输出）")
+    except Exception as exc:
+        errors.append(f"关闭音频输出失败：{exc}")
     st = state_load()
     if st:
         st.update({"phase": "rolled-back", "stage": "done", "needs_reboot": False})

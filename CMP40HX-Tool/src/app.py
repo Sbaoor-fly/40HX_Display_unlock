@@ -191,6 +191,8 @@ class App(tk.Tk):
         self.display_gsp = tk.BooleanVar(value=False)
         # v1.5.0（上游 7d56b33）：J1 DP++（被动 DP→HDMI 转接线；默认不勾）
         self.display_dpplus = tk.BooleanVar(value=False)
+        # v1.6.1：音频输出合并进自编译音频版 FULL EFI（AUDIO.CFG；默认不勾，实验性）
+        self.audio_unlock = tk.BooleanVar(value=False)
         self.vbios_dump = tk.StringVar()
         # v1.4.8：SM 解锁切换（True=官方 EFI + SM.CFG=1 → 36 SM；False=自编译 EFI + SM.CFG=0 → 34 SM）
         self.sm_unlock = tk.BooleanVar(value=True)
@@ -291,6 +293,15 @@ class App(tk.Tk):
             self.display_gsp.set(bool(c.get("display_gsp")))
         if "display_dpplus" in c:
             self.display_dpplus.set(bool(c.get("display_dpplus")))
+        if "audio_unlock" in c:
+            self.audio_unlock.set(bool(c.get("audio_unlock")))
+        else:
+            # 旧配置没有该键：按当前固件启动项自动判断（上一版用 hda_expose.py 启用过音频链时保持勾选）
+            try:
+                st_a = core.audio_output_status()
+                self.audio_unlock.set(st_a.startswith("已启用") and "第一启动项" in st_a)
+            except Exception:
+                pass
         if "sm_unlock" in c:
             self.sm_unlock.set(bool(c.get("sm_unlock")))
         if "clean_driver" in c:
@@ -321,6 +332,7 @@ class App(tk.Tk):
             "pcie_gen2": bool(self.pcie_gen2.get()),
             "display_gsp": bool(self.display_gsp.get()),
             "display_dpplus": bool(self.display_dpplus.get()),
+            "audio_unlock": bool(self.audio_unlock.get()),
             "sm_unlock": bool(self.sm_unlock.get()),
             "clean_driver": bool(self.clean_driver.get()),
             "vbios_dump": self.vbios_dump.get().strip(),
@@ -1245,6 +1257,9 @@ class App(tk.Tk):
         else:
             self._set_chip("aspm", f"交流={aspm.get('ac')} 直流={aspm.get('dc')}（应为 0）", AMBER)
 
+        self._refresh_audio_hint()
+        self._refresh_opencl_hint()
+        self._refresh_power_hint()
         # Gen3 登录任务查询需要 ~1 秒 PowerShell，放到后台线程，避免卡住界面。
         self._set_chip("gen3_task", "检测中…", GRAY)
         gen = self._env_gen
@@ -2089,6 +2104,21 @@ class App(tk.Tk):
         )
         self._check(
             left,
+            "解锁音频输出（HDA 暴露 · 实验性）",
+            self.audio_unlock,
+            hint="让 40HX 的 DP / HDMI 声音能从显示器或电视输出：把显卡里隐藏的 NVIDIA 音频设备（10DE:10F9）露出来，"
+                 "由 Windows 自带的 High Definition Audio 驱动接管。勾上后一键执行会改刷“自编译音频版 FULL EFI”"
+                 "（AUDIO.CFG=1，音频步骤已合并进解锁 EFI，不再需要单独的音频启动项）：每次开机 写一次显示引擎寄存器 → 照常解锁 → "
+                 "给音频设备分配地址 → 进入 Windows（全部是临时改动，重启 / 断电自动复原，不改 VBIOS、不写熔丝）。"
+                 "默认不勾；也可直接点“启用音频输出”。重启后生效，取消勾选再一键执行 / 点“关闭音频输出”会刷回普通 EFI 并关闭音频",
+            bg=SOFT_BLUE,
+            fg="#1e40af",
+            activefg="#1e3a8a",
+            command=self._save_cfg,
+            pady=(4, 0),
+        )
+        self._check(
+            left,
             "开启 SM 解锁（+2 SM：34 → 36 SM）",
             self.sm_unlock,
             hint="默认勾选：健康显卡解锁到 36 SM（2304 个 CUDA 核心），算力更高，对应 RTX 2070。"
@@ -2175,6 +2205,50 @@ class App(tk.Tk):
             "卸载后屏幕可能闪黑、分辨率变化，需要重启；重启后再点“一键执行”重装官方驱动并重写解锁键",
         )
 
+        # 实用工具（OpenCL 注册表修复 · 功耗上限）
+        b = self._card(tab)
+        self._card_title(
+            b,
+            "实用工具",
+            "OpenCL 注册表修复 · 显卡功耗上限 220W",
+            details="OpenCL 注册表修复（移植自社区 fix_opencl.bat）：\n"
+            "• 在 C:\\Windows\\System32\\DriverStore\\FileRepository 里找最新的 nvopencl64.dll（以及同目录 nvopencl32.dll）；\n"
+            "• 写注册表 HKLM\\SOFTWARE\\Khronos\\OpenCL\\Vendors：\"<dll 完整路径>\"=0（32 位写到 WOW6432Node）；\n"
+            "• 只写这两条注册表值，不改任何文件；重启后 OpenCL 程序（GPU 计算 / 渲染软件）即可识别 NVIDIA 显卡。\n"
+            "功耗上限 220W（移植自社区 220W 开关）：\n"
+            "• 用 nvidia-smi -i <GPU> -pl <瓦数> 立刻设置（默认 184W，最大 220W；可调范围由显卡 VBIOS 决定）；\n"
+            "• “功耗上限设为 220W”会同时注册开机任务 “40HX Power Limit 220W”（开机 +20 秒由 SYSTEM 重新设置一次，因为功耗上限重启后会恢复默认）；\n"
+            "• “恢复默认功耗”把每张卡设回驱动默认值（nvidia-smi 的 power.default_limit）并移除该开机任务；\n"
+            "• 只是驱动层设置，不改 VBIOS / 熔丝；“清除所有改动”也会删掉该开机任务。",
+        )
+        row_u1 = tk.Frame(b, bg=CARD)
+        row_u1.pack(fill="x")
+        self.btn_repair_opencl = self._btn(row_u1, "修复 OpenCL 注册表", self._do_repair_opencl, "secondary")
+        self.btn_repair_opencl.pack(side="left")
+        self._attach_tooltip(
+            self.btn_repair_opencl,
+            "魔改 / 精简版驱动下 OpenCL 程序找不到 NVIDIA 显卡时用：把 DriverStore 里最新的 nvopencl64.dll（及同目录 nvopencl32.dll）"
+            "登记到 Khronos\\OpenCL\\Vendors 注册表。只写两条注册表值，不改文件；重启后生效",
+        )
+        self.lbl_opencl = self._status_label(b, text="OpenCL：检测中…", fg=MUTED, pady=(4, 0))
+        row_u2 = tk.Frame(b, bg=CARD)
+        row_u2.pack(fill="x", pady=(8, 0))
+        self.btn_power_220 = self._btn(row_u2, "功耗上限设为 220W", self._do_power_220, "secondary")
+        self.btn_power_220.pack(side="left")
+        self._attach_tooltip(
+            self.btn_power_220,
+            "用 nvidia-smi 把显卡功耗上限从默认 184W 提到 220W（显卡允许的最大值），并注册开机任务 “40HX Power Limit 220W”"
+            "（开机 +20 秒自动重新设置；功耗上限重启后会恢复默认）。提高功耗会增加发热与供电压力，按需使用",
+        )
+        self.btn_power_restore = self._btn(row_u2, "恢复默认功耗", self._do_power_restore, "ghost")
+        self.btn_power_restore.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            self.btn_power_restore,
+            "把每张显卡的功耗上限改回驱动默认值（nvidia-smi 的 power.default_limit，通常 184W），并移除开机任务 “40HX Power Limit 220W”",
+        )
+        self._btn(row_u2, "刷新功耗状态", self._do_power_status, "ghost", small=True).pack(side="left", padx=(8, 0))
+        self.lbl_power = self._status_label(b, text="功耗上限：检测中…", fg=MUTED, pady=(4, 0))
+
         # 手动安装分隔条（v1.4.6）：把自动安装（一键卡片）与下面的分步手动操作隔开
         sep = tk.Frame(tab, bg=BG)
         sep.pack(fill="x", pady=(10, 6))
@@ -2246,6 +2320,23 @@ class App(tk.Tk):
         self._btn(row2, "设为日常解锁", self._do_install_daily, "ghost").pack(side="left")
         self._btn(row2, "查看启动项", self._do_boot_status, "ghost").pack(side="left", padx=(8, 0))
         self.lbl_boot = self._status_label(b, text="", fg=MUTED)
+        row_a = tk.Frame(b, bg=CARD)
+        row_a.pack(fill="x", pady=(8, 0))
+        self.btn_enable_audio = self._btn(row_a, "启用音频输出", self._do_enable_audio, "secondary")
+        self.btn_enable_audio.pack(side="left")
+        self._attach_tooltip(
+            self.btn_enable_audio,
+            "让 40HX 的 DP / HDMI 音频从显示器或电视播出（实验性）：把 ESP 上的解锁 EFI 改刷为自编译音频版 FULL EFI"
+            "（SM 可切换 + 音频合并）并写 AUDIO.CFG=1，并入 “40HX Unlock” 主启动项。以后每次开机在解锁 EFI 内写一次易失寄存器、"
+            "照常解锁、给 10DE:10F9 音频设备分配资源后进入 Windows。重启后生效；不改 VBIOS / 熔丝，可随时点右边“关闭音频输出”恢复",
+        )
+        self.btn_disable_audio = self._btn(row_a, "关闭音频输出", self._do_disable_audio, "ghost")
+        self.btn_disable_audio.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            self.btn_disable_audio,
+            "按当前 SM 选择刷回普通解锁 EFI（官方 / 自编译 SM 版）并写 AUDIO.CFG=0，清理旧版 “40HX HDA” 启动项；下次开机不再有 40HX 音频",
+        )
+        self.lbl_audio = self._status_label(b, text="音频输出（HDA 暴露）：检测中…", fg=MUTED, pady=(4, 0))
 
         # 常用调优
         b = self._card(tab)
@@ -2895,13 +2986,21 @@ class App(tk.Tk):
         self._refresh_env()
 
     def _sm_mode_text(self) -> str:
-        """当前 SM 解锁选项的一句话说明（用于确认弹窗 / 状态提示）。"""
+        """当前 EFI / SM 选项的一句话说明（用于确认弹窗 / 状态提示）。"""
+        if bool(self.audio_unlock.get()):
+            sm_txt = ("SM 解锁开启（SM.CFG=1，健康卡 36 SM / 2304 CUDA）" if bool(self.sm_unlock.get())
+                      else "SM 解锁关闭（SM.CFG=0，保持 34 SM / 2176 CUDA）")
+            return "SM 解锁：" + sm_txt + "；将刷入自编译音频版 v3.2.1 FULL EFI（SM 可切换 + 音频合并）"
         if bool(self.sm_unlock.get()):
             return "SM 解锁：开启（部署官方 v3.2.1 FULL EFI + SM.CFG=1；健康卡 36 SM / 2304 CUDA）"
         return ("SM 解锁：关闭（部署内置自编译 v3.2.1 FULL EFI + SM.CFG=0；跳过 +2 SM 解锁，"
                 "保持 34 SM / 2176 CUDA，DEVID 自动对应 2060 SUPER）")
 
     def _sm_mode_warn(self) -> str | None:
+        if bool(self.audio_unlock.get()):
+            return ("已勾选“解锁音频输出”：将刷入程序内置的自编译音频版 FULL EFI（基于上游官方 v3.2.1 源码，"
+                    "多了 SM.CFG / AUDIO.CFG 开关与音频合并步骤，非上游官方发布）；主板开启 Secure Boot 时"
+                    "未签名固件可能不会被执行，需先在 BIOS 关闭 Secure Boot")
         if bool(self.sm_unlock.get()):
             return None
         return ("已取消勾选“开启 SM 解锁”：将改用程序内置的自编译 FULL EFI（基于上游官方 v3.2.1 源码，"
@@ -2916,8 +3015,8 @@ class App(tk.Tk):
             "调用官方 40HXInstaller.exe -y -silent -lang zh 部署内置 v3.2.1 FULL EFI：",
             [
                 self._sm_mode_text(),
-                "写入 \\EFI\\40HX\\40HXUNLK.EFI 并同步到 \\EFI\\Boot\\bootx64.efi（原文件备份 .40hx.bak）",
-                "写 \\EFI\\40HX\\SM.CFG（1=开启 +2 SM；0=保持 34 SM）与 REBAR.CFG=0，删除旧版 GEN3.CFG 与旧版 40HX-DIAG 启动项",
+                "按所选功能刷入对应 EFI（官方 / 自编译 SM 可切换 / 自编译音频版）到 \\EFI\\40HX\\40HXUNLK.EFI 并同步到 \\EFI\\Boot\\bootx64.efi（原文件备份 .40hx.bak）",
+                "写 \\EFI\\40HX\\SM.CFG（1=开启 +2 SM；0=保持 34 SM）、AUDIO.CFG（1=音频输出 / 0=关闭）与 REBAR.CFG=0，删除旧版 GEN3.CFG 与旧版 40HX-DIAG 启动项",
                 "注册固件启动项 “40HX Unlock”（不改 Windows Boot Manager 的启动顺序）",
             ],
             warnings=[w for w in [
@@ -2928,7 +3027,8 @@ class App(tk.Tk):
             return
 
         def task():
-            core.deploy_efi(None, log=self.log, sm_unlock=bool(self.sm_unlock.get()))
+            core.deploy_efi(None, log=self.log, sm_unlock=bool(self.sm_unlock.get()),
+                            audio_unlock=bool(self.audio_unlock.get()))
             return core.boot_status(log=self.log)
 
         self.run_task("部署 v3.2.1 FULL EFI 到 ESP", task, on_done=self._after_oneshot_status_only)
@@ -2946,7 +3046,7 @@ class App(tk.Tk):
             "部署 v3.2.1 FULL EFI，并把 “40HX Unlock” 设为固件第一启动项（每次开机先解锁再进 Windows）。",
             [
                 self._sm_mode_text(),
-                "写入 \\EFI\\40HX\\40HXUNLK.EFI + \\EFI\\Boot\\bootx64.efi（原文件备份 .40hx.bak）与 SM.CFG",
+                "写入 \\EFI\\40HX\\40HXUNLK.EFI + \\EFI\\Boot\\bootx64.efi（原文件备份 .40hx.bak）与 SM.CFG / AUDIO.CFG",
                 "注册 “40HX Unlock” 并设为 BootOrder 第一位（持久生效，非一次性）",
                 "不覆盖 Windows Boot Manager",
             ],
@@ -2958,13 +3058,15 @@ class App(tk.Tk):
             return
 
         def task():
-            core.deploy_efi(None, log=self.log, sm_unlock=bool(self.sm_unlock.get()))
+            core.deploy_efi(None, log=self.log, sm_unlock=bool(self.sm_unlock.get()),
+                            audio_unlock=bool(self.audio_unlock.get()))
             return core.arm_oneshot(log=self.log)
 
         self.run_task("部署并置顶 40HX Unlock", task, on_done=self._after_oneshot)
 
     def _after_oneshot(self, status_text: str) -> None:
         self._set_boot_text(status_text)
+        self._refresh_audio_hint()
         self.lbl_boot.configure(text="✔ “40HX Unlock” 已部署并设为第一启动项（每次开机自动解锁）。", fg=OK)
         if messagebox.askyesno(
             "即将重启",
@@ -2989,7 +3091,7 @@ class App(tk.Tk):
             "确保 v3.2.1 FULL EFI 已部署，并把 “40HX Unlock” 置于 BootOrder 第一位。",
             [
                 self._sm_mode_text(),
-                "部署（或校验）\\EFI\\40HX\\40HXUNLK.EFI 与 \\EFI\\Boot\\bootx64.efi，并写入 SM.CFG",
+                "部署（或校验）\\EFI\\40HX\\40HXUNLK.EFI 与 \\EFI\\Boot\\bootx64.efi，并写入 SM.CFG / AUDIO.CFG",
                 "把 “40HX Unlock” 写入 BootOrder 第一位（每次开机自动解锁）",
                 "Windows Boot Manager 保持不变",
             ],
@@ -3001,7 +3103,8 @@ class App(tk.Tk):
             return
 
         def task():
-            core.deploy_efi(None, log=self.log, sm_unlock=bool(self.sm_unlock.get()))
+            core.deploy_efi(None, log=self.log, sm_unlock=bool(self.sm_unlock.get()),
+                            audio_unlock=bool(self.audio_unlock.get()))
             core.install_daily(log=self.log)
             return core.boot_status(log=self.log)
 
@@ -3009,6 +3112,7 @@ class App(tk.Tk):
 
     def _after_daily(self, status_text: str) -> None:
         self._set_boot_text(status_text)
+        self._refresh_audio_hint()
         self.lbl_boot.configure(text="✔ 已设为日常自动解锁启动项（40HX Unlock 位于 BootOrder 第一位）。", fg=OK)
         messagebox.showinfo(
             "完成",
@@ -3046,6 +3150,256 @@ class App(tk.Tk):
         self.txt_boot.delete("1.0", "end")
         self.txt_boot.insert("1.0", (text or "（无输出）").strip())
         self.txt_boot.configure(state="disabled")
+
+    def _refresh_audio_hint(self) -> None:
+        lbl = getattr(self, "lbl_audio", None)
+        if lbl is None:
+            return
+        try:
+            st = core.audio_output_status()
+        except Exception as exc:
+            st = f"无法读取（{type(exc).__name__}）"
+        active = st.startswith("已启用")
+        if active:
+            lbl.configure(text="音频输出（HDA 暴露）：" + st + "（每次开机在 “40HX Unlock” 内：音频暴露 → 解锁 → 给音频设备分配资源 → Windows）", fg=OK)
+        elif self.audio_unlock.get():
+            lbl.configure(text="音频输出（HDA 暴露）：已勾选但尚未生效（" + st + "）—— 请点“启用音频输出”或重新一键执行",
+                           fg=AMBER)
+        else:
+            lbl.configure(text="音频输出（HDA 暴露）：" + st, fg=MUTED)
+
+    def _do_enable_audio(self) -> None:
+        if not self._require_admin():
+            return
+        if self.busy:
+            messagebox.showinfo("请稍候", "当前有任务正在执行，请等待完成。", parent=self)
+            return
+        if not self._confirm_impacts(
+            "确认启用音频输出（HDA 暴露 · 合并进自编译音频版 EFI）",
+            "让 40HX 的 DP / HDMI 音频从显示器或电视播出：把显卡里隐藏的 NVIDIA 音频设备（10DE:10F9）露出来，由 Windows 自带的 High Definition Audio 驱动接管。",
+            [
+                self._sm_mode_text(),
+                "把 ESP 上的 40HXUNLK.EFI / bootx64.efi 改刷为自编译音频版 FULL EFI（SM 可切换 + 音频合并），写 AUDIO.CFG=1（保留当前 SM.CFG 选择）",
+                "不再需要独立 “40HX HDA” 启动项：音频步骤已并入 “40HX Unlock”，并会自动清理旧版独立音频启动项",
+                "以后每次开机：复核 7 项前提 → 写一次易失寄存器 0x8A15C=0x4000000F → 完成解锁 → 给 10DE:10F9 分配资源 → 启动 Windows",
+                "不改 VBIOS、不写熔丝；所有改动重启 / 断电自动恢复；点“关闭音频输出”可随时恢复普通 EFI",
+            ],
+            warnings=[
+                "需要重新写入 ESP 上的解锁 EFI（约数秒）；请确认 ESP 已备份，并有核显 / 远程桌面 / 恢复 U 盘",
+                "这是对显示引擎相关寄存器的单次易失写入：最坏情况是当次开机黑屏 / 花屏，强制断电重启即恢复；"
+                "也可在开机时进 BIOS 启动菜单选 Windows Boot Manager 跳过；未签名自编译 EFI 在 Secure Boot 开启时可能不加载",
+            ],
+        ):
+            return
+
+        def task():
+            return core.enable_audio_output(log=self.log)
+
+        self.run_task("启用音频输出（刷入自编译音频版 EFI）", task, on_done=self._after_enable_audio)
+
+    def _after_enable_audio(self, res: dict) -> None:
+        self.audio_unlock.set(True)
+        self._save_cfg()
+        self._refresh_audio_hint()
+        self.lbl_boot.configure(text="✔ 已刷入自编译音频版 FULL EFI（AUDIO.CFG=1）；重启后生效", fg=OK)
+        self._refresh_env()
+        messagebox.showinfo(
+            "已启用音频输出（重启后生效）",
+            "已把 ESP 上的解锁 EFI 刷成自编译音频版（SM 可切换 + 音频合并），并写入 AUDIO.CFG=1。\n\n"
+            "请用“开始菜单 → 重启”重启电脑（不要用“关机再开”，快速启动可能跳过）。\n"
+            "重启后 Windows 里应出现 NVIDIA High Definition Audio / 显示器音频输出，把默认播放设备切到显示器即可。\n\n"
+            "想关闭：点“关闭音频输出”（或取消勾选“解锁音频输出”后重新一键执行）。",
+            parent=self,
+        )
+
+    def _do_disable_audio(self) -> None:
+        if not self._require_admin():
+            return
+        if self.busy:
+            messagebox.showinfo("请稍候", "当前有任务正在执行，请等待完成。", parent=self)
+            return
+        if not self._confirm_impacts(
+            "确认关闭音频输出",
+            "重新刷回普通解锁 EFI（按当前 SM 选择：官方版或自编译 SM 可切换版）并写 AUDIO.CFG=0，下次开机起不再执行音频暴露。",
+            [
+                self._sm_mode_text(),
+                "按当前 SM 解锁选项重新部署 40HXUNLK.EFI / bootx64.efi（官方 v3.2.1 FULL 或自编译 SM 可切换 FULL）",
+                "写 AUDIO.CFG=0（关闭音频步骤）",
+                "清理旧版独立 “40HX HDA” 启动项（如有），并确保 “40HX Unlock” 是第一启动项",
+            ],
+            warnings=["下次开机会回到没有 40HX 音频的状态；本次开机内的音频仍有效到重启"],
+        ):
+            return
+
+        def task():
+            return core.disable_audio_output(log=self.log)
+
+        self.run_task("关闭音频输出（刷回普通 EFI）", task, on_done=self._after_disable_audio)
+
+    def _after_disable_audio(self, res: dict) -> None:
+        self.audio_unlock.set(False)
+        self._save_cfg()
+        self._refresh_audio_hint()
+        self.lbl_boot.configure(text="✔ 已刷回普通解锁 EFI（AUDIO.CFG=0），“40HX Unlock” 保持第一启动项（下次开机生效）", fg=OK)
+        self._refresh_env()
+        messagebox.showinfo(
+            "已关闭音频输出",
+            "已刷回普通解锁 EFI 并写 AUDIO.CFG=0。\n\n"
+            "重启后回到普通解锁启动链，音频设备不再出现（如需再次使用，点“启用音频输出”）。",
+            parent=self,
+        )
+
+    def _refresh_opencl_hint(self) -> None:
+        lbl = getattr(self, "lbl_opencl", None)
+        if lbl is None:
+            return
+
+        def _probe() -> None:
+            try:
+                txt = core.opencl_status_text()
+                ok = txt.startswith("已登记")
+            except Exception as exc:
+                txt = f"无法检测（{type(exc).__name__}）"
+                ok = False
+            self.ui_call(lambda t=txt, o=ok: lbl.configure(text="OpenCL：" + t, fg=(OK if o else MUTED)))
+
+        threading.Thread(target=_probe, daemon=True).start()
+
+    def _refresh_power_hint(self) -> None:
+        lbl = getattr(self, "lbl_power", None)
+        if lbl is None:
+            return
+
+        def _probe() -> None:
+            try:
+                txt = core.power_limit_text()
+            except Exception as exc:
+                txt = f"无法检测（{type(exc).__name__}）"
+            self.ui_call(lambda t=txt: lbl.configure(text="功耗上限：" + t, fg=MUTED))
+
+        threading.Thread(target=_probe, daemon=True).start()
+
+    def _do_repair_opencl(self) -> None:
+        if not self._require_admin():
+            return
+        if self.busy:
+            messagebox.showinfo("请稍候", "当前有任务正在执行，请等待完成。", parent=self)
+            return
+        if not self._confirm_impacts(
+            "确认修复 OpenCL 注册表",
+            "让 OpenCL 程序（GPU 计算 / 渲染软件）能识别 NVIDIA 显卡：把最新的 nvopencl64.dll（及同目录 nvopencl32.dll）登记到 Khronos OpenCL Vendors 注册表。",
+            [
+                "在 DriverStore\\FileRepository 里找最新的 nvopencl64.dll / nvopencl32.dll（按修改时间取最新）",
+                "写 HKLM\\SOFTWARE\\Khronos\\OpenCL\\Vendors → \"<nvopencl64.dll 完整路径>\" = 0（已存在则覆盖为 0）",
+                "若有 nvopencl32.dll，再写 HKLM\\SOFTWARE\\WOW6432Node\\Khronos\\OpenCL\\Vendors 一条",
+                "只改这两处注册表值，不改文件、不装驱动；重启后生效",
+            ],
+            warnings=["只影响 OpenCL 的显卡发现，不改解锁 / 显示 / 音频设置"],
+        ):
+            return
+
+        def task():
+            return core.repair_opencl(log=self.log)
+
+        def done(res: dict) -> None:
+            self._refresh_opencl_hint()
+            messagebox.showinfo(
+                "OpenCL 注册表已修复（重启后生效）",
+                "已把最新的 nvopencl64.dll" + ("（及 nvopencl32.dll）" if res.get("registered32") else "") +
+                " 登记到 Khronos OpenCL Vendors 注册表。\n\n"
+                f"64 位：{res.get('dll64', '')}\n" +
+                (f"32 位：{res.get('dll32', '')}\n" if res.get("registered32") else "") +
+                "\n请重启电脑后再测试 OpenCL 程序。",
+                parent=self,
+            )
+
+        self.run_task("修复 OpenCL 注册表", task, on_done=done)
+
+    def _do_power_status(self) -> None:
+        def task():
+            return core.power_limit_text()
+
+        def done(txt: str) -> None:
+            self.lbl_power.configure(text="功耗上限：" + str(txt), fg=MUTED)
+
+        self.run_task("读取功耗上限状态", task, on_done=done)
+
+    def _do_power_220(self) -> None:
+        if not self._require_admin():
+            return
+        if self.busy:
+            messagebox.showinfo("请稍候", "当前有任务正在执行，请等待完成。", parent=self)
+            return
+        try:
+            cur = core.power_limit_text()
+        except Exception:
+            cur = "未知"
+        w = int(core.POWER_LIMIT_WATTS)
+        if not self._confirm_impacts(
+            f"确认把功耗上限设为 {w}W",
+            "提高显卡的功率上限（默认 184W，最大 220W），让显卡在高负载时不因功耗墙提前降频。",
+            [
+                f"当前状态：{cur}",
+                f"立刻执行 nvidia-smi -i <GPU> -pl {w}（每张 NVIDIA 显卡）并回读确认",
+                f"注册开机任务 “{core.POWER_LIMIT_TASK_NAME}”：开机 +20 秒由 SYSTEM 自动重新设为 {w}W"
+                "（功耗上限重启后会恢复默认，所以需要这个任务保持）",
+                "只是驱动层设置，不改 VBIOS / 熔丝；可随时点“恢复默认功耗”改回",
+            ],
+            warnings=["提高功耗上限会让显卡功耗、温度与供电压力变大（矿卡供电老化时风险更高），请确认散热与电源余量足够"],
+        ):
+            return
+
+        def task():
+            return core.set_power_limit(w, persist=True, log=self.log)
+
+        def done(res: dict) -> None:
+            self._refresh_power_hint()
+            gpus = "、".join(f"GPU{g['index']} {g['limit']:.0f}W" for g in res.get("gpus", []))
+            messagebox.showinfo(
+                f"已设为 {w}W",
+                f"功耗上限已设为 {w}W（回读：{gpus}），并注册了开机任务 “{core.POWER_LIMIT_TASK_NAME}”（开机 +20 秒自动重新设置）。\n\n"
+                "想改回：点“恢复默认功耗”。",
+                parent=self,
+            )
+
+        self.run_task(f"设置功耗上限 {w}W", task, on_done=done)
+
+    def _do_power_restore(self) -> None:
+        if not self._require_admin():
+            return
+        if self.busy:
+            messagebox.showinfo("请稍候", "当前有任务正在执行，请等待完成。", parent=self)
+            return
+        try:
+            cur = core.power_limit_text()
+        except Exception:
+            cur = "未知"
+        if not self._confirm_impacts(
+            "确认恢复默认功耗上限",
+            "把每张 NVIDIA 显卡的功耗上限改回驱动默认值（nvidia-smi 的 power.default_limit），并移除开机任务 “40HX Power Limit 220W”。",
+            [
+                f"当前状态：{cur}",
+                "按 nvidia-smi 读到的默认值（通常 184W）逐张显卡恢复并回读确认",
+                f"移除开机任务 “{core.POWER_LIMIT_TASK_NAME}”（如存在）",
+            ],
+            warnings=["恢复后高负载时显卡会更早受功耗墙限制（回到默认功耗水平）"],
+        ):
+            return
+
+        def task():
+            return core.restore_power_limit(log=self.log)
+
+        def done(res: dict) -> None:
+            self._refresh_power_hint()
+            gpus = "、".join(f"GPU{g['index']} {g['limit']:.0f}W" for g in res.get("gpus", []))
+            messagebox.showinfo(
+                "已恢复默认功耗上限",
+                f"已把功耗上限恢复为驱动默认值（回读：{gpus}）。"
+                + ("\n开机任务 “40HX Power Limit 220W” 已移除。" if res.get("task_removed") else ""),
+                parent=self,
+            )
+
+        self.run_task("恢复默认功耗上限", task, on_done=done)
 
     def _do_verify(self) -> None:
         self.status_var.set("正在运行三级校验与显示状态验证（只读）…")
@@ -3736,6 +4090,7 @@ class App(tk.Tk):
             "pcie_mode": "gen2" if bool(self.pcie_gen2.get()) else "gen3",
             "display_gsp": bool(self.display_gsp.get()),
             "display_dpplus": bool(self.display_dpplus.get()),
+            "audio_unlock": bool(self.audio_unlock.get()),
             "vbios_dump": self.vbios_dump.get().strip(),
             "sm_unlock": bool(self.sm_unlock.get()),
             "clean_driver": bool(self.clean_driver.get()),
@@ -3843,8 +4198,13 @@ class App(tk.Tk):
             self.lbl_gen3.configure(text="已还原 Gen3 / 电源 / 快速启动 / ASPM，已删除计划任务、旧驱动残留与工具数据目录", fg=MUTED)
             self._devid_state = "disabled"
             self.devid_swap.set(False)
+            self.audio_unlock.set(False)
             try:
                 self._refresh_devid_hint()
+            except Exception:
+                pass
+            try:
+                self._refresh_audio_hint()
             except Exception:
                 pass
             try:
@@ -3910,6 +4270,10 @@ class App(tk.Tk):
                          "上游对 2060S 模式（1F06）与 0.04 版 ROM 的转接线输出仍待验证")
             if opts.get("display_gsp") and route != "A":
                 warns.append("同时勾选了“V19 启用 GSP”但当前是方案 B：GSP 会被忽略，只写入 J1 DP++ 镜像（GSP 关）")
+        if opts.get("audio_unlock"):
+            warns.append("已勾选“解锁音频输出（HDA 暴露）”：会改刷自编译音频版 FULL EFI 并写 AUDIO.CFG=1（并入 “40HX Unlock” 主启动项，"
+                         "每次开机写一次易失寄存器、临时扩展根端口内存窗口 1 MiB，重启 / 断电自动恢复）；需重启后生效；"
+                         "未签名自编译固件在 Secure Boot 开启时可能不加载。取消勾选后再一键执行会刷回普通 EFI 并写 AUDIO.CFG=0")
         if opts.get("pcie_mode") == "gen2":
             warns.append("已勾选“仅 Gen2（Gen2-only）”：不会提升到 Gen3（带宽约 Gen3 的一半），登录任务改为 -gen2-only -silent")
         sm_warn = self._sm_mode_warn()
@@ -3955,12 +4319,15 @@ class App(tk.Tk):
         self._devid_state = "enabled" if route == "A" else "disabled"
         self._save_cfg()
         self._refresh_devid_hint()
-        self.lbl_boot.configure(
-            text=("✔ “40HX Unlock” 已部署并设为第一启动项（"
-                  + ("官方 v3.2.1 FULL · SM 解锁开启 36 SM" if bool(state.get("sm_unlock", True))
-                     else "自编译 v3.2.1 FULL · SM.CFG=0 保持 34 SM") + "）"),
-            fg=OK,
-        )
+        if state.get("audio_unlock"):
+            boot_txt = ("✔ 自编译音频版 FULL EFI 已部署并设为第一启动项（AUDIO.CFG=1；每次开机：音频暴露 → 解锁 → "
+                        "给音频设备分配资源 → Windows；重启后生效）")
+        else:
+            boot_txt = ("✔ “40HX Unlock” 已部署并设为第一启动项（"
+                        + ("官方 v3.2.1 FULL · SM 解锁开启 36 SM" if bool(state.get("sm_unlock", True))
+                           else "自编译 v3.2.1 FULL · SM.CFG=0 保持 34 SM") + "）")
+        self.lbl_boot.configure(text=boot_txt, fg=OK)
+        self._refresh_audio_hint()
         self.lbl_apply.configure(
             text=("✔ 官方显示配置已写入（V19 + 16 显示键 + 备份 + DISPLAY.CFG）" if not deferred
                   else "显示解锁已延后：重启并装好官方驱动后由续跑任务调用官方 -display-enable-swap 写入"),

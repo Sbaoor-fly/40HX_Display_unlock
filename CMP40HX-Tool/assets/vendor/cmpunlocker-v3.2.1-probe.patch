@@ -1,0 +1,804 @@
+diff --git a/windows/efi-rust/app/Cargo.toml b/windows/efi-rust/app/Cargo.toml
+index c649aa1..75bb021 100644
+--- a/windows/efi-rust/app/Cargo.toml
++++ b/windows/efi-rust/app/Cargo.toml
+@@ -49,6 +49,13 @@ required-features = ["unlock"]
+ test = false
+ bench = false
+ 
++[[bin]]
++name = "cmp40-probe"
++path = "src/probe_bin.rs"
++required-features = ["unlock"]
++test = false
++bench = false
++
+ [lints.rust]
+ unsafe_op_in_unsafe_fn = "deny"
+ 
+diff --git a/windows/efi-rust/app/src/hardware.rs b/windows/efi-rust/app/src/hardware.rs
+index 3b612fd..380b2b4 100644
+--- a/windows/efi-rust/app/src/hardware.rs
++++ b/windows/efi-rust/app/src/hardware.rs
+@@ -435,3 +435,102 @@ impl Mmio {
+         unsafe { asm!("wbinvd", options(nostack, preserves_flags)) };
+     }
+ }
++
++impl Pci {
++    /// Read-only discovery for the HDA probe: NVIDIA display functions
++    /// (vendor 10DE, base class 03) regardless of the current device ID
++    /// (1F0B / 1F06 / 1F07 / ...). Never writes PCI config or GPU registers.
++    pub fn discover_nvidia_display() -> Result<Vec<Self>, Status> {
++        const MAX_GPUS: usize = 16;
++        let mut targets: Vec<Self> = Vec::new();
++        let mut seen: Vec<(u32, Bdf)> = Vec::new();
++        let mut buf = [Bdf {
++            bus: 0,
++            device: 0,
++            function: 0,
++        }; MAX_GPUS];
++
++        if let Ok(handles) = boot::locate_handle_buffer(SearchType::ByProtocol(&RootBridge::GUID)) {
++            for &handle in handles.iter() {
++                for encoding in [Encoding::Standard, Encoding::Compact] {
++                    let root = match protocol::<RootBridge>(handle) {
++                        Ok(root) => root,
++                        Err(_) => continue,
++                    };
++                    let segment = root.segment;
++                    let mut probe = Self {
++                        root: Some(root),
++                        encoding,
++                        segment,
++                        bdf: Bdf {
++                            bus: 0,
++                            device: 0,
++                            function: 0,
++                        },
++                    };
++                    let count = pci::find_all_nvidia_display(&mut probe, encoding, &mut buf);
++                    if count == 0 {
++                        continue;
++                    }
++                    for &bdf in &buf[..count] {
++                        if targets.len() == MAX_GPUS
++                            || seen
++                                .iter()
++                                .any(|&(seg, prev)| seg == segment && prev == bdf)
++                        {
++                            continue;
++                        }
++                        if let Ok(target_root) = protocol::<RootBridge>(handle) {
++                            targets
++                                .try_reserve(1)
++                                .map_err(|_| Status::OUT_OF_RESOURCES)?;
++                            seen.try_reserve(1).map_err(|_| Status::OUT_OF_RESOURCES)?;
++                            seen.push((segment, bdf));
++                            targets.push(Self {
++                                root: Some(target_root),
++                                encoding,
++                                segment,
++                                bdf,
++                            });
++                        }
++                    }
++                    break;
++                }
++            }
++        }
++
++        if targets.is_empty() {
++            let mut probe = Self {
++                root: None,
++                encoding: Encoding::Cf8,
++                segment: 0,
++                bdf: Bdf {
++                    bus: 0,
++                    device: 0,
++                    function: 0,
++                },
++            };
++            let count = pci::find_all_nvidia_display(&mut probe, Encoding::Cf8, &mut buf);
++            for &bdf in &buf[..count] {
++                if targets.len() == MAX_GPUS {
++                    break;
++                }
++                targets
++                    .try_reserve(1)
++                    .map_err(|_| Status::OUT_OF_RESOURCES)?;
++                targets.push(Self {
++                    root: None,
++                    encoding: Encoding::Cf8,
++                    segment: 0,
++                    bdf,
++                });
++            }
++        }
++
++        if targets.is_empty() {
++            return Err(Status::NOT_FOUND);
++        }
++        targets.sort_by_key(|pci| (pci.segment, pci.bdf.bus, pci.bdf.device, pci.bdf.function));
++        Ok(targets)
++    }
++}
+diff --git a/windows/efi-rust/app/src/lib.rs b/windows/efi-rust/app/src/lib.rs
+index 6c40ffe..8e96c08 100644
+--- a/windows/efi-rust/app/src/lib.rs
++++ b/windows/efi-rust/app/src/lib.rs
+@@ -26,3 +26,5 @@ pub mod rebar;
+ pub mod terminal;
+ #[cfg(feature = "unlock")]
+ pub mod unlock;
++#[cfg(feature = "unlock")]
++pub mod probe;
+diff --git a/windows/efi-rust/app/src/probe.rs b/windows/efi-rust/app/src/probe.rs
+new file mode 100644
+index 0000000..e4a9593
+--- /dev/null
++++ b/windows/efi-rust/app/src/probe.rs
+@@ -0,0 +1,592 @@
++// SPDX-License-Identifier: MIT
++//! Read-only audio / HDA probe (research aid for the J1 DP / J5 HDMI audio question).
++//!
++//! Collects, for every NVIDIA display function (vendor 10DE, class 03xxxx):
++//!   * PCI config facts (ID, command, header type / multifunction bit, BARs,
++//!     subsystem, function 1 visibility, all NVIDIA functions on bus 0..255);
++//!   * BAR0 MMIO reads only (NO GPU register writes):
++//!       0x08A000 PCFG1 ID shadow, 0x08A008 PCFG1 class/revision,
++//!       0x088488 control register, 0x08800C header mirror,
++//!       0x08A15C SOR audio capability mask ("SOR_EXPOSED"), neighbours,
++//!       SOR0..3 capability blocks.
++//! Results are appended to \EFI\40HX\PROBE.TXT on the boot volume and echoed to
++//! the console. Then the deployed unlock EFI (\EFI\40HX\40HXUNLK.EFI) is
++//! chainloaded so the boot still ends in the normally unlocked desktop
++//! (fallback: Windows Boot Manager). `--no-chain` stops after writing the log.
++//!
++//! The only PCI config write this probe can ever perform is setting the PCI
++//! Command "Memory Space" bit when firmware left it off, so BAR0 can be read.
++//! No GPU register is ever written and no firmware variable is touched.
++use crate::handoff;
++use crate::hardware::{Mmio, Pci};
++use crate::image;
++use crate::image::protocol;
++use alloc::format;
++use alloc::string::String;
++use alloc::vec::Vec;
++use cmp40_efi_core::pci::{Bdf, Config};
++use core::fmt::Write as _;
++use uefi::boot;
++use uefi::proto::loaded_image::LoadedImage;
++use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
++use uefi::proto::media::fs::SimpleFileSystem;
++use uefi::{cstr16, CString16, Handle, Status};
++
++const PROBE_LOG_FILE: &str = "\\EFI\\40HX\\PROBE.TXT";
++const UNLOCK_EFI_PATH: &str = "\\EFI\\40HX\\40HXUNLK.EFI";
++const PROBE_LOG_LIMIT: u64 = 128 * 1024;
++
++const REG_PCFG1_ID: u32 = 0x0008_A000;
++const REG_PCFG1_CLASS_REV: u32 = 0x0008_A008;
++const REG_HDA_CTRL_488: u32 = 0x0008_8488;
++const REG_XVE_HEADER_MIRROR: u32 = 0x0008_800C;
++const REG_SOR_EXPOSED: u32 = 0x0008_A15C;
++
++#[repr(align(8))]
++struct EntryBuffer([u8; 4096]);
++
++fn load_option(name: &str) -> bool {
++    protocol::<LoadedImage>(boot::image_handle()).ok().is_some_and(|image| {
++        let bytes = image.load_options_as_bytes().unwrap_or(&[]);
++        cmp40_efi_core::options::has_load_option(bytes, name)
++    })
++}
++
++fn timestamp() -> String {
++    match uefi::runtime::get_time() {
++        Ok(t) => format!(
++            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
++            t.year(),
++            t.month(),
++            t.day(),
++            t.hour(),
++            t.minute(),
++            t.second()
++        ),
++        Err(_) => String::from("(RTC unavailable)"),
++    }
++}
++
++fn boot_volume() -> Result<Handle, Status> {
++    let image = protocol::<LoadedImage>(boot::image_handle())?;
++    image.device().ok_or(Status::NOT_FOUND)
++}
++
++fn file_exists(volume: Handle, path: &str) -> bool {
++    let Ok(name) = CString16::try_from(path) else {
++        return false;
++    };
++    let Ok(mut fs) = protocol::<SimpleFileSystem>(volume) else {
++        return false;
++    };
++    let Ok(mut root) = fs.open_volume() else {
++        return false;
++    };
++    root.open(&name, FileMode::Read, FileAttribute::empty()).is_ok()
++}
++
++/// Append `text` to \EFI\40HX\PROBE.TXT on the boot volume (keeps history; a
++/// file larger than 128 KiB is replaced by a fresh one). Creates \EFI\40HX.
++fn append_log(volume: Handle, text: &str) -> Result<(), Status> {
++    let mut fs = protocol::<SimpleFileSystem>(volume)?;
++    let mut root = fs.open_volume().map_err(|e| e.status())?;
++    for path in [cstr16!("\\EFI"), cstr16!("\\EFI\\40HX")] {
++        root.open(path, FileMode::CreateReadWrite, FileAttribute::DIRECTORY)
++            .map_err(|e| e.status())?;
++    }
++    let mut dir = root
++        .open(cstr16!("\\EFI\\40HX"), FileMode::ReadWrite, FileAttribute::DIRECTORY)
++        .map_err(|e| e.status())?
++        .into_directory()
++        .ok_or(Status::UNSUPPORTED)?;
++    let mut info_buffer = EntryBuffer([0; 4096]);
++    let mut regular = dir
++        .open(cstr16!("PROBE.TXT"), FileMode::CreateReadWrite, FileAttribute::empty())
++        .map_err(|e| e.status())?
++        .into_regular_file()
++        .ok_or(Status::UNSUPPORTED)?;
++    let size = {
++        let info = regular
++            .get_info::<FileInfo>(&mut info_buffer.0)
++            .map_err(|_| Status::DEVICE_ERROR)?;
++        info.file_size()
++    };
++    if size > PROBE_LOG_LIMIT {
++        regular.delete().map_err(|e| e.status())?;
++        let mut fresh = dir
++            .open(cstr16!("PROBE.TXT"), FileMode::CreateReadWrite, FileAttribute::empty())
++            .map_err(|e| e.status())?
++            .into_regular_file()
++            .ok_or(Status::UNSUPPORTED)?;
++        fresh.set_position(0).map_err(|e| e.status())?;
++        fresh.write(text.as_bytes()).map_err(|_| Status::DEVICE_ERROR)?;
++        fresh.flush().map_err(|e| e.status())?;
++        return Ok(());
++    }
++    regular.set_position(size).map_err(|e| e.status())?;
++    regular.write(text.as_bytes()).map_err(|_| Status::DEVICE_ERROR)?;
++    regular.flush().map_err(|e| e.status())?;
++    Ok(())
++}
++
++fn dump_window(out: &mut String, mmio: &mut Mmio, base: u32, regs: u32) {
++    let mut off = base;
++    while off < base + regs * 4 {
++        let mut line = format!("  MMIO 0x{off:06X}:");
++        for _ in 0..4 {
++            let value = mmio.read32(off);
++            let _ = write!(line, " {value:08X}");
++            off += 4;
++        }
++        let _ = writeln!(out, "{line}");
++    }
++}
++
++fn probe_gpu(index: usize, pci: &mut Pci, out: &mut String) -> Result<bool, Status> {
++    let bdf = pci.bdf;
++    let id = pci.read32(bdf, 0x00);
++    let cmd = pci.read32(bdf, 0x04);
++    let class = pci.read32(bdf, 0x08);
++    let hdr = pci.read32(bdf, 0x0C);
++    let bar0 = pci.read32(bdf, 0x10);
++    let bar1 = pci.read32(bdf, 0x14);
++    let bus_reg = pci.read32(bdf, 0x18);
++    let subsys = pci.read32(bdf, 0x2C);
++    let rom = pci.read32(bdf, 0x30);
++    let cap = pci.read32(bdf, 0x34);
++    let intr = pci.read32(bdf, 0x3C);
++    let vendor = id & 0xFFFF;
++    let device = (id >> 16) & 0xFFFF;
++    let base_class = (class >> 24) & 0xFF;
++    let sub_class = (class >> 16) & 0xFF;
++    let prog_if = (class >> 8) & 0xFF;
++    let rev = class & 0xFF;
++    let header_type = (hdr >> 16) & 0xFF;
++    let multifunction = (header_type & 0x80) != 0;
++    let _ = writeln!(
++        out,
++        "\n--- GPU[{index}] {:04x}:{:02x}:{:02x}.{} ---",
++        pci.segment, bdf.bus, bdf.device, bdf.function
++    );
++    let _ = writeln!(
++        out,
++        "PCIE_ID    {:04x}:{:04x}  class={:02x}{:02x}{:02x} rev={:02x}  subsystem={:04x}:{:04x}  route={:?}",
++        vendor,
++        device,
++        base_class,
++        sub_class,
++        prog_if,
++        rev,
++        subsys & 0xFFFF,
++        subsys >> 16,
++        pci.encoding
++    );
++    let _ = writeln!(
++        out,
++        "PCIE_CFG   00={id:08x} 04={cmd:08x} 08={class:08x} 0c={hdr:08x} 10={bar0:08x} 14={bar1:08x}"
++    );
++    let _ = writeln!(
++        out,
++        "PCIE_CFG   18={bus_reg:08x} 2c={subsys:08x} 30={rom:08x} 34={cap:08x} 3c={intr:08x}"
++    );
++    let _ = writeln!(
++        out,
++        "PCIE_HDR   raw_0c={hdr:08x} header_type=0x{header_type:02x} multifunction={multifunction} (bit7 of header type)"
++    );
++    let _ = writeln!(
++        out,
++        "PCIE_CMD   mem_space={} io_space={} bus_master={} status={:04x}",
++        (cmd >> 1) & 1,
++        cmd & 1,
++        (cmd >> 2) & 1,
++        (cmd >> 16) & 0xFFFF
++    );
++
++    // Function 0..7 visibility at this bus/device (config reads only).
++    let _ = writeln!(out, "PCIE_FUNCTIONS (config reads only):");
++    let mut fn1_id = u32::MAX;
++    let mut fn1_class = u32::MAX;
++    let mut fn1_bar0 = u32::MAX;
++    for function in 0..8u8 {
++        let fb = Bdf {
++            bus: bdf.bus,
++            device: bdf.device,
++            function,
++        };
++        let fid = pci.read32(fb, 0x00);
++        let present = fid != u32::MAX && fid != 0 && (fid & 0xFFFF) != 0xFFFF && (fid & 0xFFFF) != 0;
++        if function == 1 {
++            fn1_id = fid;
++            fn1_class = pci.read32(fb, 0x08);
++            fn1_bar0 = pci.read32(fb, 0x10);
++        }
++        if present {
++            let fclass = pci.read32(fb, 0x08);
++            let fhdr = pci.read32(fb, 0x0C);
++            let _ = writeln!(
++                out,
++                "  fn{function}: id={fid:08x} ({:04x}:{:04x}) class={:06x} hdr0c={fhdr:08x}",
++                fid & 0xFFFF,
++                fid >> 16,
++                fclass >> 8
++            );
++        }
++    }
++    let fn1_visible = fn1_id != u32::MAX && fn1_id != 0 && (fn1_id & 0xFFFF) != 0xFFFF;
++    let _ = writeln!(
++        out,
++        "PCIE_FN1   id={fn1_id:08x} class={fn1_class:08x} bar0={fn1_bar0:08x} visible={fn1_visible}"
++    );
++
++    // BAR0 sanity and MMIO reads (only reads; PCI Command mem bit may be set once).
++    if bar0 == 0xFFFF_FFFF || bar0 == 0 {
++        let _ = writeln!(out, "BAR0       unreadable or unassigned (0x{bar0:08x}); MMIO reads skipped");
++        return Ok(false);
++    }
++    if bar0 & 1 != 0 {
++        let _ = writeln!(out, "BAR0       is an I/O BAR (0x{bar0:08x}); MMIO reads skipped");
++        return Ok(false);
++    }
++    let bar_type = (bar0 >> 1) & 3;
++    if bar_type == 2 && bar1 != 0 {
++        let _ = writeln!(
++            out,
++            "BAR0       is a 64-bit BAR above 4 GiB (lo=0x{bar0:08x} hi=0x{bar1:08x}); MMIO reads skipped"
++        );
++        return Ok(false);
++    }
++    let base = bar0 & !0xF;
++    if base == 0 || u64::from(base) + 0x900000 > 0x1_0000_0000 {
++        let _ = writeln!(out, "BAR0       base 0x{base:08x} outside the 32-bit probe window; MMIO reads skipped");
++        return Ok(false);
++    }
++    let mut mem_on = (cmd & 2) != 0;
++    if !mem_on {
++        // Only the PCI Command Memory Space bit is enabled so BAR0 can be read.
++        // Status (W1C) bits are written as zero; bus master and I/O are untouched.
++        let value = (cmd & 0xFFFF) | 0x2;
++        pci.write32(bdf, 0x04, value);
++        mem_on = (pci.read32(bdf, 0x04) & 2) != 0;
++        let _ = writeln!(
++            out,
++            "BAR0_PCI_CMD was_off -> memory_space_enabled={mem_on} (PCI config bit only; no GPU register write, no bus-master)"
++        );
++    } else {
++        let _ = writeln!(out, "BAR0_PCI_CMD memory_space already enabled");
++    }
++    if !mem_on {
++        let _ = writeln!(out, "BAR0       memory decode still off; MMIO reads skipped");
++        return Ok(false);
++    }
++    let Ok(mut mmio) = (unsafe { Mmio::new(base) }) else {
++        let _ = writeln!(out, "BAR0       Mmio::new rejected base 0x{base:08x}; MMIO reads skipped");
++        return Ok(false);
++    };
++    let _ = writeln!(out, "BAR0       base=0x{base:08x}  MMIO_READ_ONLY=1  (no GPU register writes)");
++    let _ = writeln!(
++        out,
++        "MMIO_KEY   0x88000={:08X} 0x8800C={:08X} 0x8A000={:08X} 0x8A004={:08X}",
++        mmio.read32(0x0008_8000),
++        mmio.read32(REG_XVE_HEADER_MIRROR),
++        mmio.read32(REG_PCFG1_ID),
++        mmio.read32(0x0008_A004)
++    );
++    let _ = writeln!(
++        out,
++        "MMIO_KEY   0x8A008={:08X} 0x88488={:08X} 0x8A15C={:08X}",
++        mmio.read32(REG_PCFG1_CLASS_REV),
++        mmio.read32(REG_HDA_CTRL_488),
++        mmio.read32(REG_SOR_EXPOSED)
++    );
++    let _ = writeln!(out, "MMIO WINDOW 0x8A000..0x8A03C (PCFG1 block):");
++    dump_window(out, &mut mmio, 0x0008_A000, 16);
++    let _ = writeln!(out, "MMIO WINDOW 0x88480..0x8849C (HDA control block):");
++    dump_window(out, &mut mmio, 0x0008_8480, 8);
++    let _ = writeln!(out, "MMIO WINDOW 0x8A140..0x8A17C (SOR_EXPOSED neighbours):");
++    dump_window(out, &mut mmio, 0x0008_A140, 16);
++    for (i, base) in [0x0061_C000u32, 0x0061_C800, 0x0061_D000, 0x0061_D800].into_iter().enumerate() {
++        let mut line = format!("MMIO_SOR{i} 0x{base:06X}:");
++        for k in 0..4 {
++            let value = mmio.read32(base + k * 4);
++            let _ = write!(line, " {value:08X}");
++        }
++        let _ = writeln!(out, "{line}");
++    }
++
++    // ---- 30HX-style criteria (informational only; nothing is written) ----
++    let pcfg1_id = mmio.read32(REG_PCFG1_ID);
++    let pcfg1_class = mmio.read32(REG_PCFG1_CLASS_REV);
++    let ctrl488 = mmio.read32(REG_HDA_CTRL_488);
++    let xve_hdr = mmio.read32(REG_XVE_HEADER_MIRROR);
++    let sor_exposed = mmio.read32(REG_SOR_EXPOSED);
++    let pcfg_vendor = pcfg1_id & 0xFFFF;
++    let pcfg_device = (pcfg1_id >> 16) & 0xFFFF;
++    let c_distinct = pcfg_vendor == 0x10DE && pcfg_device != 0 && pcfg1_id != id;
++    let c_hda_class = (pcfg1_class >> 8) == 0x0403_00;
++    let fn1_hidden = !fn1_visible;
++    let c_header = hdr != 0xFFFF_FFFF && (hdr & 0x00FF_0000) == 0;
++    let c_xve_hdr = xve_hdr == hdr;
++    let c_ctrl488 = ctrl488 == 0x0200_0000;
++    let c_sor_zero = sor_exposed == 0;
++    let shadow = if c_distinct && c_hda_class {
++        "PRESENT (PCFG1 holds a distinct NVIDIA HDA device: 10DE:{:04X} class 0x040300)"
++    } else if (pcfg1_id == 0xFFFF_FFFF || pcfg1_id == 0)
++        && (pcfg1_class == 0xFFFF_FFFF || pcfg1_class == 0)
++    {
++        "ABSENT (PCFG1 0x8A000/0x8A008 read all-ones/zero: no HDA shadow exposed in this register block)"
++    } else {
++        "NO_HDA_ID (PCFG1 reads a value, but not a distinct NVIDIA HDA device)"
++    };
++    let gate_ok = c_distinct
++        && c_hda_class
++        && fn1_hidden
++        && c_header
++        && c_xve_hdr
++        && c_ctrl488
++        && c_sor_zero;
++    let _ = writeln!(out, "HDA_ANALYSIS (informational; 30HX-style criteria; nothing written):");
++    let _ = writeln!(
++        out,
++        "  PCFG1_ID     0x8A000 = 0x{pcfg1_id:08X}  vendor=0x{pcfg_vendor:04X} device=0x{pcfg_device:04X} distinct_from_gpu={c_distinct}"
++    );
++    let _ = writeln!(
++        out,
++        "  PCFG1_CLASS  0x8A008 = 0x{pcfg1_class:08X}  class=0x{:06X} is_hda_040300={c_hda_class}",
++        pcfg1_class >> 8
++    );
++    let _ = writeln!(
++        out,
++        "  CTRL_488     0x88488 = 0x{ctrl488:08X}  equals_0x02000000={c_ctrl488}"
++    );
++    let _ = writeln!(
++        out,
++        "  SOR_EXPOSED  0x8A15C = 0x{sor_exposed:08X}  is_zero={c_sor_zero}  (audio-capable SOR mask read by dispGetFreeSorMask)"
++    );
++    let _ = writeln!(
++        out,
++        "  XVE_HDR      0x8800C = 0x{xve_hdr:08X}  equals_cfg_0x0C={c_xve_hdr} (cfg 0x0C=0x{hdr:08X})"
++    );
++    let _ = writeln!(
++        out,
++        "  HDA_SHADOW: {shadow}"
++    );
++    let _ = writeln!(
++        out,
++        "  GATE_30HX_STYLE: distinct={c_distinct} hda_class={c_hda_class} fn1_hidden={fn1_hidden} header_type_0={c_header} xve_hdr_match={c_xve_hdr} ctrl488_02000000={c_ctrl488} sor_exposed_zero={c_sor_zero} => gate_would_pass={gate_ok}"
++    );
++    let _ = writeln!(
++        out,
++        "  NOTE: gate_would_pass only means the 30HX experiment's preconditions match; it does NOT mean audio works."
++    );
++    Ok(gate_ok)
++}
++
++/// List every NVIDIA vendor function on bus 0..255 (config reads only).
++fn scan_nvidia_functions(pci: &mut Pci, out: &mut String) {
++    let _ = writeln!(out, "\nNVIDIA_PCI_FUNCTIONS (bus 0..255, config reads only):");
++    let mut count = 0usize;
++    for bus in 0..=255u16 {
++        for device in 0..32u8 {
++            let b0 = Bdf {
++                bus: bus as u8,
++                device,
++                function: 0,
++            };
++            let id = pci.read32(b0, 0);
++            if id == u32::MAX || (id & 0xFFFF) != 0x10DE {
++                continue;
++            }
++            let hdr = pci.read32(b0, 0x0C);
++            let functions = if hdr != u32::MAX && (hdr & 0x0080_0000) != 0 { 8 } else { 1 };
++            for function in 0..functions {
++                let fb = Bdf {
++                    bus: b0.bus,
++                    device,
++                    function,
++                };
++                let fid = if function == 0 { id } else { pci.read32(fb, 0) };
++                if fid == u32::MAX || (fid & 0xFFFF) != 0x10DE {
++                    continue;
++                }
++                let class = pci.read32(fb, 0x08);
++                let base_class = (class >> 24) & 0xFF;
++                let _ = writeln!(
++                    out,
++                    "  {:02x}:{:02x}.{function}  {:04x}:{:04x}  class={:06x}{}",
++                    bus,
++                    device,
++                    fid & 0xFFFF,
++                    fid >> 16,
++                    class >> 8,
++                    if base_class == 0x04 { "  <-- AUDIO CLASS" } else { "" }
++                );
++                count += 1;
++            }
++        }
++    }
++    let _ = writeln!(out, "NVIDIA_PCI_FUNCTIONS count={count}");
++}
++
++fn chainload() -> Status {
++    let volume = match boot_volume() {
++        Ok(volume) => volume,
++        Err(status) => {
++            crate::cprintln!("CMPUNLOCKER-PROBE: CHAIN_FAILED no boot volume {:?}", status);
++            return status;
++        }
++    };
++    let path = match CString16::try_from(UNLOCK_EFI_PATH) {
++        Ok(path) => path,
++        Err(_) => return Status::INVALID_PARAMETER,
++    };
++    let target = if file_exists(volume, UNLOCK_EFI_PATH) {
++        Some(path)
++    } else {
++        None
++    };
++    if let Some(path) = target {
++        crate::cprintln!("CMPUNLOCKER-PROBE: CHAINLOAD {UNLOCK_EFI_PATH}");
++        let handle = match image::load_from_volume(volume, &path) {
++            Ok(handle) => handle,
++            Err(status) => {
++                crate::cprintln!(
++                    "CMPUNLOCKER-PROBE: CHAIN_LOAD_FAILED {:?}; trying Windows Boot Manager",
++                    status
++                );
++                return fallback_windows(volume);
++            }
++        };
++        match boot::start_image(handle) {
++            Ok(()) => {
++                crate::cprintln!("CMPUNLOCKER-PROBE: CHAIN_RETURNED {UNLOCK_EFI_PATH}");
++                let _ = append_log(
++                    volume,
++                    &format!(
++                        "CHAIN_RESULT: {UNLOCK_EFI_PATH} returned (Windows did not take over).\n"
++                    ),
++                );
++                Status::SUCCESS
++            }
++            Err(error) => {
++                let status = error.status();
++                crate::cprintln!("CMPUNLOCKER-PROBE: CHAIN_START_FAILED {:?}", status);
++                let _ = append_log(
++                    volume,
++                    &format!("CHAIN_RESULT: start_image({UNLOCK_EFI_PATH}) failed: {status:?}\n"),
++                );
++                status
++            }
++        }
++    } else {
++        crate::cprintln!("CMPUNLOCKER-PROBE: UNLOCK_EFI_MISSING; trying Windows Boot Manager");
++        fallback_windows(volume)
++    }
++}
++
++/// Last resort: start Windows Boot Manager directly (no unlock this boot).
++fn fallback_windows(volume: Handle) -> Status {
++    match handoff::windows_prepared() {
++        Ok(prepared) => {
++            crate::cprintln!("CMPUNLOCKER-PROBE: CHAINLOAD Windows Boot Manager (unlock EFI not used)");
++            let _ = append_log(
++                volume,
++                "CHAIN_RESULT: unlock EFI unavailable; starting \\EFI\\Microsoft\\Boot\\bootmgfw.efi directly (this boot is NOT unlocked).\n",
++            );
++            handoff::start_prepared(prepared.image, false)
++        }
++        Err(status) => {
++            crate::cprintln!("CMPUNLOCKER-PROBE: CHAIN_FAILED {:?}", status);
++            let _ = append_log(
++                volume,
++                &format!("CHAIN_RESULT: chainload failed: {status:?}\n"),
++            );
++            status
++        }
++    }
++}
++
++pub fn entry() -> Status {
++    if let Err(error) = uefi::helpers::init() {
++        return error.status();
++    }
++    let quiet = load_option("--quiet") || load_option("--no-console");
++    if quiet {
++        crate::console::disable();
++    }
++    let _ = boot::set_watchdog_timer(0, 0x10000, None);
++    let no_chain = load_option("--no-chain");
++    crate::cprintln!(
++        "CMPUNLOCKER-PROBE: BEGIN version={} GPU_WRITES=0 READ_ONLY=1",
++        env!("CARGO_PKG_VERSION")
++    );
++
++    let mut out = String::new();
++    let _ = writeln!(out, "\n================================================================================");
++    let _ = writeln!(
++        out,
++        "CMPUNLOCKER-PROBE version={}  time={}  GPU_REGISTER_WRITES=0",
++        env!("CARGO_PKG_VERSION"),
++        timestamp()
++    );
++    let _ = writeln!(
++        out,
++        "Reads only: PCI config + BAR0 MMIO (0x8A000/0x8A008/0x88488/0x8800C/0x8A15C + windows)."
++    );
++    let _ = writeln!(out, "Log file: {PROBE_LOG_FILE}  (appended on every probe boot)");
++    let _ = writeln!(out, "================================================================================");
++
++    let volume = boot_volume();
++    let mut gpu_count = 0usize;
++    let mut gates: Vec<bool> = Vec::new();
++    match Pci::discover_nvidia_display() {
++        Ok(mut gpus) => {
++            gpu_count = gpus.len();
++            let _ = writeln!(out, "NVIDIA_DISPLAY_TARGETS={gpu_count}");
++            for (i, pci) in gpus.iter_mut().enumerate() {
++                match probe_gpu(i, pci, &mut out) {
++                    Ok(gate) => gates.push(gate),
++                    Err(status) => {
++                        let _ = writeln!(out, "GPU[{i}] probe error: {status:?}");
++                    }
++                }
++            }
++            if let Some(first) = gpus.first_mut() {
++                scan_nvidia_functions(first, &mut out);
++            }
++            drop(gpus);
++        }
++        Err(status) => {
++            let _ = writeln!(
++                out,
++                "NVIDIA_DISPLAY_TARGETS=0 (discovery status {status:?}); PCI config reads may be blocked by firmware."
++            );
++        }
++    }
++    let _ = writeln!(out, "\nPROBE_SUMMARY targets={gpu_count} gate_would_pass={gates:?}");
++    match volume {
++        Ok(v) => {
++            let chain_plan = if no_chain {
++                "none (--no-chain)"
++            } else if file_exists(v, UNLOCK_EFI_PATH) {
++                UNLOCK_EFI_PATH
++            } else {
++                "Windows Boot Manager fallback (unlock EFI missing)"
++            };
++            let _ = writeln!(out, "CHAIN_PLAN: {chain_plan}");
++            match append_log(v, &out) {
++                Ok(()) => crate::cprintln!("CMPUNLOCKER-PROBE: LOG_WRITTEN {PROBE_LOG_FILE}"),
++                Err(status) => crate::cprintln!("CMPUNLOCKER-PROBE: LOG_FAILED {:?}", status),
++            }
++        }
++        Err(status) => crate::cprintln!("CMPUNLOCKER-PROBE: NO_VOLUME {:?}", status),
++    }
++    crate::cprint!("{}", out);
++
++    if no_chain {
++        crate::cprintln!("CMPUNLOCKER-PROBE: DONE (--no-chain) GPU_WRITES=0");
++        return Status::SUCCESS;
++    }
++    let status = chainload();
++    crate::cprintln!("CMPUNLOCKER-PROBE: END {:?}", status);
++    status
++}
+diff --git a/windows/efi-rust/app/src/probe_bin.rs b/windows/efi-rust/app/src/probe_bin.rs
+new file mode 100644
+index 0000000..04ffa5f
+--- /dev/null
++++ b/windows/efi-rust/app/src/probe_bin.rs
+@@ -0,0 +1,8 @@
++// SPDX-License-Identifier: MIT
++#![no_std]
++#![no_main]
++use uefi::prelude::*;
++#[entry]
++fn main() -> Status {
++    cmp40_efi::probe::entry()
++}
+diff --git a/windows/efi-rust/core/src/pci.rs b/windows/efi-rust/core/src/pci.rs
+index c786ed3..66d87fe 100644
+--- a/windows/efi-rust/core/src/pci.rs
++++ b/windows/efi-rust/core/src/pci.rs
+@@ -112,6 +112,52 @@ pub fn find_all(io: &mut impl Config, encoding: Encoding, out: &mut [Bdf]) -> us
+     count
+ }
+ 
++/// Probe helper: every NVIDIA display function (vendor 10DE, base class 0x03)
++/// regardless of the current device ID (1F0B / 1F06 / 1F07 / ...). Read-only.
++/// Skips PCI-to-PCI bridges (header type != 0) so only endpoint functions match.
++pub fn find_all_nvidia_display(io: &mut impl Config, encoding: Encoding, out: &mut [Bdf]) -> usize {
++    let mut count = 0;
++    if out.is_empty() {
++        return 0;
++    }
++    let limit = if encoding == Encoding::Cf8 { 256 } else { 17 };
++    for bus in 0..limit {
++        for device in 0..32 {
++            let mut bdf = Bdf {
++                bus: bus as u8,
++                device,
++                function: 0,
++            };
++            let id = io.read32(bdf, 0);
++            if id == u32::MAX || id & 0xffff == 0xffff || id & 0xffff == 0 {
++                continue;
++            }
++            let header = io.read32(bdf, 0x0c);
++            if header == u32::MAX || (header >> 16) & 0x7f != 0 {
++                continue;
++            }
++            let functions = if header & 0x800000 != 0 { 8 } else { 1 };
++            for function in 0..functions {
++                bdf.function = function;
++                let identity = if function == 0 { id } else { io.read32(bdf, 0) };
++                if identity == u32::MAX || identity & 0xffff != 0x10de {
++                    continue;
++                }
++                let class = io.read32(bdf, 8);
++                if class == u32::MAX || (class >> 24) & 0xff != 0x03 {
++                    continue;
++                }
++                out[count] = bdf;
++                count += 1;
++                if count == out.len() {
++                    return count;
++                }
++            }
++        }
++    }
++    count
++}
++
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ pub enum BarError {
+     Unreadable,
