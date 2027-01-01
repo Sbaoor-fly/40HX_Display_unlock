@@ -1667,6 +1667,251 @@ def run_selftest(out_path: str | None = None) -> int:
         return ("audio merged EFI: legacy boot slot cleanup / AUDIO.CFG parse / v321_audio markers+mode / "
                 "HDAEXP parse / plan+commands / dry-run audio item / verify audio_result skip OK")
 
+    def t_upgrade_efi():
+        import shutil as _shutil
+        import tempfile as _tempfile
+
+        a_path = core.bundled_efi_path("v321_audio")
+        off_path = core.bundled_efi_path("v321")
+        sm_path = core.bundled_efi_path("v321_sm")
+        assert a_path and off_path and sm_path, "bundled EFI missing"
+        audio_sha = core.custom_audio_efi_sha()
+        off_sha = core.official_efi_sha()
+        sm_sha = core.custom_sm_efi_sha()
+        assert core._classify_esp_efi_kind("") == "missing"
+        assert core._classify_esp_efi_kind(off_sha) == "official"
+        assert core._classify_esp_efi_kind(sm_sha) == "custom_sm"
+        assert core._classify_esp_efi_kind(audio_sha) == "audio"
+        assert core._classify_esp_efi_kind("0" * 64) == "unknown"
+        assert "有声" in core.ESP_EFI_KIND_LABELS["audio"] and "旧版" in core.ESP_EFI_KIND_LABELS["official"]
+
+        tmp = Path(_tempfile.mkdtemp(prefix="cmp_upgrade_efi_"))
+        try:
+            # 1) 旧官方 EFI + 40HX 自己的 bootx64.efi → 升级为有声版，保留其它配置
+            root = tmp / "esp1"
+            d40 = root / "EFI" / "40HX"
+            dboot = root / "EFI" / "Boot"
+            d40.mkdir(parents=True)
+            dboot.mkdir(parents=True)
+            (d40 / "40HXUNLK.EFI").write_bytes(Path(off_path).read_bytes())
+            (dboot / "bootx64.efi").write_bytes(Path(off_path).read_bytes())
+            (d40 / "REBAR.CFG").write_bytes(core.REBAR_CFG_DISABLE)
+            (d40 / "DEVID.CFG").write_bytes(b"CMP40HX_DEVID_V1=1\n")
+            st0 = core._esp_efi_state_at(root)
+            assert st0["kind"] == "official" and st0["audio_cfg"] == "missing" and st0["sm_cfg"] == "missing", st0
+            r = core._upgrade_esp_efi_at(root, Path(a_path))
+            assert r["changed"] and not r["already"] and r["previous_kind"] == "official", r
+            assert r["boot_updated"] and not r["boot_skipped"], r
+            assert core.ESP_EFI_PATH in r["wrote"] and core.ESP_AUDIO_CFG in r["wrote"], r
+            assert r["audio_cfg"] == "enabled" and r["sm_cfg"] == "missing", r
+            assert (d40 / "40HXUNLK.EFI").read_bytes() == Path(a_path).read_bytes()
+            assert (dboot / "bootx64.efi").read_bytes() == Path(a_path).read_bytes()
+            assert (d40 / "AUDIO.CFG").read_bytes() == core.AUDIO_CFG_ENABLE
+            assert not (d40 / "SM.CFG").exists()
+            assert (d40 / "REBAR.CFG").read_bytes() == core.REBAR_CFG_DISABLE
+            assert (d40 / "DEVID.CFG").read_bytes() == b"CMP40HX_DEVID_V1=1\n"
+            assert not (dboot / "bootx64.efi.40hx.bak").exists()
+            st1 = core._esp_efi_state_at(root)
+            assert st1["kind"] == "audio" and st1["audio_cfg"] == "enabled" and st1["boot_sha256"] == audio_sha, st1
+            # 重复执行 → 已是最新，不写任何东西
+            r2 = core._upgrade_esp_efi_at(root, Path(a_path))
+            assert r2["already"] and not r2["changed"] and r2["wrote"] == [], r2
+
+            # 2) 旧自编译 SM 版 + bootx64 是 Windows 启动器（非 40HX）→ 只换 40HXUNLK.EFI + AUDIO.CFG，保留 SM.CFG、bootx64 不动
+            root2 = tmp / "esp2"
+            (root2 / "EFI" / "40HX").mkdir(parents=True)
+            (root2 / "EFI" / "Boot").mkdir(parents=True)
+            (root2 / "EFI" / "40HX" / "40HXUNLK.EFI").write_bytes(Path(sm_path).read_bytes())
+            boot_foreign = b"MZ" + b"windows-bootmgr" * 16
+            (root2 / "EFI" / "Boot" / "bootx64.efi").write_bytes(boot_foreign)
+            (root2 / "EFI" / "40HX" / "SM.CFG").write_bytes(core.SM_CFG_DISABLE)
+            r3 = core._upgrade_esp_efi_at(root2, Path(a_path))
+            assert r3["changed"] and r3["previous_kind"] == "custom_sm", r3
+            assert not r3["boot_updated"] and r3["boot_skipped"], r3
+            assert r3["sm_cfg"] == "disabled", r3
+            assert (root2 / "EFI" / "Boot" / "bootx64.efi").read_bytes() == boot_foreign
+            assert (root2 / "EFI" / "40HX" / "SM.CFG").read_bytes() == core.SM_CFG_DISABLE
+
+            # 3) 已是音频版 EFI 但 AUDIO.CFG=0 → 只补写 AUDIO.CFG=1
+            root2b = tmp / "esp2b"
+            (root2b / "EFI" / "40HX").mkdir(parents=True)
+            (root2b / "EFI" / "40HX" / "40HXUNLK.EFI").write_bytes(Path(a_path).read_bytes())
+            (root2b / "EFI" / "40HX" / "AUDIO.CFG").write_bytes(core.AUDIO_CFG_DISABLE)
+            r4 = core._upgrade_esp_efi_at(root2b, Path(a_path))
+            assert r4["changed"] and r4["wrote"] == [core.ESP_AUDIO_CFG], r4
+            assert (root2b / "EFI" / "40HX" / "AUDIO.CFG").read_bytes() == core.AUDIO_CFG_ENABLE
+
+            # 4) ESP 上没有 40HXUNLK.EFI → 明确报错提示先部署
+            root3 = tmp / "esp3"
+            root3.mkdir()
+            try:
+                core._upgrade_esp_efi_at(root3, Path(a_path))
+                raise AssertionError("missing ESP EFI should fail")
+            except RuntimeError as exc:
+                assert "未找到" in str(exc) and "部署" in str(exc), exc
+        finally:
+            _shutil.rmtree(tmp, ignore_errors=True)
+
+        # 源码 / 界面断言
+        try:
+            csrc = Path(core.__file__).read_text(encoding="utf-8")
+        except OSError:
+            csrc = ""
+        if csrc:
+            for needle in ("upgrade_efi_only", "esp_efi_state", "_upgrade_esp_efi_at", "_esp_efi_state_at",
+                           "_write_esp_file_verified", "只升级 EFI", "boot_updated", "ESP_EFI_KIND_LABELS"):
+                assert needle in csrc, needle
+        if not getattr(sys, "frozen", False):
+            import app as app_mod
+            asrc = Path(app_mod.__file__).read_text(encoding="utf-8")
+            assert "self.btn_upgrade_efi" in asrc and "只升级 EFI" in asrc
+            assert "_do_upgrade_efi" in asrc and "upgrade_efi_only" in asrc
+            assert "_after_upgrade_efi" in asrc
+        return "EFI-only upgrade: old official/custom_sm -> audio EFI + AUDIO.CFG=1; keeps SM/REBAR/DEVID/bootx64; idempotent OK"
+
+    def t_deploy_mode():
+        """v1.6.7：已安装 / 未安装判定 → 第一页「修改界面 / 安装界面」（纯逻辑 + 源码/界面结构断言）。"""
+        c = core.classify_deployment(True, True, True)
+        assert c["installed"] is True and not c["partial"], c
+        c = core.classify_deployment(False, False, True)
+        assert c["installed"] is False and not c["partial"], c
+        c = core.classify_deployment(False, False, False)
+        assert c["installed"] is None and "管理员" in c["notes"][0], c
+        c = core.classify_deployment(True, False, True)
+        assert c["installed"] is True and c["partial"] and "残留" in c["notes"][0], c
+        c = core.classify_deployment(False, True, True)
+        assert c["installed"] is True and c["partial"], c
+        assert core.deployment_mode({"installed": True}) == "modify"
+        assert core.deployment_mode({"installed": False}) == "install"
+        assert core.deployment_mode({"installed": None}) == "unknown"
+        assert core.deployment_mode(None) == "unknown"
+
+        st = {
+            "available": True, "installed": True, "partial": False,
+            "efi_exists": True, "efi_sha256": "a" * 64, "efi_size": 540160,
+            "efi_kind": "audio", "efi_label": "自编译音频版 FULL EFI（有声版）",
+            "audio_cfg": "enabled", "sm_cfg": "disabled", "rebar_cfg": "disabled", "devid_cfg": "missing",
+            "boot_entry_present": True, "boot_entry_first": True, "notes": [],
+        }
+        txt = core.deployment_state_summary(st)
+        assert "自编译音频版" in txt and "AUDIO.CFG=启用" in txt and "SM.CFG=关闭" in txt, txt
+        assert "BootOrder 第 1 位" in txt and "40HX Unlock" in txt, txt
+        st2 = dict(st, boot_entry_present=False, boot_entry_first=False, efi_exists=False, audio_cfg="missing")
+        txt2 = core.deployment_state_summary(st2)
+        assert "未注册" in txt2 and "没有" in txt2 and "AUDIO.CFG=未写入" in txt2, txt2
+        txt3 = core.deployment_state_summary({"available": False})
+        assert "管理员" in txt3, txt3
+
+        # deployment_state() 只读、不抛异常、字段完整（非管理员 / 真机都能调用）
+        live = core.deployment_state()
+        for k in ("installed", "partial", "available", "notes", "efi_exists", "efi_kind", "boot_entry_present",
+                  "audio_cfg", "sm_cfg", "rebar_cfg", "devid_cfg"):
+            assert k in live, k
+        assert live["installed"] in (True, False, None)
+        assert core.deployment_mode(live) in ("install", "modify", "unknown")
+        for k in ("dpplus", "gsp", "stripe_fix", "display_dev", "display_key"):
+            assert k in live, k
+
+        # 功能重设（不重装驱动）：目标 vs 当前 → 只改有差异的项
+        base = {
+            "efi_kind": "official", "audio_cfg": "disabled", "sm_cfg": "enabled",
+            "rebar_cfg": "disabled", "dpplus": False, "gsp": False, "display_dev": "1f0b",
+        }
+        p1 = core.plan_reapply({"audio": True, "sm_unlock": True, "dpplus": False, "gsp": False, "rebar": False}, base)
+        assert p1["need_efi"] and not p1["need_display"] and not p1["need_rebar"] and p1["want_kind"] == "audio", p1
+        assert not p1["noop"], p1
+        p2 = core.plan_reapply({"audio": False, "sm_unlock": True, "dpplus": True, "gsp": False, "rebar": False}, base)
+        assert (not p2["need_efi"]) and p2["need_display"] and (not p2["need_rebar"]), p2
+        p3 = core.plan_reapply({"audio": False, "sm_unlock": True, "dpplus": False, "gsp": False, "rebar": False}, base)
+        assert p3["noop"] and not p3["need_efi"] and not p3["need_display"], p3
+        st_audio = dict(base, efi_kind="audio", audio_cfg="enabled", sm_cfg="disabled")
+        p4 = core.plan_reapply({"audio": False, "sm_unlock": False, "dpplus": False, "gsp": False, "rebar": False}, st_audio)
+        assert p4["need_efi"] and p4["want_kind"] == "custom_sm" and not p4["need_display"], p4
+        p5 = core.plan_reapply({"audio": True, "sm_unlock": False, "dpplus": False, "gsp": False, "rebar": True}, st_audio)
+        assert (not p5["need_efi"]) and p5["need_rebar"] and (not p5["need_display"]), p5
+        p6 = core.plan_reapply({"audio": True, "sm_unlock": True, "dpplus": False, "gsp": False, "rebar": False}, st_audio)
+        assert p6["need_efi"] and not p6["need_display"], p6  # 音频保持但 SM.CFG 0 -> 1
+        p7 = core.plan_reapply({"audio": False, "sm_unlock": True, "dpplus": False, "gsp": True, "rebar": False}, base)
+        assert p7["gsp_effective"] is False and p7["warnings"] and p7["noop"], p7  # 1F0B 下 GSP 按关处理
+        st_2070 = dict(base, display_dev="1f07")
+        p8 = core.plan_reapply({"audio": False, "sm_unlock": True, "dpplus": False, "gsp": True, "rebar": False}, st_2070)
+        assert p8["gsp_effective"] is True and p8["need_display"] and not p8["warnings"], p8
+        st_unknown = dict(base, dpplus=None, gsp=None)
+        p9 = core.plan_reapply({"audio": False, "sm_unlock": True, "dpplus": False, "gsp": False, "rebar": False}, st_unknown)
+        assert p9["need_display"] and not p9["display_known"], p9  # 读不到当前显示配置 -> 重写
+
+        # 功能注册表（core.REAPPLY_FEATURES）：表驱动 plan / reapply / 界面；manual 条目不参与重设
+        reg = list(core.REAPPLY_FEATURES)
+        mod = core.reapply_modifiable_features()
+        man = core.reapply_manual_features()
+        assert len({f.key for f in reg}) == len(reg), "功能注册表 key 重复"
+        assert {f.key for f in mod} == {"audio", "dpplus", "gsp", "sm_unlock", "rebar"}, [f.key for f in mod]
+        assert {f.key for f in man} == {"devid", "boot", "tune", "driver"}, [f.key for f in man]
+        assert all(f.channel in ("efi", "policy", "display") for f in mod)
+        assert all(f.channel == "manual" and f.where for f in man)
+        for f in mod:
+            assert f.key in p3, f.key  # plan_reapply 输出包含每个可重设功能的目标值
+            assert f.label and f.hint and f.impact_label and f.impact_on and f.impact_off, f.key
+            assert f.default in (True, False), f.key
+            assert f.key not in ("devid", "boot", "tune", "driver"), f.key
+            if f.channel == "efi":
+                assert f.cfg_name and f.cfg_state_key and f.deploy_arg and (f.kind_on or f.kind_off), f.key
+            elif f.channel == "policy":
+                assert f.cfg_name and f.cfg_state_key and f.policy_arg, f.key
+            elif f.channel == "display":
+                assert f.apply_arg and f.state_key and f.short, f.key
+        assert "manual" not in {f.channel for f in mod}
+        # 注册表 read = 界面预填值：按当前状态反推目标 → 应无差异（noop）；读不到时返回 None
+        cur_targets = {f.key: bool(core.reapply_feature_current(f, base)) for f in mod}
+        assert cur_targets == {"audio": False, "dpplus": False, "gsp": False, "sm_unlock": True, "rebar": False}, cur_targets
+        p10 = core.plan_reapply(cur_targets, base)
+        assert p10["noop"] and not p10["warnings"], p10
+        by_key = {f.key: f for f in mod}
+        assert core.reapply_feature_current(by_key["audio"], st_audio) is True
+        assert core.reapply_feature_current(by_key["audio"], base) is False
+        assert core.reapply_feature_current(by_key["gsp"], st_unknown) is None
+        assert core.reapply_feature_current(by_key["dpplus"], st_unknown) is None
+        assert core.reapply_feature_current(by_key["rebar"], {"rebar_cfg": "missing"}) is None
+        assert core.reapply_feature_current(by_key["sm_unlock"], base) is True
+        # 每个 display 功能都参与 effective / need_display；每个 policy 功能都参与 need_policy
+        assert set(p8["effective"]) == {f.key for f in mod if f.channel == "display"}, p8
+        assert set(p5["need_policy"]) == {f.key for f in mod if f.channel == "policy"}, p5
+
+        if not getattr(sys, "frozen", False):
+            import app as app_mod
+
+            assert app_mod.PAGE_LAYOUT_INSTALL[0] == "oneshot"
+            assert app_mod.PAGE_LAYOUT_MODIFY[0] == "state"
+            assert "state" in app_mod.PAGE_LAYOUT_MODIFY and "restore" in app_mod.PAGE_LAYOUT_MODIFY
+            assert "state" not in app_mod.PAGE_LAYOUT_INSTALL and "restore" not in app_mod.PAGE_LAYOUT_INSTALL
+            assert "manual_sep" in app_mod.PAGE_LAYOUT_INSTALL and "manual_sep" not in app_mod.PAGE_LAYOUT_MODIFY
+            assert app_mod.PAGE_LAYOUT_INSTALL.index("tools") < app_mod.PAGE_LAYOUT_INSTALL.index("manual_sep")
+            # 无论安装界面还是修改界面：实用工具紧跟在“一键执行”下面，是下面第一个卡片
+            assert app_mod.PAGE_LAYOUT_INSTALL.index("tools") == app_mod.PAGE_LAYOUT_INSTALL.index("oneshot") + 1
+            assert app_mod.PAGE_LAYOUT_MODIFY.index("tools") == app_mod.PAGE_LAYOUT_MODIFY.index("oneshot") + 1
+            # 修改界面：“还原与清理”紧跟在“当前部署状态”下面
+            assert app_mod.PAGE_LAYOUT_MODIFY.index("restore") == app_mod.PAGE_LAYOUT_MODIFY.index("state") + 1
+            assert "oneshot" in app_mod.PAGE_LAYOUT_INSTALL and "oneshot" in app_mod.PAGE_LAYOUT_MODIFY
+            assert "note" in app_mod.PAGE_LAYOUT_INSTALL and "note" in app_mod.PAGE_LAYOUT_MODIFY
+            asrc = Path(app_mod.__file__).read_text(encoding="utf-8")
+            for needle in ("_apply_page_mode", "_apply_deploy_state", "_refresh_deploy_state",
+                           "_do_redetect_deploy", "_do_switch_page_mode", "_register_page_widget",
+                           "btn_page_redetect", "btn_page_switch", "lbl_page_mode", "lbl_deploy_state",
+                           "box_state_upgrade", "lbl_state_upgrade_hint",
+                           "当前部署状态", "还原与清理",
+                           "plan_reapply", "reapply_features", "box_state_upgrade",
+                           # 功能重设卡片由功能注册表驱动（不得再硬编码复选框列表）
+                           "REAPPLY_FEATURES", "reapply_modifiable_features", "reapply_manual_features",
+                           "reapply_feature_current", "ro_vars", "lbl_reapply_manual"):
+                assert needle in asrc, needle
+            # 状态卡黄色字只陈述异常状态：不再放“升级到有声版 / 启用音频输出”按钮，也不写解决办法
+            for bad in ("btn_state_upgrade", "点下面按钮", "升级到有声版（只升级 EFI）"):
+                assert bad not in asrc, bad
+            # 部署状态摘要 / 残留提示只描述状态，不给解决办法
+            for bad in ("建议点“一键执行”修复", "以管理员身份重新打开本工具后点"):
+                assert bad not in Path(core.__file__).read_text(encoding="utf-8"), bad
+        return "deploy mode: installed->modify / not installed->install / unknown->install(default); state summary OK; reapply plan OK"
+
     def t_utils():
         import os as _os
         import reset_all
@@ -1822,7 +2067,7 @@ def run_selftest(out_path: str | None = None) -> int:
             import app as app_mod
             asrc = Path(app_mod.__file__).read_text(encoding="utf-8")
             # 实用工具卡片放在“手动安装”分隔条上方；副标题不再写“与平台无关的小工具”
-            assert asrc.index("# 实用工具（OpenCL 注册表修复") < asrc.index("# 手动安装分隔条"), "utilities card must be above manual section"
+            assert app_mod.PAGE_LAYOUT_INSTALL.index("tools") < app_mod.PAGE_LAYOUT_INSTALL.index("manual_sep"), "utilities card must be above manual section"
             assert "（与平台无关的小工具）" not in asrc
         return "opencl dll discovery / registry write / power limit set+reject+restore / boot task / sources OK"
 
@@ -1856,6 +2101,8 @@ def run_selftest(out_path: str | None = None) -> int:
     chk("driver uninstall / progress popup / first-restart no notice / tab rename", t_driver_uninstall_progress)
     chk("J1 DP++ (passive DP->HDMI adapter) / DP++ stripe fix / display action combos", t_dpplus)
     chk("audio output (merged audio EFI: AUDIO.CFG / legacy slot cleanup / HDAEXP parse / plan / dry-run / verify)", t_audio_chain)
+    chk("EFI-only upgrade (old EFI -> audio version, other settings untouched)", t_upgrade_efi)
+    chk("deploy mode (installed -> modify UI / not installed -> install UI)", t_deploy_mode)
     chk("utilities (OpenCL registry repair + 220W power limit)", t_utils)
     lines.append("SELFTEST RESULT: " + ("PASS" if ok else "FAIL"))
     _write_report(lines, out_path)
@@ -1880,6 +2127,10 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
 
         def finish() -> None:
             try:
+                # v1.6.7：自检固定从「安装界面」开始检查（用户机若已安装部署也不影响），后面再模拟切到修改界面
+                win._page_mode_override = "install"
+                win._page_mode = "install"
+                win._apply_page_mode()
                 win.update_idletasks()
                 persist_ok = bool(win.persist_unlock.get()) and (
                     "永久解锁" in win.btn_one_click.cget("text")
@@ -1978,6 +2229,32 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and "audio_unlock" in win._collect_oneclick_opts()
                     and "启用音频输出" in win.btn_enable_audio.cget("text")
                     and "关闭音频输出" in win.btn_disable_audio.cget("text")
+                    and hasattr(win, "btn_upgrade_efi")
+                    and "只升级 EFI" in win.btn_upgrade_efi.cget("text")
+                    # v1.6.7：安装界面 / 修改界面（顶部横幅 + 重新检测 / 切换）
+                    and hasattr(win, "lbl_page_mode")
+                    and hasattr(win, "lbl_page_mode_hint")
+                    and hasattr(win, "btn_page_redetect")
+                    and hasattr(win, "btn_page_switch")
+                    and hasattr(win, "lbl_deploy_state")
+                    and "重新检测" in win.btn_page_redetect.cget("text")
+                    and hasattr(win, "box_state_upgrade")
+                    and hasattr(win, "lbl_state_upgrade_hint")
+                    and not hasattr(win, "btn_state_upgrade")
+                    # v1.6.8：功能重设（不重装驱动）
+                    and hasattr(win, "btn_reapply")
+                    and hasattr(win, "lbl_reapply")
+                    and hasattr(win, "ro_audio")
+                    and hasattr(win, "ro_dpplus")
+                    and hasattr(win, "ro_gsp")
+                    and hasattr(win, "ro_sm")
+                    and hasattr(win, "ro_rebar")
+                    and "应用重设" in win.btn_reapply.cget("text")
+                    # 功能重设复选框由功能注册表自动生成 + 只读提示（DEVID 等不在重设范围）
+                    and hasattr(win, "ro_vars")
+                    and len(win.ro_vars) == len(core.reapply_modifiable_features())
+                    and hasattr(win, "lbl_reapply_manual")
+                    and "DEVID" in win.lbl_reapply_manual.cget("text")
                     # v1.6.4：实用工具（OpenCL 注册表修复 · 功耗上限 220W）
                     and hasattr(win, "btn_repair_opencl")
                     and hasattr(win, "btn_power_220")
@@ -2016,6 +2293,100 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and hasattr(win, "lbl_devid")
                     and "DEVID" in win.lbl_devid.cget("text")
                 )
+                mode_ok = False
+                mode_detail = ""
+                try:
+                    fake_installed = {
+                        "installed": True, "partial": False, "available": True, "notes": [],
+                        "efi_exists": True, "efi_sha256": "a" * 64, "efi_size": 540160,
+                        "efi_kind": "audio", "efi_label": "自编译音频版 FULL EFI（有声版）",
+                        "boot_exists": True, "boot_sha256": "",
+                        "audio_cfg": "enabled", "sm_cfg": "disabled", "rebar_cfg": "disabled",
+                        "devid_cfg": "missing", "boot_entry_present": True, "boot_entry_first": True,
+                        "boot_guid": "{x}", "boot_order": [],
+                        "dpplus": True, "gsp": False, "stripe_fix": True,
+                        "display_dev": "1f07", "display_key": "0001",
+                    }
+                    fake_install = dict(
+                        fake_installed, installed=False, partial=False, efi_exists=False, efi_sha256="",
+                        efi_size=0, efi_kind="missing", efi_label="未找到 EFI", boot_entry_present=False,
+                        boot_entry_first=False, audio_cfg="missing", sm_cfg="missing", rebar_cfg="missing",
+                        devid_cfg="missing", notes=["ESP 上没有 40HXUNLK.EFI"],
+                    )
+                    win._page_mode_override = None
+                    win._apply_deploy_state(fake_installed)
+                    win.update_idletasks()
+                    def _card_shown(key: str) -> bool:
+                        item = (getattr(win, "_page_widgets", {}) or {}).get(key)
+                        return bool(item is not None and item[0].winfo_manager() == "pack")
+
+                    modify_ok = bool(
+                        win._page_mode == "modify"
+                        and _card_shown("restore") and _card_shown("state") and _card_shown("reapply")
+                        and not _card_shown("manual_sep") and not _card_shown("manual_note")
+                        and win.lbl_deploy_state.winfo_manager() == "pack"
+                        and "自编译音频版" in win.lbl_deploy_state.cget("text")
+                        and "修改" in win.lbl_page_mode.cget("text")
+                    )
+                    prefill_ok = bool(
+                        win.ro_audio.get() is True and win.ro_sm.get() is False
+                        and win.ro_rebar.get() is False and win.ro_dpplus.get() is True
+                        and win.ro_gsp.get() is False
+                    )
+                    win._apply_deploy_state(fake_install)
+                    win.update_idletasks()
+                    install_ok = bool(
+                        win._page_mode == "install"
+                        and _card_shown("oneshot") and _card_shown("manual_sep") and _card_shown("manual_note")
+                        and not _card_shown("restore") and not _card_shown("state")
+                        and win.btn_one_click.winfo_manager() == "pack"
+                        and "安装" in win.lbl_page_mode.cget("text")
+                    )
+                    win._do_switch_page_mode()
+                    win.update_idletasks()
+                    switched = bool(win._page_mode == "modify" and _card_shown("restore")
+                                    and not _card_shown("manual_sep"))
+                    win._do_switch_page_mode()
+                    win.update_idletasks()
+                    back = bool(win._page_mode == "install" and _card_shown("manual_sep")
+                                and not _card_shown("restore"))
+                    # 状态卡：旧版 EFI（不含音频）→ 黄色字只显示异常状态（无按钮、无解决办法）
+                    fake_old = dict(
+                        fake_installed, efi_kind="official", audio_cfg="missing", sm_cfg="enabled",
+                        efi_label="官方 v3.2.1 FULL EFI（旧版，不含音频）",
+                    )
+                    win._apply_deploy_state(fake_old)
+                    win.update_idletasks()
+                    old_txt = win.lbl_state_upgrade_hint.cget("text")
+                    old_ok = bool(
+                        win.box_state_upgrade.winfo_manager() == "pack"
+                        and "不含音频步骤" in old_txt
+                        and not any(w in old_txt for w in ("按钮", "点下面", "升级到", "即可", "重启后生效"))
+                        and not hasattr(win, "btn_state_upgrade")
+                        and win.ro_audio.get() is False and win.ro_sm.get() is True
+                    )
+                    # 音频版 EFI 但 AUDIO.CFG 未启用 → 黄色字只显示异常状态（无按钮、无解决办法）
+                    win._apply_deploy_state(dict(fake_installed, audio_cfg="disabled"))
+                    win.update_idletasks()
+                    off_txt = win.lbl_state_upgrade_hint.cget("text")
+                    audio_off_ok = bool(
+                        win.box_state_upgrade.winfo_manager() == "pack"
+                        and "AUDIO.CFG 未启用" in off_txt
+                        and not any(w in off_txt for w in ("按钮", "点下面", "启用音频输出", "即可", "重启后生效"))
+                    )
+                    # 音频版 + AUDIO.CFG=1 → 提示框隐藏
+                    win._apply_deploy_state(fake_installed)
+                    win.update_idletasks()
+                    audio_on_ok = bool(win.box_state_upgrade.winfo_manager() == "")
+                    mode_ok = bool(modify_ok and install_ok and switched and back
+                                   and old_ok and audio_off_ok and audio_on_ok and prefill_ok)
+                    mode_detail = (
+                        f"modify={modify_ok} install={install_ok} switch={switched} back={back} "
+                        f"old_hint={old_ok} audio_off={audio_off_ok} audio_on={audio_on_ok} prefill={prefill_ok}"
+                    )
+                except Exception as exc:
+                    mode_detail = f"{type(exc).__name__}: {exc}"
+
                 author_links = getattr(win, "author_link_labels", {}) or {}
 
                 def _author_link_text(key: str) -> str:
@@ -2048,6 +2419,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and bundled_installer_ok
                     and new_opts_ok
                     and layout_ok
+                    and mode_ok
                     and verify_ok
                     and author_ok
                 )
@@ -2088,6 +2460,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     f"export_verify_button={win.btn_export_verify.cget('text') if hasattr(win, 'btn_export_verify') else 'missing'}",
                     f"driver_hint={win.lbl_driver.cget('text')[:120] if hasattr(win, 'lbl_driver') else 'missing'}",
                     f"new_opts_ok={new_opts_ok} verify_ok={verify_ok} layout_ok={layout_ok}",
+                    f"mode_ok={mode_ok} {mode_detail} page_mode={win._page_mode}",
                     f"author_tab={author_ok} author_link={_author_link_text('author')}",
                     f"project_link={_author_link_text('project')}",
                     f"upstream_links=cat3399:{_author_link_text('cat3399')} cyridd:{_author_link_text('cyridd')}",

@@ -125,6 +125,16 @@ UPSTREAM_CAT3399_URL = "https://github.com/cat3399/cmp40hx-display-unlock"
 UPSTREAM_CYRIDD_URL = "https://github.com/Cyridd/cmpunlocker"
 
 
+# v1.6.7：第一页按部署状态显示「安装界面」（未安装）或「修改界面」（已安装）——卡片显示顺序
+PAGE_LAYOUT_INSTALL = (
+    "oneshot", "tools", "manual_sep", "manual_note", "display", "deploy", "audio", "tune", "note",
+)
+PAGE_LAYOUT_MODIFY = (
+    "state", "restore", "reapply", "audio", "deploy", "display", "tune", "oneshot", "tools", "note",
+)
+PAGE_CFG_TEXT = {"enabled": "启用", "disabled": "关闭", "missing": "未写入", "invalid": "无效"}
+
+
 class App(tk.Tk):
     def __init__(self, startup_popup: bool = True) -> None:
         super().__init__()
@@ -1260,6 +1270,8 @@ class App(tk.Tk):
         self._refresh_audio_hint()
         self._refresh_opencl_hint()
         self._refresh_power_hint()
+        # v1.6.7：按 ESP 上是否已有 40HX 解锁部署，自动切到「安装界面」或「修改界面」
+        self._refresh_deploy_state()
         # Gen3 登录任务查询需要 ~1 秒 PowerShell，放到后台线程，避免卡住界面。
         self._set_chip("gen3_task", "检测中…", GRAY)
         gen = self._env_gen
@@ -2015,14 +2027,269 @@ class App(tk.Tk):
     # ------------------------------------------------------------------ #
     # Tab 1 · 一键运行
     # ------------------------------------------------------------------ #
+    def _register_page_widget(self, key: str, widget: tk.Widget, **pack_kwargs) -> None:
+        """登记第一页卡片并 pack；_apply_page_mode 按当前模式（安装 / 修改）重新排序与显示隐藏。"""
+        opts: dict = {"fill": "x"}
+        opts.update(pack_kwargs)
+        widget.pack(**opts)
+        self._page_widgets[key] = (widget, opts)
+
+    def _build_page_banner(self, parent) -> None:
+        """第一页顶部横幅：显示当前是安装界面还是修改界面，并可重新检测 / 手动切换。"""
+        outer = tk.Frame(parent, bg=SOFT_BLUE, highlightthickness=1, highlightbackground=SOFT_BLUE_BORDER)
+        outer.pack(fill="x", pady=(0, 8))
+        body = tk.Frame(outer, bg=SOFT_BLUE)
+        body.pack(fill="x", padx=14, pady=10)
+        right = tk.Frame(body, bg=SOFT_BLUE)
+        right.pack(side="right", padx=(12, 0))
+        left = tk.Frame(body, bg=SOFT_BLUE)
+        left.pack(side="left", fill="both", expand=True)
+        self.lbl_page_mode = tk.Label(
+            left, text="安装界面（正在检测部署状态…）", font=(self.font, 11, "bold"),
+            bg=SOFT_BLUE, fg="#1e3a8a", anchor="w",
+        )
+        self.lbl_page_mode.pack(fill="x")
+        self.lbl_page_mode_hint = tk.Label(
+            left,
+            text="正在读取 ESP 上的解锁 EFI、策略文件与固件启动项，判断当前是“安装界面”还是“修改界面”…",
+            font=(self.font, 9), bg=SOFT_BLUE, fg="#1e40af", anchor="w", justify="left", wraplength=0,
+        )
+        self.lbl_page_mode_hint.pack(fill="x", pady=(2, 0))
+        self._wrap_label(self.lbl_page_mode_hint, min_wrap=260, pad=10)
+        self.btn_page_redetect = self._btn(right, "重新检测", self._do_redetect_deploy, "secondary", small=True, action=False)
+        self.btn_page_redetect.pack(fill="x")
+        self._attach_tooltip(
+            self.btn_page_redetect,
+            "重新读取 ESP 上的解锁 EFI、策略文件（AUDIO / SM / REBAR / DEVID.CFG）与固件启动项 “40HX Unlock”，"
+            "据此判断显示安装界面还是修改界面",
+        )
+        self.btn_page_switch = self._btn(right, "切换为修改界面", self._do_switch_page_mode, "ghost", small=True, action=False)
+        self.btn_page_switch.pack(fill="x", pady=(6, 0))
+        self._attach_tooltip(
+            self.btn_page_switch,
+            "手动切换显示：“安装界面”是第一页的首次安装步骤，“修改界面”是已安装后的功能开关与维护；"
+            "检测到已安装 / 未安装时默认自动选择，点“恢复自动界面”回到自动",
+        )
+
+    def _apply_page_mode(self) -> None:
+        """按当前模式（install / modify）重新排列第一页卡片，并刷新顶部横幅与部署状态卡。"""
+        order = PAGE_LAYOUT_MODIFY if self._page_mode == "modify" else PAGE_LAYOUT_INSTALL
+        cards = getattr(self, "_page_widgets", None) or {}
+        for w, _opts in cards.values():
+            w.pack_forget()
+        for key in order:
+            item = cards.get(key)
+            if item is not None:
+                w, opts = item
+                w.pack(**opts)
+        self._update_page_banner()
+        self._update_deploy_state_card()
+        try:
+            self._tab_yview[0] = 0.0
+            cvs = getattr(self, "_tab_canvases", None) or []
+            if cvs:
+                cvs[0].yview_moveto(0.0)
+        except Exception:
+            pass
+
+    def _update_page_banner(self) -> None:
+        lbl = getattr(self, "lbl_page_mode", None)
+        if lbl is None:
+            return
+        st = self._deploy_state
+        detected = core.deployment_mode(st) if st else "unknown"
+        mode = getattr(self, "_page_mode", "install")
+        override = getattr(self, "_page_mode_override", None)
+        if mode == "modify":
+            if override and detected != "modify":
+                title = "手动切换 · 修改界面（未检测到已安装部署）"
+                hint = "当前显示修改 / 维护界面；点右边“恢复自动界面”回到按检测结果选择的安装界面"
+            else:
+                title = "已检测到 40HX 解锁部署 · 修改模式"
+                hint = (
+                    f"当前 EFI：{st.get('efi_label') or '未知'}（SHA256 {str(st.get('efi_sha256') or '')[:12]}…）· "
+                    f"音频={PAGE_CFG_TEXT.get(str(st.get('audio_cfg') or 'missing'), '?')} · "
+                    f"SM={PAGE_CFG_TEXT.get(str(st.get('sm_cfg') or 'missing'), '?')} · "
+                    "下面的开关会修改当前部署（改完重启生效，可随时回滚 / 清除）"
+                )
+        elif override and detected == "modify":
+            title = "手动切换 · 安装界面（检测到已有解锁部署）"
+            hint = "当前显示首次安装步骤；点右边“恢复自动界面”回到修改界面"
+        elif not st:
+            title = "安装界面（正在检测部署状态…）"
+            hint = "正在读取 ESP 上的解锁 EFI、策略文件与固件启动项，判断当前是“安装界面”还是“修改界面”…"
+        elif detected == "unknown":
+            title = "无法检测部署状态 · 默认安装界面"
+            hint = "无法读取 ESP / 固件启动项（通常需要管理员权限）；以管理员身份运行后点“重新检测”可自动判断已安装 / 未安装"
+        else:
+            title = "未检测到 40HX 解锁部署 · 安装模式"
+            hint = (
+                "ESP 上没有 40HXUNLK.EFI，也没有 “40HX Unlock” 启动项；下面的步骤会完成首次安装"
+                "（已装过但没识别到？点右边“重新检测”，或手动“切换为修改界面”）"
+            )
+        lbl.configure(text=title)
+        hint_lbl = getattr(self, "lbl_page_mode_hint", None)
+        if hint_lbl is not None:
+            hint_lbl.configure(text=hint)
+        sw = getattr(self, "btn_page_switch", None)
+        if sw is not None:
+            if override:
+                sw.configure(text="恢复自动界面")
+            elif mode == "modify":
+                sw.configure(text="切换为安装界面")
+            else:
+                sw.configure(text="切换为修改界面")
+
+    def _update_deploy_state_card(self) -> None:
+        lbl = getattr(self, "lbl_deploy_state", None)
+        if lbl is None:
+            return
+        st = self._deploy_state
+        if not st:
+            lbl.configure(text="正在检测部署状态…", fg=MUTED)
+            return
+        try:
+            text = core.deployment_state_summary(st)
+        except Exception as exc:
+            text = f"无法生成部署状态摘要：{type(exc).__name__}: {exc}"
+        if st.get("installed") is True:
+            fg = AMBER if st.get("partial") else OK
+        elif st.get("installed") is False:
+            fg = MUTED
+        else:
+            fg = AMBER
+        lbl.configure(text=text, fg=fg)
+        box = getattr(self, "box_state_upgrade", None)
+        if box is not None:
+            kind = str(st.get("efi_kind") or "missing")
+            old_efi = bool(
+                st.get("available") and st.get("installed") and st.get("efi_exists")
+                and kind in ("official", "custom_sm", "unknown")
+            )
+            audio_not_on = bool(
+                st.get("available") and kind == "audio" and st.get("audio_cfg") != "enabled"
+            )
+            # 黄色字只陈述异常状态：不写解决办法、点哪个按钮
+            hint = ""
+            if old_efi:
+                hint = (
+                    "当前解锁 EFI（" + str(st.get("efi_label") or "旧版或未知 EFI")
+                    + "）不含音频步骤（旧版 EFI）。"
+                )
+            elif audio_not_on:
+                hint = (
+                    "自编译音频版 FULL EFI 已部署，但 AUDIO.CFG 未启用（"
+                    + str(st.get("audio_cfg") or "missing") + "）。"
+                )
+            if hint:
+                self.lbl_state_upgrade_hint.configure(text=hint)
+                if box.winfo_manager() == "":
+                    box.pack(fill="x", pady=(6, 0))
+            elif box.winfo_manager() != "":
+                box.pack_forget()
+
+    def _refresh_deploy_state(self) -> None:
+        """后台读取部署状态（ESP 上的解锁 EFI / 策略文件 / 启动项），完成后自动切到安装或修改界面。"""
+        if getattr(self, "_deploy_probe_running", False):
+            self._deploy_probe_again = True
+            return
+        self._deploy_probe_running = True
+
+        def _work() -> None:
+            try:
+                try:
+                    st = core.deployment_state()
+                except Exception as exc:
+                    st = {"installed": None, "available": False, "notes": [f"检测失败：{type(exc).__name__}: {exc}"]}
+                self.ui_call(lambda s=st: self._apply_deploy_state(s))
+            finally:
+                self._deploy_probe_running = False
+                if getattr(self, "_deploy_probe_again", False):
+                    self._deploy_probe_again = False
+                    self.ui_call(self._refresh_deploy_state)
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _apply_deploy_state(self, st: dict) -> None:
+        self._deploy_state = st
+        detected = core.deployment_mode(st)
+        auto_mode = "modify" if detected == "modify" else "install"
+        # 手动切换目标 == 当前自动检测结果时视为“自动”，不再标记为手动
+        if self._page_mode_override == auto_mode:
+            self._page_mode_override = None
+        mode = self._page_mode_override or auto_mode
+        changed = mode != getattr(self, "_page_mode", "install")
+        self._page_mode = mode
+        self._prefill_reapply_targets()
+        if changed:
+            if mode == "modify":
+                self.log(f"检测到已安装 40HX 解锁部署（{st.get('efi_label') or '未知 EFI'}）→ 切换到修改界面", "info")
+            elif detected == "unknown":
+                self.log("无法读取 ESP / 固件启动项（需要管理员权限）→ 暂按安装界面显示", "warn")
+            else:
+                self.log("未检测到 40HX 解锁部署（ESP 上没有 40HXUNLK.EFI / 启动项）→ 显示安装界面", "info")
+            self._apply_page_mode()
+        else:
+            self._update_page_banner()
+            self._update_deploy_state_card()
+
+    def _do_redetect_deploy(self) -> None:
+        self._refresh_deploy_state()
+
+    def _do_switch_page_mode(self) -> None:
+        st = self._deploy_state or {}
+        detected = core.deployment_mode(st) if st else "unknown"
+        auto_mode = "modify" if detected == "modify" else "install"
+        if getattr(self, "_page_mode_override", None):
+            self._page_mode_override = None
+            target = auto_mode
+        else:
+            target = "install" if self._page_mode == "modify" else "modify"
+            self._page_mode_override = None if target == auto_mode else target
+        if target != self._page_mode:
+            self._page_mode = target
+            self._apply_page_mode()
+        else:
+            self._update_page_banner()
+
     def _build_tab_install(self) -> None:
         inner = self._scrollable(self.tab_install)
         tab = tk.Frame(inner, bg=BG)
         tab.pack(fill="both", expand=True, padx=4, pady=10)
+        self._page_widgets: dict[str, tuple[tk.Widget, dict]] = {}
+        self._page_mode = "install"
+        self._page_mode_override = None
+        self._deploy_state = None
+        self._deploy_probe_running = False
+        self._deploy_probe_again = False
+        # v1.6.8：功能注册表（core.REAPPLY_FEATURES）驱动的“功能重设”目标复选框
+        # （独立变量，不改动一键卡片里的勾选；以后注册表里加条目会自动生成复选框）
+        self.ro_vars: dict[str, tk.BooleanVar] = {}
+        for feat in core.reapply_modifiable_features():
+            var = tk.BooleanVar(value=bool(feat.default))
+            self.ro_vars[feat.key] = var
+            if feat.attr:
+                setattr(self, feat.attr, var)
 
+        # v1.6.7：按 ESP 上是否已有 40HX 解锁部署，第一页在「安装界面」与「修改界面」之间自动切换
+        self._build_page_banner(tab)
+        self._card_oneshot(tab)
+        self._card_state(tab)
+        self._card_reapply(tab)
+        self._card_restore(tab)
+        self._card_manual_sep(tab)
+        self._card_display(tab)
+        self._card_deploy(tab)
+        self._card_audio(tab)
+        self._card_tune(tab)
+        self._card_tools(tab)
+        self._card_note(tab)
+        self._apply_page_mode()
+
+    def _card_oneshot(self, parent) -> None:
         # 一键卡片（浅蓝高亮）
-        outer = tk.Frame(tab, bg=SOFT_BLUE, highlightthickness=1, highlightbackground=SOFT_BLUE_BORDER)
-        outer.pack(fill="x", pady=(0, 8))
+        outer = tk.Frame(parent, bg=SOFT_BLUE, highlightthickness=1, highlightbackground=SOFT_BLUE_BORDER)
+        self._register_page_widget("oneshot", outer, pady=(0, 8))
         body = tk.Frame(outer, bg=SOFT_BLUE)
         body.pack(fill="x", padx=14, pady=10)
         # 先 pack 右侧按钮列，再 pack 左侧说明，避免左侧 expand 把按钮挤出可见区域
@@ -2187,17 +2454,201 @@ class App(tk.Tk):
 
         self.btn_one_click = self._btn(right, "▶ 一键执行（含永久解锁）", self._one_click, "primary")
         self.btn_one_click.pack(fill="x")
-        self.btn_clear_all = self._btn(right, "清除所有改动", self._do_clear_all, "danger")
-        self.btn_clear_all.pack(fill="x", pady=(8, 0))
+
+
+    def _card_state(self, parent) -> None:
+        """修改界面专用：当前部署状态卡（EFI 种类 / SHA256、策略文件、启动项与置顶情况）。"""
+        b = self._card(parent)
+        self._register_page_widget("state", b.master, pady=(0, 8))
+        self._card_title(
+            b,
+            "当前部署状态",
+            "实时读取 ESP 上的解锁 EFI / 策略文件 / 固件启动项（点上方“重新检测”刷新）",
+            details="读取内容：\n"
+            "• \\EFI\\40HX\\40HXUNLK.EFI 是否存在、属于官方 v3.2.1 / 自编译 SM 版 / 自编译音频版 / 旧版或未知（按 SHA256 判断）；\n"
+            "• 策略文件 \\EFI\\40HX\\AUDIO.CFG（音频步骤）、SM.CFG（36 / 34 SM）、REBAR.CFG、DEVID.CFG（2070 / 2060S 模式）；\n"
+            "• 固件启动项 “40HX Unlock” 是否已注册、是否排在 BootOrder 第 1 位。\n"
+            "注意：在“安装界面 / 修改界面”之间切换只改变界面显示，不会修改任何设置。",
+        )
+        self.lbl_deploy_state = tk.Label(
+            b, text="正在检测部署状态…", font=(self.font, 9), bg=CARD, fg=MUTED,
+            anchor="w", justify="left", wraplength=0,
+        )
+        self.lbl_deploy_state.pack(fill="x")
+        self._wrap_label(self.lbl_deploy_state, min_wrap=260)
+        # 黄色提示：只显示异常状态（旧版 EFI 不含音频步骤 / 音频版但 AUDIO.CFG 未启用），不放按钮、不写解决办法
+        self.box_state_upgrade = tk.Frame(b, bg=CARD)
+        self.lbl_state_upgrade_hint = tk.Label(
+            self.box_state_upgrade, text="", font=(self.font, 9), bg=CARD, fg=AMBER,
+            anchor="w", justify="left", wraplength=0,
+        )
+        self.lbl_state_upgrade_hint.pack(fill="x")
+        self._wrap_label(self.lbl_state_upgrade_hint, min_wrap=260)
+        self.box_state_upgrade.pack(fill="x", pady=(6, 0))
+        self.box_state_upgrade.pack_forget()
+
+    def _prefill_reapply_targets(self) -> None:
+        """按当前部署状态预填“功能重设”复选框（遍历 core.REAPPLY_FEATURES，读不到当前值的跳过）。"""
+        st = self._deploy_state or {}
+        if not st or not st.get("available") or not st.get("efi_exists"):
+            return
+        ro_vars = getattr(self, "ro_vars", None)
+        if not ro_vars:
+            return
+        for feat in core.reapply_modifiable_features():
+            var = ro_vars.get(feat.key)
+            if var is None:
+                continue
+            cur = core.reapply_feature_current(feat, st)
+            if cur is not None:
+                var.set(bool(cur))
+
+    def _card_reapply(self, parent) -> None:
+        """修改界面专用：功能重设（不重装驱动）——勾选目标功能，只重写有差异的 EFI / 策略 / 显示配置。"""
+        b = self._card(parent)
+        self._register_page_widget("reapply", b.master, pady=(0, 8))
+        self._card_title(
+            b,
+            "功能重设（不重装驱动）",
+            "勾选想要的功能：只重写 ESP 上的解锁 EFI / 策略文件与显示配置（V19 · DP++ · GSP）；不重装驱动、不改 DEVID、不动电源与任务",
+            details="适用场景：旧版本部署想开 J1 DP++（被动 DP→HDMI 转接线）、想开音频输出、想切换 SM 解锁（34 ↔ 36 SM）"
+            "或开关 ReBAR，但不想重装驱动、不想重跑整套一键流程。\n"
+            "执行时按上面勾选的目标与当前部署比较，只改有差异的部分：\n"
+            "• 解锁 EFI：音频开 → 自编译音频版 FULL EFI + AUDIO.CFG=1（SM 由“开启 SM 解锁”决定）；"
+            "音频关 → 官方 FULL EFI（SM 开）或自编译 SM 版（SM 关）+ AUDIO.CFG=0；\n"
+            "• 显示配置（仅当 J1 DP++ / GSP 目标与当前不同时）：内置官方 40HXInstaller.exe -display-enable* 先 -display-disable 复位，"
+            "再写 V19 / DP++ 镜像 + 16 显示键 + 备份 + DISPLAY.CFG（含显存恒频补丁）；\n"
+            "• REBAR.CFG：按“ReBAR（实验性）”写 1 / 0。\n"
+            "不会做：安装 / 重装 / 卸载驱动、改 DEVID（2070 / 2060S 模式）、改电源计划 / 计划任务 / 启动项顺序、改其它注册表键。\n"
+            "重启后生效；请先确认已装好对应驱动（1F0B 魔改驱动或 1F07 / 1F06 官方驱动）。",
+        )
+        # 复选框由功能注册表 core.REAPPLY_FEATURES 自动生成：以后加可重设功能只需在注册表加一条
+        for feat in core.reapply_modifiable_features():
+            self._check(b, feat.label, self.ro_vars[feat.key], hint=feat.hint, pady=(6, 0))
+        manual = core.reapply_manual_features()
+        if manual:
+            self.lbl_reapply_manual = self._hint(
+                b,
+                "不在重设范围（需用对应卡片）：" + "；".join(
+                    f"{f.label} → {f.where}" for f in manual
+                ),
+                pady=(8, 0),
+            )
+        row_r = tk.Frame(b, bg=CARD)
+        row_r.pack(fill="x", pady=(10, 0))
+        self.btn_reapply = self._btn(row_r, "▶ 应用重设（不重装驱动）", self._do_reapply, "primary")
+        self.btn_reapply.pack(side="left")
+        self._attach_tooltip(
+            self.btn_reapply,
+            "按勾选的功能与当前部署的差异，只重写 ESP 上的解锁 EFI / SM.CFG / AUDIO.CFG / REBAR.CFG 与（需要时）显示配置"
+            "（V19 / DP++ / GSP）；不重装驱动、不改 DEVID、不动电源与任务；重启后生效",
+        )
+        self.lbl_reapply = self._status_label(
+            b,
+            text="勾选目标功能后点“应用重设”：只改有差异的 EFI / 策略文件 / 显示配置，不重装驱动，重启后生效",
+            fg=MUTED,
+        )
+
+    def _do_reapply(self) -> None:
+        if not self._require_admin():
+            return
+        if self.busy:
+            messagebox.showinfo("请稍候", "当前有任务正在执行，请等待完成。", parent=self)
+            return
+        feats = core.reapply_modifiable_features()
+        targets = {f.key: bool(self.ro_vars[f.key].get()) for f in feats}
+        st = self._deploy_state or {}
+        plan = None
+        try:
+            if st:
+                plan = core.plan_reapply(targets, st)
+        except Exception:
+            plan = None
+        if plan is not None and plan.get("noop"):
+            self.lbl_reapply.configure(text="✔ 当前部署已与所选功能一致，无需重设", fg=OK)
+            messagebox.showinfo("无需重设", "当前部署已经与所选功能一致，无需重设。", parent=self)
+            return
+        # 确认框的影响说明同样由注册表生成：每个功能一行 + 本次实际会改动的通道
+        impacts = [
+            f"{f.impact_label}：" + (f.impact_on if targets[f.key] else f.impact_off)
+            for f in feats
+        ]
+        touched = []
+        efi_cfgs = [f.cfg_name for f in feats if f.channel == "efi" and f.cfg_name]
+        if efi_cfgs:
+            touched.append("解锁 EFI / " + " / ".join(efi_cfgs))
+        touched.extend(f.cfg_name for f in feats if f.channel == "policy" and f.cfg_name)
+        disp_short = [f.short for f in feats if f.channel == "display"]
+        disp_tail = (
+            "，以及（仅当 " + " / ".join(disp_short) + " 与当前不同时）显示配置" if disp_short else ""
+        )
+        impacts.append("只改有差异的项：" + " / ".join(touched) + disp_tail)
+        impacts.append("不重装驱动、不改 DEVID、不动电源计划 / 计划任务 / 启动项顺序；重启后生效")
+        warnings = [
+            "需要重新写入 ESP 上的解锁 EFI / 显示配置（数秒）；请确认 ESP 已备份，并有核显 / 远程桌面 / 恢复 U 盘",
+            "J1 DP++ 只适合显示器插 J1 DP 口并用无源（被动）DP→HDMI 转接线 / 转接头；原生 DP 显示器或 J5 不要开",
+            "ReBAR 部分主板开启后可能黑屏；未签名自编译 EFI 在 Secure Boot 开启时可能不加载",
+        ]
+        if plan is not None and plan.get("warnings"):
+            warnings = list(plan["warnings"]) + warnings
+        if not self._confirm_impacts("确认应用功能重设（不重装驱动）", "按所选功能重写有差异的 EFI / 策略文件 / 显示配置，不重装驱动。", impacts, warnings=warnings):
+            return
+
+        def task():
+            return core.reapply_features(targets, log=self.log)
+
+        self.run_task("功能重设（不重装驱动）", task, on_done=self._after_reapply)
+
+    def _after_reapply(self, res: dict) -> None:
+        parts = []
+        if res.get("efi_changed"):
+            parts.append("解锁 EFI / SM.CFG / AUDIO.CFG")
+        if res.get("rebar_changed"):
+            parts.append("REBAR.CFG")
+        if res.get("display_changed"):
+            parts.append("显示配置（V19 / DP++ / GSP）")
+        if not parts:
+            self.lbl_reapply.configure(text="✔ 当前部署已与所选功能一致，无需重设", fg=OK)
+            messagebox.showinfo("无需重设", "当前部署已经与所选功能一致，无需重设。", parent=self)
+            return
+        self.lbl_reapply.configure(text="✔ 功能重设完成：" + "、".join(parts) + "；重启后生效", fg=OK)
+        self.log("功能重设完成：" + "、".join(parts) + "；未重装驱动、未改 DEVID / 电源 / 任务。", "ok")
+        self._refresh_env()
+        messagebox.showinfo(
+            "功能重设完成（重启后生效）",
+            "已按所选功能重写：" + "、".join(parts) + "。\n\n"
+            "没有重装驱动、没有改 DEVID、没有动电源计划 / 计划任务 / 启动项顺序。\n\n"
+            "请用“开始菜单 → 重启”重启电脑（不要用“关机再开”，快速启动可能跳过）；重启后再看“当前部署状态”确认。",
+            parent=self,
+        )
+
+    def _card_restore(self, parent) -> None:
+        """修改界面专用：还原与清理（回滚 / 清除所有改动 / 卸载显卡驱动）。"""
+        b = self._card(parent)
+        self._register_page_widget("restore", b.master, pady=(0, 8))
+        self._card_title(
+            b,
+            "还原与清理",
+            "回滚全部改动 · 清除所有改动（回到安装前）· 卸载显卡驱动",
+            details="“清除所有改动”= 一键还原（等同 40HX Reset All）：清除显示配置、解锁 EFI 与启动项、Gen3 / 电源 / 快速启动设置、"
+            "计划任务、旧驱动残留和工具数据，回到使用本工具之前的状态；清除前会自动完整备份。\n"
+            "“回滚全部改动”= 按备份逐项恢复本工具写过的改动。\n"
+            "“卸载显卡驱动”= 彻底卸载当前 NVIDIA 驱动（停止 NVIDIA 服务、删除 DriverStore 里的驱动包、清理显示类键残留，先备份）。\n"
+            "清除 / 卸载后重启可能没有显示输出，请先准备核显 / 远程桌面 / 恢复 U 盘。",
+        )
+        row = tk.Frame(b, bg=CARD)
+        row.pack(fill="x")
+        self.btn_clear_all = self._btn(row, "清除所有改动", self._do_clear_all, "danger")
+        self.btn_clear_all.pack(side="left")
         self._attach_tooltip(
             self.btn_clear_all,
             "一键还原（等同 40HX Reset All）：清除显示配置、解锁 EFI 与启动项、Gen3 / 电源 / 快速启动设置、"
             "计划任务、旧驱动残留和工具数据，回到使用本工具之前的状态；清除前会自动完整备份。"
             "清除后重启可能没有显示输出，请先准备核显 / 远程桌面 / 恢复 U 盘",
         )
-        self._btn(right, "回滚全部改动", self._rollback_all, "danger").pack(fill="x", pady=(8, 0))
-        self.btn_uninstall_driver = self._btn(right, "卸载显卡驱动", self._do_uninstall_driver, "danger")
-        self.btn_uninstall_driver.pack(fill="x", pady=(8, 0))
+        self._btn(row, "回滚全部改动", self._rollback_all, "danger").pack(side="left", padx=(8, 0))
+        self.btn_uninstall_driver = self._btn(row, "卸载显卡驱动", self._do_uninstall_driver, "danger")
+        self.btn_uninstall_driver.pack(side="left", padx=(8, 0))
         self._attach_tooltip(
             self.btn_uninstall_driver,
             "彻底卸载当前 NVIDIA 显卡驱动（等同第三方“显卡驱动卸载”加强版）：停止 NVIDIA 服务、"
@@ -2205,60 +2656,19 @@ class App(tk.Tk):
             "卸载后屏幕可能闪黑、分辨率变化，需要重启；重启后再点“一键执行”重装官方驱动并重写解锁键",
         )
 
-        # 实用工具（OpenCL 注册表修复 · 功耗上限）
-        b = self._card(tab)
-        self._card_title(
-            b,
-            "实用工具",
-            "OpenCL 注册表修复 · 显卡功耗上限 220W",
-            details="OpenCL 注册表修复（移植自社区 fix_opencl.bat）：\n"
-            "• 在 C:\\Windows\\System32\\DriverStore\\FileRepository 里找最新的 nvopencl64.dll（以及同目录 nvopencl32.dll）；\n"
-            "• 写注册表 HKLM\\SOFTWARE\\Khronos\\OpenCL\\Vendors：\"<dll 完整路径>\"=0（32 位写到 WOW6432Node）；\n"
-            "• 只写这两条注册表值，不改任何文件；重启后 OpenCL 程序（GPU 计算 / 渲染软件）即可识别 NVIDIA 显卡。\n"
-            "功耗上限 220W（移植自社区 220W 开关）：\n"
-            "• 用 nvidia-smi -i <GPU> -pl <瓦数> 立刻设置（默认 184W，最大 220W；可调范围由显卡 VBIOS 决定）；\n"
-            "• “功耗上限设为 220W”会同时注册开机任务 “40HX Power Limit 220W”（开机 +20 秒由 SYSTEM 重新设置一次，因为功耗上限重启后会恢复默认）；\n"
-            "• “恢复默认功耗”把每张卡设回驱动默认值（nvidia-smi 的 power.default_limit）并移除该开机任务；\n"
-            "• 只是驱动层设置，不改 VBIOS / 熔丝；“清除所有改动”也会删掉该开机任务。",
-        )
-        row_u1 = tk.Frame(b, bg=CARD)
-        row_u1.pack(fill="x")
-        self.btn_repair_opencl = self._btn(row_u1, "修复 OpenCL 注册表", self._do_repair_opencl, "secondary")
-        self.btn_repair_opencl.pack(side="left")
-        self._attach_tooltip(
-            self.btn_repair_opencl,
-            "魔改 / 精简版驱动下 OpenCL 程序找不到 NVIDIA 显卡时用：把 DriverStore 里最新的 nvopencl64.dll（及同目录 nvopencl32.dll）"
-            "登记到 Khronos\\OpenCL\\Vendors 注册表。只写两条注册表值，不改文件；重启后生效",
-        )
-        self.lbl_opencl = self._status_label(b, text="OpenCL：检测中…", fg=MUTED, pady=(4, 0))
-        row_u2 = tk.Frame(b, bg=CARD)
-        row_u2.pack(fill="x", pady=(8, 0))
-        self.btn_power_220 = self._btn(row_u2, "功耗上限设为 220W", self._do_power_220, "secondary")
-        self.btn_power_220.pack(side="left")
-        self._attach_tooltip(
-            self.btn_power_220,
-            "用 nvidia-smi 把显卡功耗上限从默认 184W 提到 220W（显卡允许的最大值），并注册开机任务 “40HX Power Limit 220W”"
-            "（开机 +20 秒自动重新设置；功耗上限重启后会恢复默认）。提高功耗会增加发热与供电压力，按需使用",
-        )
-        self.btn_power_restore = self._btn(row_u2, "恢复默认功耗", self._do_power_restore, "ghost")
-        self.btn_power_restore.pack(side="left", padx=(8, 0))
-        self._attach_tooltip(
-            self.btn_power_restore,
-            "把每张显卡的功耗上限改回驱动默认值（nvidia-smi 的 power.default_limit，通常 184W），并移除开机任务 “40HX Power Limit 220W”",
-        )
-        self._btn(row_u2, "刷新功耗状态", self._do_power_status, "ghost", small=True).pack(side="left", padx=(8, 0))
-        self.lbl_power = self._status_label(b, text="功耗上限：检测中…", fg=MUTED, pady=(4, 0))
 
+    def _card_manual_sep(self, parent) -> None:
+        """安装界面专用：自动安装与分步手动安装之间的分隔条与提示。"""
         # 手动安装分隔条（v1.4.6）：把自动安装（一键卡片）与下面的分步手动操作隔开
-        sep = tk.Frame(tab, bg=BG)
-        sep.pack(fill="x", pady=(10, 6))
+        sep = tk.Frame(parent, bg=BG)
+        self._register_page_widget("manual_sep", sep, pady=(10, 6))
         tk.Frame(sep, bg=BORDER, height=1).pack(side="left", fill="x", expand=True, pady=10)
         tk.Label(
             sep, text="手 动 安 装", font=(self.font, 10, "bold"), bg=BG, fg="#92400e", padx=10
         ).pack(side="left")
         tk.Frame(sep, bg=BORDER, height=1).pack(side="left", fill="x", expand=True, pady=10)
         self.lbl_manual_sep = tk.Label(
-            tab,
+            parent,
             text="⚠ 无特殊情况不需要手动安装：一键执行已包含下面全部步骤；仅在排查 / 修复时再分步手动操作。",
             font=(self.font, 9),
             bg=SOFT_AMBER,
@@ -2269,11 +2679,15 @@ class App(tk.Tk):
             padx=14,
             pady=6,
         )
-        self.lbl_manual_sep.pack(fill="x", pady=(0, 8))
+        self._register_page_widget("manual_note", self.lbl_manual_sep, pady=(0, 8))
         self._wrap_label(self.lbl_manual_sep, min_wrap=260, pad=28)
 
+
+
+    def _card_display(self, parent) -> None:
         # 注册表覆盖
-        b = self._card(tab)
+        b = self._card(parent)
+        self._register_page_widget("display", b.master, pady=(0, 8))
         self._card_title(
             b,
             "注册表覆盖（官方显示配置 -display-enable）",
@@ -2296,8 +2710,11 @@ class App(tk.Tk):
         self._btn(row, "回滚注册表", self._do_rollback, "secondary").pack(side="left", padx=(8, 0))
         self.lbl_apply = self._status_label(b, text="未执行", fg=MUTED)
 
+
+    def _card_deploy(self, parent) -> None:
         # 部署与启动项
-        b = self._card(tab)
+        b = self._card(parent)
+        self._register_page_widget("deploy", b.master, pady=(0, 8))
         self._card_title(
             b,
             "部署与启动项（官方 v3.2.1 FULL EFI）",
@@ -2320,8 +2737,26 @@ class App(tk.Tk):
         self._btn(row2, "设为日常解锁", self._do_install_daily, "ghost").pack(side="left")
         self._btn(row2, "查看启动项", self._do_boot_status, "ghost").pack(side="left", padx=(8, 0))
         self.lbl_boot = self._status_label(b, text="", fg=MUTED)
+
+
+    def _card_audio(self, parent) -> None:
+        """音频输出（HDA 暴露）卡：启用 / 关闭 / 只升级 EFI + 状态。"""
+        b = self._card(parent)
+        self._register_page_widget("audio", b.master, pady=(0, 8))
+        self._card_title(
+            b,
+            "音频输出（HDA 暴露）",
+            "启用 → 10DE:10F9 音频设备 · 关闭 → 普通解锁 EFI · 只升级 EFI → 旧版升级到有声版",
+            details="音频步骤已合并进自编译音频版 FULL EFI（由 \\EFI\\40HX\\AUDIO.CFG 控制，默认关闭）：\n"
+            "• “启用音频输出”：ESP 上的 40HXUNLK.EFI（及 40HX 的 bootx64.efi）刷成自编译音频版 + AUDIO.CFG=1；\n"
+            "• “关闭音频输出”：按当前 SM 选择刷回普通 EFI（官方 / 自编译 SM 版）+ AUDIO.CFG=0；\n"
+            "• “只升级 EFI”：只替换 EFI 文件 + AUDIO.CFG=1，不动启动项 / BootOrder / REBAR.CFG / SM.CFG / 显示配置与注册表；\n"
+            "• 每次开机在 “40HX Unlock” 内：复核 7 项前提 → 写一次易失寄存器 0x8A15C=0x4000000F → 照常解锁 → "
+            "给 10DE:10F9 分配资源（扩根端口窗口 1 MiB）→ 进入 Windows；全部是临时改动，重启 / 断电自动复原。\n"
+            "• HDMI / DP 出声还需要显示输出已解锁（V19 / 显示配置）。",
+        )
         row_a = tk.Frame(b, bg=CARD)
-        row_a.pack(fill="x", pady=(8, 0))
+        row_a.pack(fill="x")
         self.btn_enable_audio = self._btn(row_a, "启用音频输出", self._do_enable_audio, "secondary")
         self.btn_enable_audio.pack(side="left")
         self._attach_tooltip(
@@ -2336,10 +2771,21 @@ class App(tk.Tk):
             self.btn_disable_audio,
             "按当前 SM 选择刷回普通解锁 EFI（官方 / 自编译 SM 版）并写 AUDIO.CFG=0，清理旧版 “40HX HDA” 启动项；下次开机不再有 40HX 音频",
         )
+        self.btn_upgrade_efi = self._btn(row_a, "只升级 EFI", self._do_upgrade_efi, "secondary")
+        self.btn_upgrade_efi.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            self.btn_upgrade_efi,
+            "旧版 → 有声版：只把 ESP 上的解锁 EFI 换成最新自编译音频版 FULL EFI（SM 可切换 + 音频合并）并写 AUDIO.CFG=1；"
+            "不运行官方安装器，不动启动项 / BootOrder、REBAR.CFG、SM.CFG、显示配置与注册表。"
+            "适合旧版本（官方 v3.2.1 / 自编译 SM 版等）用户只换 EFI 升级到有声版；重启后生效",
+        )
         self.lbl_audio = self._status_label(b, text="音频输出（HDA 暴露）：检测中…", fg=MUTED, pady=(4, 0))
 
+
+    def _card_tune(self, parent) -> None:
         # 常用调优
-        b = self._card(tab)
+        b = self._card(parent)
+        self._register_page_widget("tune", b.master, pady=(0, 8))
         self._card_title(
             b,
             "常用调优",
@@ -2509,9 +2955,58 @@ class App(tk.Tk):
             "之后才能重新尝试。",
         )
 
+
+    def _card_tools(self, parent) -> None:
+        # 实用工具（OpenCL 注册表修复 · 功耗上限）
+        b = self._card(parent)
+        self._register_page_widget("tools", b.master, pady=(0, 8))
+        self._card_title(
+            b,
+            "实用工具",
+            "OpenCL 注册表修复 · 显卡功耗上限 220W",
+            details="OpenCL 注册表修复（移植自社区 fix_opencl.bat）：\n"
+            "• 在 C:\\Windows\\System32\\DriverStore\\FileRepository 里找最新的 nvopencl64.dll（以及同目录 nvopencl32.dll）；\n"
+            "• 写注册表 HKLM\\SOFTWARE\\Khronos\\OpenCL\\Vendors：\"<dll 完整路径>\"=0（32 位写到 WOW6432Node）；\n"
+            "• 只写这两条注册表值，不改任何文件；重启后 OpenCL 程序（GPU 计算 / 渲染软件）即可识别 NVIDIA 显卡。\n"
+            "功耗上限 220W（移植自社区 220W 开关）：\n"
+            "• 用 nvidia-smi -i <GPU> -pl <瓦数> 立刻设置（默认 184W，最大 220W；可调范围由显卡 VBIOS 决定）；\n"
+            "• “功耗上限设为 220W”会同时注册开机任务 “40HX Power Limit 220W”（开机 +20 秒由 SYSTEM 重新设置一次，因为功耗上限重启后会恢复默认）；\n"
+            "• “恢复默认功耗”把每张卡设回驱动默认值（nvidia-smi 的 power.default_limit）并移除该开机任务；\n"
+            "• 只是驱动层设置，不改 VBIOS / 熔丝；“清除所有改动”也会删掉该开机任务。",
+        )
+        row_u1 = tk.Frame(b, bg=CARD)
+        row_u1.pack(fill="x")
+        self.btn_repair_opencl = self._btn(row_u1, "修复 OpenCL 注册表", self._do_repair_opencl, "secondary")
+        self.btn_repair_opencl.pack(side="left")
+        self._attach_tooltip(
+            self.btn_repair_opencl,
+            "魔改 / 精简版驱动下 OpenCL 程序找不到 NVIDIA 显卡时用：把 DriverStore 里最新的 nvopencl64.dll（及同目录 nvopencl32.dll）"
+            "登记到 Khronos\\OpenCL\\Vendors 注册表。只写两条注册表值，不改文件；重启后生效",
+        )
+        self.lbl_opencl = self._status_label(b, text="OpenCL：检测中…", fg=MUTED, pady=(4, 0))
+        row_u2 = tk.Frame(b, bg=CARD)
+        row_u2.pack(fill="x", pady=(8, 0))
+        self.btn_power_220 = self._btn(row_u2, "功耗上限设为 220W", self._do_power_220, "secondary")
+        self.btn_power_220.pack(side="left")
+        self._attach_tooltip(
+            self.btn_power_220,
+            "用 nvidia-smi 把显卡功耗上限从默认 184W 提到 220W（显卡允许的最大值），并注册开机任务 “40HX Power Limit 220W”"
+            "（开机 +20 秒自动重新设置；功耗上限重启后会恢复默认）。提高功耗会增加发热与供电压力，按需使用",
+        )
+        self.btn_power_restore = self._btn(row_u2, "恢复默认功耗", self._do_power_restore, "ghost")
+        self.btn_power_restore.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            self.btn_power_restore,
+            "把每张显卡的功耗上限改回驱动默认值（nvidia-smi 的 power.default_limit，通常 184W），并移除开机任务 “40HX Power Limit 220W”",
+        )
+        self._btn(row_u2, "刷新功耗状态", self._do_power_status, "ghost", small=True).pack(side="left", padx=(8, 0))
+        self.lbl_power = self._status_label(b, text="功耗上限：检测中…", fg=MUTED, pady=(4, 0))
+
+
+    def _card_note(self, parent) -> None:
         # 注意事项（短提示条）
-        outer = tk.Frame(tab, bg=SOFT_AMBER, highlightthickness=1, highlightbackground=SOFT_AMBER_BORDER)
-        outer.pack(fill="x")
+        outer = tk.Frame(parent, bg=SOFT_AMBER, highlightthickness=1, highlightbackground=SOFT_AMBER_BORDER)
+        self._register_page_widget("note", outer)
         note = tk.Label(
             outer,
             text="⚠ 动手前请先看：不要手动设 RmDisableGsp=1（会蓝屏 0x3B）· 不要往显卡寄存器写数据（会卡死）· "
@@ -2527,6 +3022,7 @@ class App(tk.Tk):
         )
         note.pack(fill="x")
         self._wrap_label(note, min_wrap=260, pad=28)
+
 
     # ------------------------------------------------------------------ #
     # Tab 2 · 验证与文档
@@ -3150,6 +3646,69 @@ class App(tk.Tk):
         self.txt_boot.delete("1.0", "end")
         self.txt_boot.insert("1.0", (text or "（无输出）").strip())
         self.txt_boot.configure(state="disabled")
+
+    def _do_upgrade_efi(self) -> None:
+        if not self._require_admin():
+            return
+        if self.busy:
+            messagebox.showinfo("请稍候", "当前有任务正在执行，请等待完成。", parent=self)
+            return
+        cur = core.esp_efi_state()
+        cur_label = cur.get("label") if cur.get("available") else "无法读取（需要管理员）"
+        cur_sha = cur.get("sha256") or ""
+        cur_note = f"（SHA256 {cur_sha[:12]}…）" if cur_sha else ""
+        target_sha = core.custom_audio_efi_sha()
+        if not self._confirm_impacts(
+            "确认只升级 EFI（旧版 → 有声版）",
+            "只替换 ESP 上的解锁 EFI 为最新自编译音频版 FULL EFI 并写 AUDIO.CFG=1；其它设置全部保留。",
+            [
+                f"当前 ESP 上的 EFI：{cur_label}{cur_note}",
+                f"写入 \\EFI\\40HX\\40HXUNLK.EFI（目标：自编译音频版 FULL EFI，SHA256 {target_sha[:12]}…）",
+                "若 \\EFI\\Boot\\bootx64.efi 当前也是 40HX EFI，则同步替换；若是 Windows 启动器或不存在则保持不动",
+                "只写 \\EFI\\40HX\\AUDIO.CFG=1；保留 SM.CFG、REBAR.CFG、DEVID.CFG 等现有配置",
+                "不运行官方安装器：不改启动项 / BootOrder、不动显示配置与注册表、不重装驱动；旧版 “40HX Unlock” 启动项继续可用",
+                "重启后生效：每次开机在 “40HX Unlock” 内 音频暴露 → 解锁 → 给 10DE:10F9 分配资源 → Windows；可随时点“关闭音频输出”恢复普通 EFI",
+            ],
+            warnings=[
+                "会重新写入 ESP 上的解锁 EFI（约数秒）；请确认 ESP 已备份，并有核显 / 远程桌面 / 恢复 U 盘",
+                "音频步骤是对显示引擎相关寄存器的单次易失写入：最坏情况是当次开机黑屏 / 花屏，强制断电重启即恢复；"
+                "也可在开机时进 BIOS 启动菜单选 Windows Boot Manager 跳过；未签名自编译 EFI 在 Secure Boot 开启时可能不加载",
+            ],
+        ):
+            return
+
+        def task():
+            return core.upgrade_efi_only(log=self.log)
+
+        self.run_task("只升级 EFI（旧版 → 有声版）", task, on_done=self._after_upgrade_efi)
+
+    def _after_upgrade_efi(self, res: dict) -> None:
+        self.audio_unlock.set(True)
+        self._save_cfg()
+        self._refresh_audio_hint()
+        if res.get("already"):
+            self.lbl_boot.configure(text="✔ ESP 上的 EFI 已是音频版（AUDIO.CFG=1），无需升级", fg=OK)
+            messagebox.showinfo(
+                "已是最新",
+                "ESP 上的解锁 EFI 已经是自编译音频版（有声版），且 AUDIO.CFG=1，无需重复升级。",
+                parent=self,
+            )
+            return
+        prev = res.get("previous_label") or "旧版 EFI"
+        self.lbl_boot.configure(text=f"✔ 只升级 EFI 完成：{prev} → 自编译音频版（AUDIO.CFG=1）；重启后生效", fg=OK)
+        self._refresh_env()
+        boot_note = ("已同步 \\EFI\\Boot\\bootx64.efi；" if res.get("boot_updated")
+                     else "未改 \\EFI\\Boot\\bootx64.efi（不是 40HX EFI 或不存在）；")
+        messagebox.showinfo(
+            "EFI 已升级（重启后生效）",
+            f"已只升级 EFI：\n  原 EFI：{prev}\n  新 EFI：自编译音频版 FULL EFI（有声版）+ AUDIO.CFG=1\n\n"
+            f"只替换了 EFI 文件（{boot_note}）并写 AUDIO.CFG=1；\n"
+            "未改动启动项 / BootOrder、REBAR.CFG、SM.CFG、显示配置与注册表。\n\n"
+            "请用“开始菜单 → 重启”重启电脑（不要用“关机再开”，快速启动可能跳过）。\n"
+            "重启后 Windows 里应出现 NVIDIA High Definition Audio / 显示器音频输出，把默认播放设备切到显示器即可。\n\n"
+            "想关闭：点“关闭音频输出”。",
+            parent=self,
+        )
 
     def _refresh_audio_hint(self) -> None:
         lbl = getattr(self, "lbl_audio", None)

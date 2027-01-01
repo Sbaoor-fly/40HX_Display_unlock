@@ -35,7 +35,7 @@ import winreg
 from pathlib import Path
 
 APP_NAME = "小小怪40HX一键解锁工具"
-APP_VERSION = "1.6.5"
+APP_VERSION = "1.6.8"
 REPO_URL = "https://github.com/cat3399/cmp40hx-display-unlock"
 UPSTREAM_URL = "https://github.com/Cyridd/cmpunlocker"
 COMMUNITY_PACKAGE = "40HX-Silent-Boot-v3.1.0"
@@ -3614,7 +3614,7 @@ def shutdown_restart(delay_seconds: int = 5, notice: str | None = None, notice_t
 # 说明：以下定义在运行时覆盖本文件前部的旧版同名实现，保留旧常量与旧解析器
 #       以兼容自检；新逻辑全部使用官方 40HXInstaller v3.2.1。
 # =========================================================================== #
-APP_VERSION = "1.6.5"
+APP_VERSION = "1.6.8"
 
 V321_DIR_REL = "assets/vendor/v321"
 ESP_EFI_PATH = r"\EFI\40HX\40HXUNLK.EFI"
@@ -5287,9 +5287,11 @@ def _audio_deploy_state() -> dict:
             sha = hashlib.sha256(efi_p.read_bytes()).hexdigest() if efi_p.is_file() else ""
     except Exception:
         return out
+    kind = _classify_esp_efi_kind(sha)
     out.update({
         "available": True, "cfg_raw": raw_cfg, "cfg": parse_audio_cfg(raw_cfg),
         "efi_sha": sha, "audio_efi": bool(sha and sha == custom_audio_efi_sha()),
+        "efi_kind": kind, "efi_label": ESP_EFI_KIND_LABELS.get(kind, "旧版或未知 EFI"),
     })
     return out
 
@@ -5332,6 +5334,13 @@ def audio_output_status() -> str:
         return "AUDIO.CFG 内容无效（请重新一键执行）"
     if audio_efi and cfg == "missing":
         return "未启用（AUDIO.CFG 缺失，音频版 EFI 默认跳过音频步骤）"
+    if audio_efi and cfg == "disabled":
+        return "未启用（AUDIO.CFG=0；可点“启用音频输出”开启）"
+    kind = st.get("efi_kind") or "missing"
+    if kind == "missing":
+        return "未启用（ESP 上未找到 40HXUNLK.EFI；请先部署 EFI 或一键执行）"
+    if kind in ("official", "custom_sm", "unknown"):
+        return f"未启用（ESP 上为{st.get('efi_label') or '旧版或未知 EFI'}；可点“只升级 EFI”升级到有声版）"
     return "未启用"
 
 
@@ -5375,6 +5384,665 @@ def disable_audio_output(log=None) -> dict:
     _log(log, "音频输出已关闭：已刷回普通解锁 EFI 并写 AUDIO.CFG=0；下次开机回到 “40HX Unlock → Windows”"
               "（不再执行音频暴露；本次开机内的音频仍有效到重启）。", "ok")
     return {"enabled": False, "removed_legacy": removed}
+
+
+# --------------------------------------------------------------------------- #
+# 只升级 EFI：旧版 EFI → 有声版（自编译音频版 FULL EFI + AUDIO.CFG=1）
+# 只写 ESP 上的 EFI（40HXUNLK.EFI 与 40HX 自己的 bootx64.efi）与 AUDIO.CFG；
+# 不运行官方安装器，不动启动项 / BootOrder、REBAR.CFG、SM.CFG、显示配置与注册表。
+# --------------------------------------------------------------------------- #
+ESP_EFI_KIND_LABELS = {
+    "audio": "自编译音频版 FULL EFI（有声版）",
+    "custom_sm": "自编译 SM 解锁可切换 FULL EFI（旧版，不含音频）",
+    "official": "官方 v3.2.1 FULL EFI（旧版，不含音频）",
+    "unknown": "旧版或未知 EFI",
+    "missing": "未找到 EFI",
+}
+
+
+def _classify_esp_efi_kind(sha: str) -> str:
+    """按 SHA256 识别 ESP 上已部署 EFI：audio / custom_sm / official / unknown / missing。"""
+    if not sha:
+        return "missing"
+    if sha == custom_audio_efi_sha():
+        return "audio"
+    if sha == custom_sm_efi_sha():
+        return "custom_sm"
+    if sha == official_efi_sha():
+        return "official"
+    return "unknown"
+
+
+def _esp_efi_state_at(root: Path) -> dict:
+    """只读：按 ESP 根目录（如 Z: / 测试临时目录）读取当前部署的 EFI、bootx64 与策略文件。"""
+    root = Path(root)
+    efi = root / ESP_EFI_PATH.lstrip("\\")
+    boot = root / "EFI" / "Boot" / "bootx64.efi"
+    efi_b = efi.read_bytes() if efi.is_file() else b""
+    boot_b = boot.read_bytes() if boot.is_file() else b""
+    sha = hashlib.sha256(efi_b).hexdigest() if efi_b else ""
+    bsha = hashlib.sha256(boot_b).hexdigest() if boot_b else ""
+    kind = _classify_esp_efi_kind(sha)
+    au = root / ESP_AUDIO_CFG.lstrip("\\")
+    sm = root / ESP_SM_CFG.lstrip("\\")
+    au_raw = au.read_bytes() if au.is_file() else None
+    sm_raw = sm.read_bytes() if sm.is_file() else None
+    return {
+        "available": True,
+        "efi_exists": bool(efi_b),
+        "sha256": sha,
+        "size": len(efi_b),
+        "kind": kind,
+        "label": ESP_EFI_KIND_LABELS.get(kind, "旧版或未知 EFI"),
+        "boot_exists": bool(boot_b),
+        "boot_sha256": bsha,
+        "audio_cfg": parse_audio_cfg(au_raw),
+        "audio_cfg_raw": au_raw,
+        "sm_cfg": parse_sm_cfg(sm_raw),
+        "sm_cfg_raw": sm_raw,
+    }
+
+
+def esp_efi_state() -> dict:
+    """只读：ESP 上当前部署的 EFI / bootx64 / AUDIO.CFG / SM.CFG（供界面显示与确认框）。"""
+    return _esp_efi_state()
+
+
+def _esp_efi_state() -> dict:
+    """只读：挂载 ESP 读取当前部署的 EFI / bootx64 / AUDIO.CFG / SM.CFG（失败返回 available=False）。"""
+    out = {
+        "available": False, "efi_exists": False, "sha256": "", "size": 0,
+        "kind": "missing", "label": ESP_EFI_KIND_LABELS["missing"],
+        "boot_exists": False, "boot_sha256": "",
+        "audio_cfg": "missing", "audio_cfg_raw": None,
+        "sm_cfg": "missing", "sm_cfg_raw": None,
+    }
+    try:
+        with _esp_mounted(None) as letter:
+            out.update(_esp_efi_state_at(Path(f"{letter}:")))
+    except Exception:
+        pass
+    return out
+
+
+def classify_deployment(efi_exists: bool, boot_entry_present: bool, esp_available: bool) -> dict:
+    """纯逻辑：由「ESP 有解锁 EFI / 有 40HX Unlock 启动项 / 能否读取 ESP」判定是否已安装。
+
+    installed: True=已安装（修改界面）False=未安装（安装界面）None=无法判断（非管理员 / 挂载失败）。
+    partial: 只检测到 EFI 或只检测到启动项（异常：部署不完整）。
+    """
+    efi = bool(efi_exists)
+    boot = bool(boot_entry_present)
+    notes: list[str] = []
+    if efi or boot:
+        partial = efi != boot
+        if partial:
+            notes.append(
+                "检测到残留部署（只找到 " + ("解锁 EFI" if efi else "“40HX Unlock” 启动项")
+                + "，缺少" + ("“40HX Unlock” 启动项" if efi else "解锁 EFI") + "）"
+            )
+        return {"installed": True, "partial": partial, "notes": notes}
+    if esp_available:
+        notes.append("ESP 上没有 40HXUNLK.EFI，也没有 “40HX Unlock” 启动项")
+        return {"installed": False, "partial": False, "notes": notes}
+    notes.append("无法读取 ESP（需要管理员权限），无法判断是否已安装")
+    return {"installed": None, "partial": False, "notes": notes}
+
+
+def deployment_mode(state: dict | None) -> str:
+    """由 deployment_state() 结果给出界面模式：modify / install / unknown。"""
+    inst = (state or {}).get("installed")
+    if inst is True:
+        return "modify"
+    if inst is False:
+        return "install"
+    return "unknown"
+
+
+def deployment_state() -> dict:
+    """只读：汇总是否已经安装 40HX 解锁部署（供界面决定「安装界面 / 修改界面」）。
+
+    需要管理员权限（挂载 ESP 读文件 + bcdedit 读固件启动项）；读不到时 installed=None。
+    """
+    out: dict = {
+        "installed": None, "partial": False, "available": False, "notes": [],
+        "efi_exists": False, "efi_sha256": "", "efi_size": 0,
+        "efi_kind": "missing", "efi_label": ESP_EFI_KIND_LABELS["missing"],
+        "boot_exists": False, "boot_sha256": "",
+        "audio_cfg": "missing", "sm_cfg": "missing", "rebar_cfg": "missing", "devid_cfg": "missing",
+        "boot_entry_present": False, "boot_entry_first": False, "boot_guid": "",
+        "boot_order": [],
+        "dpplus": None, "gsp": None, "stripe_fix": None, "display_dev": "", "display_key": "",
+    }
+    # 1) ESP 上的解锁 EFI / bootx64 / 策略文件
+    try:
+        with _esp_mounted(None) as letter:
+            root = Path(f"{letter}:")
+            st = _esp_efi_state_at(root)
+            rb = root / ESP_REBAR_CFG.lstrip("\\")
+            dv = root / ESP_DEVID_CFG.lstrip("\\")
+            st["rebar_cfg"] = parse_rebar_cfg(rb.read_bytes() if rb.is_file() else None)
+            st["devid_cfg"] = parse_devid_cfg(dv.read_bytes() if dv.is_file() else None)
+        out.update({
+            "available": True,
+            "efi_exists": st["efi_exists"], "efi_sha256": st["sha256"], "efi_size": st["size"],
+            "efi_kind": st["kind"], "efi_label": st["label"],
+            "boot_exists": st["boot_exists"], "boot_sha256": st["boot_sha256"],
+            "audio_cfg": st["audio_cfg"], "sm_cfg": st["sm_cfg"],
+            "rebar_cfg": st["rebar_cfg"], "devid_cfg": st["devid_cfg"],
+        })
+    except Exception:
+        pass
+    # 2) 固件启动项 “40HX Unlock” 及 BootOrder 是否置顶
+    try:
+        be = unlock_boot_entry()
+        out["boot_entry_present"] = bool(be.get("present"))
+        out["boot_guid"] = be.get("guid") or ""
+        if out["boot_entry_present"]:
+            order = boot_display_order() or []
+            out["boot_order"] = order
+            out["boot_entry_first"] = bool(
+                order and order[0].lower() == (be.get("guid") or "").lower()
+            )
+    except Exception:
+        pass
+    # 2b) 当前显示配置（J1 DP++ 镜像 / GSP / 显存恒频）：只读注册表，读不到为 None
+    try:
+        cmp_keys = [k for k in _enum_display_class_keys() if k.get("cmp")]
+        if cmp_keys:
+            k0 = cmp_keys[0]
+            vb = vbios_state(_reg_query_binary(f"{CLASS_ROOT}\\{k0['index']}", "vbios"))
+            out["dpplus"] = bool(vb.get("dpplus"))
+            out["stripe_fix"] = bool(vb.get("patched"))
+            out["gsp"] = bool(_display_gsp_active(str(k0["index"])))
+            out["display_dev"] = str(k0.get("dev") or "")
+            out["display_key"] = str(k0["index"])
+    except Exception:
+        pass
+    cls = classify_deployment(out["efi_exists"], out["boot_entry_present"], out["available"])
+    out["installed"] = cls["installed"]
+    out["partial"] = cls["partial"]
+    out["notes"] = cls["notes"]
+    return out
+
+
+def deployment_state_summary(st: dict) -> str:
+    """给界面「当前部署状态」卡的只读文本摘要（多行）。"""
+    st = st or {}
+    if not st.get("available"):
+        return ("无法读取 ESP / 固件启动项（需要管理员权限），无法判断是否已安装。")
+    def _cfg(v) -> str:
+        return {"enabled": "启用", "disabled": "关闭", "missing": "未写入", "invalid": "内容无效"}.get(
+            str(v or "missing"), str(v)
+        )
+    lines = []
+    if st.get("efi_exists"):
+        lines.append(
+            f"解锁 EFI：{st.get('efi_label') or '未知'}（{int(st.get('efi_size') or 0):,} 字节 · "
+            f"SHA256 {str(st.get('efi_sha256') or '')[:12]}…）"
+        )
+    else:
+        lines.append("解锁 EFI：ESP 上没有 \\EFI\\40HX\\40HXUNLK.EFI")
+    lines.append(
+        "策略文件：AUDIO.CFG=" + _cfg(st.get("audio_cfg"))
+        + " · SM.CFG=" + _cfg(st.get("sm_cfg"))
+        + " · REBAR.CFG=" + _cfg(st.get("rebar_cfg"))
+        + " · DEVID.CFG=" + _cfg(st.get("devid_cfg"))
+    )
+    if st.get("boot_entry_present"):
+        top = "BootOrder 第 1 位" if st.get("boot_entry_first") else "未在 BootOrder 第 1 位"
+        lines.append(f"固件启动项：“40HX Unlock” 已注册（{top}）")
+    else:
+        lines.append("固件启动项：未注册 “40HX Unlock”")
+    if st.get("dpplus") is not None or st.get("gsp") is not None:
+        def _yn(v) -> str:
+            return "开" if v else "关"
+        dev_txt = f"（设备 {str(st.get('display_dev') or '').upper() or '?'}，Class 键 {st.get('display_key') or '?'}）"
+        lines.append(
+            "显示配置：J1 DP++=" + (_yn(st.get("dpplus")) if st.get("dpplus") is not None else "?")
+            + " · GSP=" + (_yn(st.get("gsp")) if st.get("gsp") is not None else "?")
+            + " · 显存恒频=" + (_yn(st.get("stripe_fix")) if st.get("stripe_fix") is not None else "?")
+            + dev_txt
+        )
+    for n in st.get("notes") or []:
+        lines.append("提示：" + str(n))
+    return "\n".join(lines)
+
+
+# ── 功能注册表：可在“功能重设（不重装驱动）”里修改的功能，逐项在这里声明 ────────────
+# 以后新增选项：在 REAPPLY_FEATURES 里加一条 FeatureSpec 即可 ——
+#   plan_reapply / reapply_features（core）与“功能重设”卡片（app.py）都按这张表自动生成：
+#   复选框、悬停提示、预填当前值（read）、差异判断、执行分支、确认框影响说明、自检清单。
+# channel 决定“改哪里”（执行通道）：
+#   "efi"     → 重写 ESP 上的解锁 EFI（deploy_efi，关键字名 deploy_arg）并写对应策略文件
+#               （cfg_name，如 AUDIO.CFG / SM.CFG）；kind_on / kind_off 指定勾选 / 不勾选时
+#               期望的 EFI 类型（"" = 不指定，交给表中靠后的 efi 功能决定）。
+#   "policy"  → 只重写 ESP 策略文件（write_esp_policy_files，关键字名 policy_arg）。
+#   "display" → 重写显示配置（apply_registry，关键字名 apply_arg）；gate(val, st) 可做额外
+#               生效判断并给出提示（如 1F0B 下 GSP 按关处理）。
+#   "manual"  → 不能在“不重装驱动”里改（例如要换驱动模式的 DEVID）：只在面板里灰色只读提示
+#               （where = 应去的卡片），不参与 plan_reapply / reapply_features 的 targets。
+# read(st) 返回当前状态 True / False，读不到返回 None（界面预填跳过；display 通道视为未知 → 需重写）。
+
+
+class FeatureSpec:
+    """功能注册表条目（字段含义见 REAPPLY_FEATURES 顶部说明）。"""
+
+    __slots__ = (
+        "key", "label", "hint", "channel", "state_key", "cfg_state_key", "cfg_name",
+        "deploy_arg", "policy_arg", "apply_arg", "kind_on", "kind_off", "gate",
+        "default", "attr", "impact_label", "impact_on", "impact_off", "short", "where", "read",
+    )
+
+    def __init__(self, key: str, label: str, hint: str = "", channel: str = "efi", *,
+                 state_key: str = "", cfg_state_key: str = "", cfg_name: str = "",
+                 deploy_arg: str = "", policy_arg: str = "", apply_arg: str = "",
+                 kind_on: str = "", kind_off: str = "", gate=None, default: bool = False,
+                 attr: str = "", impact_label: str = "", impact_on: str = "", impact_off: str = "",
+                 short: str = "", where: str = "", read=None):
+        self.key = key
+        self.label = label
+        self.hint = hint
+        self.channel = channel
+        self.state_key = state_key or key
+        self.cfg_state_key = cfg_state_key or self.state_key
+        self.cfg_name = cfg_name
+        self.deploy_arg = deploy_arg
+        self.policy_arg = policy_arg
+        self.apply_arg = apply_arg
+        self.kind_on = kind_on
+        self.kind_off = kind_off
+        self.gate = gate
+        self.default = bool(default)
+        self.attr = attr
+        self.impact_label = impact_label or label
+        self.impact_on = impact_on
+        self.impact_off = impact_off
+        self.short = short or label
+        self.where = where
+        self.read = read
+
+    def __repr__(self) -> str:
+        return f"FeatureSpec({self.key!r}, channel={self.channel!r})"
+
+
+def _read_cfg_bool(st: dict, key: str) -> bool | None:
+    """策略文件状态（enabled / disabled / missing / invalid）→ True / False / None。"""
+    v = st.get(key)
+    if v not in ("enabled", "disabled"):
+        return None
+    return v == "enabled"
+
+
+def _gate_reapply_gsp(val: bool, st: dict) -> tuple[bool, str]:
+    """V19 GSP 只在 1F07 / 1F06（2070 / 2060S 模式）下有效；其他设备按关处理并给出提示。"""
+    dev = str(st.get("display_dev") or "").lower()
+    if val and dev not in ("1f07", "1f06"):
+        return False, (
+            "V19 启用 GSP 只在 2070 / 2060S 模式（1F07 / 1F06）下有效；当前设备为 "
+            + (dev.upper() if dev else "未知") + "，本次按 GSP 关处理"
+        )
+    return val, ""
+
+
+REAPPLY_FEATURES: tuple[FeatureSpec, ...] = (
+    # ── 可在“功能重设”里改的功能 ───────────────────────────────────────────────
+    FeatureSpec(
+        key="audio", attr="ro_audio",
+        label="解锁音频输出（HDA 暴露 · 10DE:10F9）",
+        hint="勾选 = 自编译音频版 FULL EFI + AUDIO.CFG=1（DP / HDMI 可出声）；不勾 = 普通解锁 EFI + AUDIO.CFG=0",
+        channel="efi", state_key="audio_cfg", cfg_name="AUDIO.CFG",
+        deploy_arg="audio_unlock", kind_on="audio",
+        impact_label="音频输出（HDA 暴露）",
+        impact_on="开 → 自编译音频版 FULL EFI + AUDIO.CFG=1",
+        impact_off="关 → 普通解锁 EFI + AUDIO.CFG=0",
+        read=lambda st: bool(st.get("efi_kind") == "audio" and st.get("audio_cfg") == "enabled"),
+    ),
+    FeatureSpec(
+        key="dpplus", attr="ro_dpplus",
+        label="J1 DP++（被动 DP→HDMI 转接线）",
+        hint="勾选 = 显示配置写入 J1 DP++ 镜像（V19 改 8 个块）；只适合显示器插 J1 DP 口并用无源 DP→HDMI 转接线 / 转接头；"
+             "原生 DP 显示器或接 J5 不要勾",
+        channel="display", state_key="dpplus", apply_arg="dpplus", short="J1 DP++",
+        impact_label="J1 DP++",
+        impact_on="开（写 J1 DP++ 镜像）", impact_off="关（标准 V19）",
+        read=lambda st: None if st.get("dpplus") is None else bool(st.get("dpplus")),
+    ),
+    FeatureSpec(
+        key="gsp", attr="ro_gsp",
+        label="V19 启用 GSP（仅 2070 / 2060S 模式）",
+        hint="勾选 = 显示配置带 GSP（EnableGpuFirmware=1，移除 RmDisableGspLoad）；仅 1F07 / 1F06 有效，1F0B 下按 GSP 关处理",
+        channel="display", state_key="gsp", apply_arg="gsp", gate=_gate_reapply_gsp, short="GSP",
+        impact_label="V19 GSP",
+        impact_on="开（仅 1F07 / 1F06 有效）", impact_off="关",
+        read=lambda st: None if st.get("gsp") is None else bool(st.get("gsp")),
+    ),
+    FeatureSpec(
+        key="sm_unlock", attr="ro_sm",
+        label="开启 SM 解锁（34 → 36 SM）",
+        hint="勾选 = SM.CFG=1（2304 CUDA，36 SM）；不勾 = SM.CFG=0（34 SM，2176 CUDA）；音频版 EFI 同样按 SM.CFG 切换",
+        channel="efi", state_key="sm_cfg", cfg_name="SM.CFG",
+        deploy_arg="sm_unlock", kind_on="official", kind_off="custom_sm",
+        impact_label="SM 解锁",
+        impact_on="开（SM.CFG=1，36 SM）", impact_off="关（SM.CFG=0，34 SM）",
+        default=True,
+        read=lambda st: _read_cfg_bool(st, "sm_cfg"),
+    ),
+    FeatureSpec(
+        key="rebar", attr="ro_rebar",
+        label="ReBAR（实验性）",
+        hint="勾选 = REBAR.CFG=1；不勾 = REBAR.CFG=0（默认）；部分主板打开后可能黑屏",
+        channel="policy", state_key="rebar_cfg", cfg_name="REBAR.CFG",
+        policy_arg="rebar_enabled",
+        impact_label="ReBAR",
+        impact_on="开（REBAR.CFG=1）", impact_off="关（REBAR.CFG=0）",
+        read=lambda st: _read_cfg_bool(st, "rebar_cfg"),
+    ),
+    # ── 不在重设范围（灰色只读提示）：需换驱动模式 / 动启动项 / 动电源与计划任务 / 装或卸驱动 ──
+    FeatureSpec(
+        key="devid", channel="manual",
+        label="DEVID 切换（1F0B / 1F07 / 1F06 模式）",
+        hint="切换 2070 / 2060S 模式要换显示驱动与 DEVID.CFG，超出“不重装驱动”的范围",
+        where="常用调优 → DEVID 切换",
+    ),
+    FeatureSpec(
+        key="boot", channel="manual",
+        label="启动项 / BootOrder（一次性试跑 · 设为日常解锁）",
+        hint="启动项与 BootOrder 属于固件启动项管理，不在重设范围",
+        where="部署与启动项",
+    ),
+    FeatureSpec(
+        key="tune", channel="manual",
+        label="Gen3 优化 · 电源计划 · 计划任务",
+        hint="Gen3 链接 / 电源计划 / 计划任务不在重设范围",
+        where="常用调优",
+    ),
+    FeatureSpec(
+        key="driver", channel="manual",
+        label="安装 / 重装 / 卸载驱动",
+        hint="驱动安装与卸载属于安装 / 还原流程，不在重设范围",
+        where="安装界面 / 还原与清理",
+    ),
+)
+
+
+def reapply_modifiable_features() -> list[FeatureSpec]:
+    """注册表里可在“功能重设”里改的功能（channel 不是 manual 的条目）。"""
+    return [f for f in REAPPLY_FEATURES if f.channel != "manual"]
+
+
+def reapply_manual_features() -> list[FeatureSpec]:
+    """注册表里“不在重设范围”的只读提示条目（channel == "manual"）。"""
+    return [f for f in REAPPLY_FEATURES if f.channel == "manual"]
+
+
+def reapply_feature_current(feat: FeatureSpec, st: dict):
+    """按注册表条目读当前状态：True / False；读不到返回 None（界面预填跳过）。"""
+    st = st or {}
+    if feat.read is not None:
+        v = feat.read(st)
+        return None if v is None else bool(v)
+    v = st.get(feat.state_key)
+    return None if v is None else bool(v)
+
+
+def plan_reapply(targets: dict, st: dict) -> dict:
+    """纯逻辑：按功能注册表比较“目标功能”与“当前部署状态”，给出“功能重设（不重装驱动）”要做哪些改动。
+
+    targets: {功能 key: 目标 True/False}，key 为注册表里可重设的条目（audio / dpplus / gsp / sm_unlock / rebar）。
+    """
+    st = st or {}
+    feats = reapply_modifiable_features()
+    out = {f.key: bool(targets.get(f.key, f.default)) for f in feats}
+    warnings: list[str] = []
+    effective: dict = {}
+    need_policy: dict = {}
+
+    # 1) EFI 类型：按注册表顺序取第一个给出 kind_on / kind_off 的 efi 功能（audio 在前，勾选时为音频版）
+    want_kind = "missing"
+    for f in feats:
+        if f.channel != "efi":
+            continue
+        kind = f.kind_on if out[f.key] else f.kind_off
+        if kind:
+            want_kind = kind
+            break
+
+    # 2) 解锁 EFI 与各 efi 功能对应策略文件（AUDIO.CFG / SM.CFG …）是否与目标一致
+    need_efi = str(st.get("efi_kind") or "missing") != want_kind
+    for f in feats:
+        if f.channel == "efi":
+            want_cfg = "enabled" if out[f.key] else "disabled"
+            if st.get(f.cfg_state_key) != want_cfg:
+                need_efi = True
+
+    # 3) policy 通道：只重写策略文件（REBAR.CFG …）
+    for f in feats:
+        if f.channel == "policy":
+            need_policy[f.key] = bool(reapply_feature_current(f, st)) != out[f.key]
+
+    # 4) display 通道：先过 gate（如 1F0B 下 GSP 按关处理），再与当前显示配置比较
+    display_known = True
+    need_display = False
+    for f in feats:
+        if f.channel != "display":
+            continue
+        val = out[f.key]
+        if f.gate is not None:
+            val, w = f.gate(val, st)
+            if w:
+                warnings.append(w)
+        effective[f.key] = bool(val)
+        cur = reapply_feature_current(f, st)
+        if cur is None:
+            display_known = False
+            need_display = True
+        elif cur != bool(val):
+            need_display = True
+
+    res = dict(out)
+    res.update({
+        "want_kind": want_kind,
+        "gsp_effective": bool(effective.get("gsp", False)),
+        "need_efi": bool(need_efi),
+        "need_rebar": bool(need_policy.get("rebar", False)),
+        "need_policy": need_policy,
+        "need_display": bool(need_display),
+        "display_known": display_known,
+        "effective": effective,
+        "warnings": warnings,
+        "noop": not (need_efi or any(need_policy.values()) or need_display),
+    })
+    return res
+
+
+def reapply_features(targets: dict, log=None) -> dict:
+    """功能重设（不重装驱动）：按功能注册表与目标功能，只重写有差异的 ESP 解锁 EFI / 策略文件与显示配置。
+
+    执行通道按注册表条目的 channel 决定：
+      efi     → deploy_efi(...)（重写 \\EFI\\40HX\\40HXUNLK.EFI 及 40HX 的 bootx64.efi，并写 AUDIO.CFG / SM.CFG）
+      policy  → write_esp_policy_files(...)（REBAR.CFG 等）
+      display → apply_registry(...)（仅当目标与当前显示配置不同：J1 DP++ / GSP）
+    不安装 / 不重装驱动，不改 DEVID，不动电源计划 / 计划任务 / 启动项顺序。重启后生效。
+    """
+    require_admin()
+    st = deployment_state()
+    if not st.get("available"):
+        raise RuntimeError("无法读取 ESP（请以管理员身份运行本工具后重试）。")
+    if not st.get("efi_exists"):
+        raise RuntimeError("ESP 上没有已部署的 40HXUNLK.EFI：请先在“安装界面”完成首次安装，再来重设功能。")
+    plan = plan_reapply(targets, st)
+    for w in plan.get("warnings") or []:
+        _log(log, "提示：" + w, "warn")
+    res = {"plan": plan, "efi_changed": False, "rebar_changed": False, "display_changed": False,
+           "policy_changed": []}
+    if plan["noop"]:
+        _log(log, "功能重设：当前部署已经与所选目标一致，无需改动。", "ok")
+        return res
+
+    feats = reapply_modifiable_features()
+    efi_feats = [f for f in feats if f.channel == "efi"]
+    policy_feats = [f for f in feats if f.channel == "policy"]
+    display_feats = [f for f in feats if f.channel == "display"]
+
+    # 1) 解锁 EFI + efi 功能对应策略文件：deploy_efi 要求部署时 REBAR.CFG=0，如当前为 1 先写 0，稍后按目标写回
+    if plan["need_efi"]:
+        if st.get("rebar_cfg") == "enabled":
+            write_esp_policy_files(rebar_enabled=False, devid_swap=None, log=log)
+        deploy_kw = {f.deploy_arg: plan[f.key] for f in efi_feats if f.deploy_arg}
+        deploy_efi(None, log=log, **deploy_kw)
+        res["efi_changed"] = True
+
+    # 2) policy 通道（REBAR.CFG 等）：差异项，或 EFI 重写前被临时清零、需按目标写回
+    policy_apply = [
+        f for f in policy_feats
+        if plan["need_policy"].get(f.key) or (res["efi_changed"] and plan[f.key])
+    ]
+    if policy_apply:
+        policy_kw = {f.policy_arg: plan[f.key] for f in policy_apply if f.policy_arg}
+        write_esp_policy_files(devid_swap=None, log=log, **policy_kw)
+        res["rebar_changed"] = any(f.key == "rebar" for f in policy_apply)
+        res["policy_changed"] = [f.key for f in policy_apply]
+
+    # 3) 显示配置（J1 DP++ / GSP）：仅当目标与当前不同（或读不到当前状态）时重写
+    if plan["need_display"]:
+        display_kw = {f.apply_arg: plan["effective"].get(f.key, False) for f in display_feats if f.apply_arg}
+        apply_registry(None, log=log, **display_kw)
+        res["display_changed"] = True
+
+    parts = []
+    if res["efi_changed"]:
+        kind_desc = {
+            "audio": "（音频版，AUDIO.CFG=1）",
+            "official": "（官方 FULL，SM.CFG=1）",
+            "custom_sm": "（自编译 SM 版，SM.CFG=0）",
+        }.get(plan["want_kind"], "")
+        parts.append("解锁 EFI" + kind_desc)
+    for f in policy_apply:
+        parts.append(f"{f.cfg_name}={'1' if plan[f.key] else '0'}")
+    if res["display_changed"]:
+        parts.append("显示配置（" + " / ".join(
+            f"{f.short} {'开' if plan['effective'].get(f.key) else '关'}" for f in display_feats
+        ) + "）")
+    _log(log, "功能重设完成（不重装驱动）：已重写 " + "、".join(parts or ["无"]) + "；重启后生效。", "ok")
+    return res
+
+
+def _write_esp_file_verified(dst: Path, data: bytes, expected_sha: str, what: str, log=None) -> None:
+    """写 ESP 文件：同目录暂存并回读校验 SHA256，再原子替换并复核。"""
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    stage = dst.parent / f".{dst.name}.stage-{os.getpid()}-{int(time.time())}"
+    try:
+        with open(stage, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if hashlib.sha256(stage.read_bytes()).hexdigest() != expected_sha:
+            raise RuntimeError(f"写入 {what} 暂存文件回读校验失败，未替换原文件（请检查 ESP 剩余空间）。")
+        os.replace(stage, dst)
+    finally:
+        if stage.exists():
+            with contextlib.suppress(OSError):
+                stage.unlink()
+    got = dst.read_bytes() if dst.is_file() else b""
+    if hashlib.sha256(got).hexdigest() != expected_sha:
+        raise RuntimeError(f"写入 {what} 后回读 SHA256 不一致，请检查 ESP 剩余空间或磁盘状态。")
+
+
+def _upgrade_esp_efi_at(root: Path, target_path: Path, log=None) -> dict:
+    """只升级 EFI 的核心实现（root = ESP 根目录）：只替换 EFI 文件并写 AUDIO.CFG=1。"""
+    root = Path(root)
+    target_path = Path(target_path)
+    tdata = target_path.read_bytes()
+    tsha = hashlib.sha256(tdata).hexdigest()
+    st0 = _esp_efi_state_at(root)
+    res = {
+        "changed": False, "already": False,
+        "previous_kind": st0["kind"], "previous_label": st0["label"], "previous_sha256": st0["sha256"],
+        "target_kind": "audio", "target_label": ESP_EFI_KIND_LABELS["audio"], "target_sha256": tsha,
+        "wrote": [], "boot_updated": False, "boot_skipped": False,
+        "sm_cfg": st0["sm_cfg"], "audio_cfg": st0["audio_cfg"],
+    }
+    if not st0["efi_exists"]:
+        raise RuntimeError(
+            "ESP 上未找到 " + ESP_EFI_PATH + "；请先部署 EFI（“仅部署 EFI / 一键执行”）后再用“只升级 EFI”。"
+        )
+    efi_dst = root / ESP_EFI_PATH.lstrip("\\")
+    boot_dst = root / "EFI" / "Boot" / "bootx64.efi"
+    cfg_dst = root / ESP_AUDIO_CFG.lstrip("\\")
+    known = {x for x in (official_efi_sha(), custom_sm_efi_sha(), custom_audio_efi_sha()) if x}
+    need_efi = st0["sha256"] != tsha
+    # 只在 bootx64.efi 本身是 40HX 解锁 EFI（旧版 / 本版）时才同步替换；若是别的启动器（如 Windows
+    # Boot Manager）或缺失，保持原样不动，避免破坏原有引导。
+    need_boot = bool(st0["boot_exists"] and st0["boot_sha256"] in known and st0["boot_sha256"] != tsha)
+    skip_boot = bool(st0["boot_exists"] and st0["boot_sha256"] == tsha)
+    if not need_boot and not skip_boot:
+        res["boot_skipped"] = True
+    need_cfg = st0["audio_cfg"] != "enabled"
+
+    if not (need_efi or need_boot or need_cfg):
+        res["already"] = True
+        _log(log, f"ESP 上的解锁 EFI 已是音频版（SHA256 {tsha[:12]}…）且 AUDIO.CFG=1，无需升级。", "ok")
+        return res
+
+    if need_efi:
+        _write_esp_file_verified(efi_dst, tdata, tsha, ESP_EFI_PATH, log)
+        res["wrote"].append(ESP_EFI_PATH)
+    if need_boot:
+        _write_esp_file_verified(boot_dst, tdata, tsha, "\\EFI\\Boot\\bootx64.efi", log)
+        res["wrote"].append("\\EFI\\Boot\\bootx64.efi")
+        res["boot_updated"] = True
+    if need_cfg:
+        cfg_sha = hashlib.sha256(AUDIO_CFG_ENABLE).hexdigest()
+        _write_esp_file_verified(cfg_dst, AUDIO_CFG_ENABLE, cfg_sha, ESP_AUDIO_CFG, log)
+        res["wrote"].append(ESP_AUDIO_CFG)
+
+    st1 = _esp_efi_state_at(root)
+    if st1["sha256"] != tsha or st1["audio_cfg"] != "enabled":
+        raise RuntimeError("只升级 EFI 后回读校验失败，请重试或改用“仅部署 EFI”。")
+    if need_boot and st1["boot_sha256"] != tsha:
+        raise RuntimeError("只升级 EFI 后 bootx64.efi 回读校验失败，请重试或改用“仅部署 EFI”。")
+    res.update({
+        "changed": True,
+        "audio_cfg": st1["audio_cfg"],
+        "sm_cfg": st1["sm_cfg"],
+        "boot_updated": res["boot_updated"] and st1["boot_sha256"] == tsha,
+        "boot_skipped": st1["boot_sha256"] != tsha,
+    })
+    _log(
+        log,
+        f"只升级 EFI 完成：{st0['label']}（{st0['sha256'][:12] or '无'}…） → 自编译音频版 FULL EFI"
+        f"（{tsha[:12]}…），AUDIO.CFG=1；"
+        + ("已同步 \\EFI\\Boot\\bootx64.efi；" if res["boot_updated"] else "未改 \\EFI\\Boot\\bootx64.efi；")
+        + "未改动启动项 / BootOrder / REBAR.CFG / SM.CFG / 显示配置 / 注册表。",
+        "ok",
+    )
+    return res
+
+
+def upgrade_efi_only(log=None) -> dict:
+    """只升级 ESP 上的解锁 EFI 到最新自编译音频版（有声版）+ AUDIO.CFG=1。
+
+    适合旧版本（官方 v3.2.1 FULL / 自编译 SM 版等）用户只换 EFI 直接升级到有声版：
+    只写 \\EFI\\40HX\\40HXUNLK.EFI、属于 40HX 的 \\EFI\\Boot\\bootx64.efi 与 AUDIO.CFG=1；
+    不运行官方安装器，不改启动项 / BootOrder、REBAR.CFG、SM.CFG、显示配置与注册表。
+    """
+    require_admin()
+    target = bundled_efi_path("v321_audio")
+    if target is None:
+        raise RuntimeError("内置自编译音频版 v3.2.1 FULL EFI 缺失或 SHA256 校验失败，无法升级。")
+    tinfo = validate_efi_file(target)
+    if not (tinfo.get("official_full") and tinfo.get("audio_capable") and tinfo.get("audio_cfg_reader")):
+        raise RuntimeError("内置自编译音频版 EFI 缺少音频策略标记，拒绝升级。")
+    with _esp_mounted(log) as letter:
+        res = _upgrade_esp_efi_at(Path(f"{letter}:"), Path(target), log=log)
+    if res.get("changed"):
+        st = state_load()
+        if st:
+            st["audio_unlock"] = True
+            state_save(st)
+    return res
 
 
 # --------------------------------------------------------------------------- #

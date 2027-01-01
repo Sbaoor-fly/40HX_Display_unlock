@@ -3,6 +3,66 @@
 小小怪40HX一键解锁工具（主工具 `CMP40HX_DisplayUnlock_Tool.exe` + 一键还原 `CMP40HX_Reset_All.exe`）的版本变更记录。
 只保留对使用者有用的信息，最新版本在前。
 
+## v1.6.8（2027-01-02）
+
+**新增“功能重设（不重装驱动）”：旧版本部署可一键升到“开 J1 DP++ / 有声版 / SM / ReBAR”，无需重装驱动**
+- 修改界面“当前部署状态”下方新增 **功能重设（不重装驱动）** 卡片：勾选目标功能（音频输出 / J1 DP++ / V19 GSP /
+  开启 SM 解锁 / ReBAR），点 **▶ 应用重设（不重装驱动）**，工具把目标与当前部署比较，只改有差异的项：
+  - 解锁 EFI：音频开 → 自编译音频版 FULL EFI + `AUDIO.CFG=1`（`SM.CFG` 按“开启 SM 解锁”）；音频关 → 官方 FULL EFI（SM 开）
+    或自编译 SM 版（SM 关）+ `AUDIO.CFG=0`；
+  - 显示配置（仅当 J1 DP++ / GSP 目标与当前不同时）：先 `-display-disable` 复位，再用内置安装器
+    `-display-enable-dpplus[-gsp]` / `-display-enable[-swap]` 写 V19 / DP++ 镜像 + 16 显示键 + 备份 + `DISPLAY.CFG`（含显存恒频补丁）；
+  - `REBAR.CFG`：按勾选写 1 / 0。
+  - **不会做**：安装 / 重装 / 卸载驱动、改 DEVID、改电源计划 / 计划任务 / 启动项顺序；重启后生效。
+- 重设复选框按当前部署状态自动预填（音频 / SM / ReBAR / DP++ / GSP）；无差异时提示“无需重设”。
+- “当前部署状态”卡片新增一行显示配置摘要：`J1 DP++=开/关 · GSP=开/关 · 显存恒频=开/关（设备、Class 键）`。
+- **功能重设改为“功能注册表”驱动**：`core.REAPPLY_FEATURES` 逐项声明可重设功能（key / 标签 / 提示 / 执行通道
+  `efi · policy · display` / 读当前值的 `read` / EFI 类型映射 / 策略文件 / 确认框影响说明），`plan_reapply()`、
+  `reapply_features()` 与界面复选框、预填、确认框文案、自检清单全部按注册表自动生成；
+  以后新增可重设功能只需在 `REAPPLY_FEATURES` 加一条。`channel="manual"` 的条目（DEVID 切换 / 启动项 / Gen3·电源·计划任务 /
+  驱动安装卸载）不出复选框，卡片底部灰色只读提示“不在重设范围（需用对应卡片）”。
+- 界面调整：“当前部署状态”卡片的黄色字只陈述异常状态（旧版 EFI 不含音频步骤 / 自编译音频版但 `AUDIO.CFG` 未启用），
+  不写解决办法，并移除状态卡里的“升级到有声版（只升级 EFI）/ 启用音频输出”按钮（操作仍用下方“音频输出”卡片或“功能重设”）；
+  残留部署 / 无法读取 ESP 的提示同样只描述状态。安装界面与修改界面里“实用工具”都紧跟在“一键执行”下面，是下面第一个卡片；
+  修改界面里“还原与清理”卡片移到“当前部署状态”卡片正下方（紧跟在部署情况之后）。
+- `core.py` 新增 `FeatureSpec`、`REAPPLY_FEATURES`、`reapply_modifiable_features()`、`reapply_manual_features()`、
+  `reapply_feature_current()`、`plan_reapply()`（纯逻辑：目标 vs 当前 → 需改 EFI / REBAR / 显示配置；GSP 在 1F0B 下按关处理并提示）与
+  `reapply_features()`；`deployment_state()` 增加 `dpplus / gsp / stripe_fix / display_dev / display_key`；
+  `deployment_state_summary()` 增加显示配置行；`app.py` 新增 `_card_reapply` / `_do_reapply` / `_after_reapply` /
+  `_prefill_reapply_targets`；自检 `t_deploy_mode` 增加 9 组 `plan_reapply` 断言与功能注册表完整性断言，
+  界面自检增加重设卡、预填、`ro_vars` 与只读提示断言。
+
+## v1.6.7（2027-01-01）
+
+**第一页按“是否已安装解锁 EFI”自动显示两个界面：未安装 = 安装界面，已安装 = 修改界面**
+- 启动 / 刷新环境时后台读取部署状态（`\EFI\40HX\40HXUNLK.EFI` 是否存在与类型、`AUDIO.CFG` / `SM.CFG` /
+  `REBAR.CFG` / `DEVID.CFG`、固件启动项 “40HX Unlock” 是否注册及是否在 `BootOrder` 第 1 位）：
+  - **未安装**（ESP 上没有 40HX 解锁 EFI，也没有启动项）→ **安装界面**：一键安装卡片放最前，下面是实用工具、手动安装步骤（注册表覆盖 / 部署与启动项 / 音频输出 / 常用调优）；不显示“还原与清理”；
+  - **已安装** → **修改界面**：顶部“当前部署状态”卡片（EFI 类型 / SHA256 / 策略文件 / 启动项）+ 还原与清理（清除所有改动 / 回滚全部改动 / 卸载显卡驱动）+ 功能重设、音频输出、部署与启动项、注册表覆盖、常用调优 + 一键执行、实用工具；不显示“手动安装”分隔条；
+  - 只装了一半（只有 EFI 或只有启动项）→ 仍显示修改界面，并在状态卡提示“残留部署（部署不完整）”；
+  - 非管理员 / 挂载失败无法判断 → 默认安装界面，横幅提示以管理员身份运行后点“重新检测”。
+- 第一页顶部新增模式横幅：显示“安装模式 / 修改模式”、当前 EFI 摘要，右侧 **重新检测** 与 **切换为修改界面 / 切换为安装界面 / 恢复自动界面**（手动切换只是换界面显示，不改任何设置）。
+- 音频输出三按钮（启用 / 关闭 / 只升级 EFI）从“部署与启动项”卡片拆出为独立的 **音频输出（HDA 暴露）** 卡片；
+  “清除所有改动 / 回滚全部改动 / 卸载显卡驱动”从一键卡片右侧拆出为“还原与清理”卡片。
+- 操作完成（一键执行 / 启用或关闭音频 / 只升级 EFI 等）后自动重新检测：装好后界面自动从安装界面切到修改界面。
+- “当前部署状态”卡片在检测到**旧版 EFI（不含音频步骤）**时显示黄色提示（只陈述异常状态，不写解决办法、不放按钮）；
+  检测到“已是音频版 EFI 但 AUDIO.CFG 未启用”时同样显示黄色提示；已是音频版且已启用则隐藏提示。
+- 实现：`core.py` 新增 `classify_deployment()` / `deployment_mode()` / `deployment_state()` / `deployment_state_summary()`；
+  `app.py` 拆分第一页卡片（`PAGE_LAYOUT_INSTALL` / `PAGE_LAYOUT_MODIFY`、`_apply_page_mode()`、`_apply_deploy_state()`、
+  `_refresh_deploy_state()`、`_build_page_banner()`）；自检新增第 33 项 `t_deploy_mode` 与界面自检的两种模式断言。
+
+## v1.6.6（2027-01-01）
+
+**新增“只升级 EFI”：旧版部署一键升到有声版（只换 EFI 文件 + AUDIO.CFG=1，其它设置不动）**
+- “部署与启动项”卡片音频行新增按钮 **只升级 EFI**：自动识别 ESP 上当前 EFI（官方 v3.2.1 / 自编译 SM 版 /
+  自编译音频版 / 旧版或未知），只把 `\EFI\40HX\40HXUNLK.EFI`（以及当前属于 40HX EFI 的 `\EFI\Boot\bootx64.efi`）
+  替换为内置自编译音频版 FULL EFI（有声版），并写 `\EFI\40HX\AUDIO.CFG=1`；不动启动项 / `BootOrder`、
+  `REBAR.CFG`、`SM.CFG`、`DEVID.CFG`、显示配置与注册表，不运行官方安装器、不重装驱动。
+- `\EFI\Boot\bootx64.efi` 若是 Windows 启动器（非 40HX EFI）或不存在则保持原样；已是音频版且 `AUDIO.CFG=1`
+  时提示“已是最新”不重复写入；ESP 上没有 `40HXUNLK.EFI` 时提示先部署。音频状态行检测到旧版 EFI 时提示可“只升级 EFI”。
+- 实现：`core.py` 新增 `esp_efi_state()` / `_esp_efi_state_at()` / `_upgrade_esp_efi_at()` / `upgrade_efi_only()`
+  （暂存 + 回读 SHA256 + 原子替换）；`app.py` 新增按钮、确认框与完成提示；自检新增 `t_upgrade_efi` 与界面断言。
+
 ## v1.6.5（2027-01-01）
 
 **同步上游 PR #75：音频解锁实现与上游最终版对齐（音频直接编入默认 FULL，AUDIO.CFG 控制）**

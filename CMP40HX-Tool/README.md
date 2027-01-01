@@ -2,8 +2,44 @@
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
 图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程，发布形态为**单文件 exe**（assets 内嵌，启动时自动解压释放到临时目录）。
-当前工具版本 **`v1.6.5`**，基于上游官方 **v3.2.1** 组件：`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe` 按上游 **7d56b33**（J1 DP++）源码自编译，官方 FULL EFI `40HXUNLK-v3.2.1-full.efi`、`cmp40hx_v19.bin`、`generate_v19.py`，
+当前工具版本 **`v1.6.8`**，基于上游官方 **v3.2.1** 组件：`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe` 按上游 **7d56b33**（J1 DP++）源码自编译，官方 FULL EFI `40HXUNLK-v3.2.1-full.efi`、`cmp40hx_v19.bin`、`generate_v19.py`，
 并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
+
+**v1.6.8 新增（功能重设 · 不重装驱动）**
+- 修改界面新增 **功能重设（不重装驱动）** 卡片（在“当前部署状态”下方）：勾选目标功能（解锁音频输出 / J1 DP++ / V19 GSP /
+  开启 SM 解锁 / ReBAR）→ **▶ 应用重设（不重装驱动）**，自动与当前部署比较后只改有差异的项：
+  - 解锁 EFI：音频开 → 自编译音频版 FULL EFI + `AUDIO.CFG=1`（SM.CFG 按勾选）；音频关 → 官方 FULL（SM 开）或自编译 SM 版（SM 关）+ `AUDIO.CFG=0`；
+  - 显示配置（仅当 DP++ / GSP 与当前不同）：`-display-disable` 复位后 `-display-enable*` 写 V19 / DP++ 镜像 + 显示键 + 备份 + `DISPLAY.CFG`（含显存恒频）；
+  - `REBAR.CFG` 写 1 / 0；不改驱动 / DEVID / 电源 / 任务 / 启动项顺序；重启后生效。
+- 复选框按当前部署自动预填；无差异提示“无需重设”；状态卡新增“显示配置：J1 DP++ / GSP / 显存恒频（设备、Class 键）”一行。
+- 功能重设改为“功能注册表”驱动：`core.REAPPLY_FEATURES` 逐项声明可重设功能（key / 标签 / 提示 / 通道 `efi · policy · display` /
+  读当前值 / 策略文件 / 确认框说明），复选框、预填、差异判断、执行、确认框文案与自检全部按注册表自动生成；以后新增可重设功能只加一条。
+  `channel="manual"` 条目（DEVID 切换 / 启动项 / Gen3·电源·任务 / 驱动安装卸载）只做灰色只读提示“不在重设范围（需用对应卡片）”。
+- 状态卡黄色字只陈述异常状态（旧版 EFI 不含音频步骤 / 音频版但 `AUDIO.CFG` 未启用），不写解决办法、不放按钮；残留部署 / 无法读取 ESP 的提示也只描述状态。
+  安装界面与修改界面里 **实用工具** 都紧跟在 **一键执行** 下面（下面第一个卡片）；修改界面里 **还原与清理** 移到“当前部署状态”正下方。
+- `core.py` 新增 `FeatureSpec` / `REAPPLY_FEATURES` / `reapply_modifiable_features()` / `reapply_manual_features()` / `reapply_feature_current()` /
+  `plan_reapply()` / `reapply_features()`；`deployment_state()` 增 `dpplus / gsp / stripe_fix / display_dev / display_key`；
+  `app.py` 新增 `_card_reapply` / `_do_reapply` / `_after_reapply` / `_prefill_reapply_targets`、`ro_vars`；自检 `t_deploy_mode` 增 `plan_reapply` 与注册表断言、
+  界面自检增重设卡 / 预填 / 只读提示断言。
+
+**v1.6.7 新增（按是否已安装解锁 EFI，第一页自动显示“安装界面 / 修改界面”）**
+- 后台读取部署状态（`\EFI\40HX\40HXUNLK.EFI` 及 `AUDIO.CFG / SM.CFG / REBAR.CFG / DEVID.CFG`、固件启动项 “40HX Unlock” 与 `BootOrder`）：
+  **未安装 → 安装界面**（一键安装、实用工具、手动安装步骤）；**已安装 → 修改界面**（当前部署状态卡 + 还原与清理 + 功能重设 / 音频输出 / 部署与启动项 / 注册表覆盖 / 常用调优 + 一键执行、实用工具）；
+  残留部署（只有 EFI 或只有启动项）只提示“部署不完整”；无法读取（非管理员）默认安装界面并提示。
+- 顶部模式横幅：显示当前模式与 EFI 摘要，右侧 **重新检测** / **切换为修改界面 / 切换为安装界面 / 恢复自动界面**（只换显示，不改设置）。
+- 卡片调整：音频三按钮独立成 **音频输出（HDA 暴露）** 卡片；“清除所有改动 / 回滚全部改动 / 卸载显卡驱动”独立成 **还原与清理** 卡片（仅修改界面显示）。
+- 状态卡黄色提示只陈述异常状态（旧版 EFI 不含音频步骤；音频版 EFI 但 `AUDIO.CFG` 未启用），不写解决办法、不放按钮；均已就绪则隐藏。
+- `core.py` 新增 `classify_deployment()` / `deployment_mode()` / `deployment_state()` / `deployment_state_summary()`；
+  `app.py` 拆分第一页卡片（`PAGE_LAYOUT_INSTALL` / `PAGE_LAYOUT_MODIFY` / `_apply_page_mode()` / `_apply_deploy_state()` / `_refresh_deploy_state()`）；
+  自检新增 `t_deploy_mode` 与界面自检的两种模式断言（切换后卡片可见性、手动切换、恢复自动）。
+
+**v1.6.6 新增（只升级 EFI：旧版本一键升到有声版）**
+- “部署与启动项”卡片音频行新增按钮 **只升级 EFI**：识别 ESP 上当前 EFI（官方 v3.2.1 / 自编译 SM 版 / 音频版 / 旧版），
+  只替换 `\EFI\40HX\40HXUNLK.EFI`（以及当前属于 40HX 的 `\EFI\Boot\bootx64.efi`）为自编译音频版 FULL EFI 并写
+  `AUDIO.CFG=1`；不改启动项 / `BootOrder`、`REBAR.CFG`、`SM.CFG`、`DEVID.CFG`、显示配置与注册表，不运行官方安装器；
+  已是音频版且 `AUDIO.CFG=1` 时提示“已是最新”；`bootx64.efi` 为 Windows 启动器或不存在时保持不动。
+- `core.py` 新增 `esp_efi_state()` / `_esp_efi_state_at()` / `_upgrade_esp_efi_at()` / `upgrade_efi_only()`；
+  音频状态行检测到旧版 EFI 时提示“可点‘只升级 EFI’升级到有声版”；自检新增 `t_upgrade_efi` 与界面断言。
 
 **v1.6.5 变更（音频解锁实现同步上游 PR #75）**
 - 音频实现与上游 PR [Cyridd/cmpunlocker#75](https://github.com/Cyridd/cmpunlocker/pull/75)（移植自
@@ -541,7 +577,7 @@ CMP40HX-Tool/
 
 > 顶部标题栏（深色）：左侧为标题，右侧为设备徽标与“风险说明”（`btn_risk`）；“↑ 回到顶部”“关于作者”快捷按钮已于 v1.4.7 删除；
 > 3 个标签页：**1 · 一键运行 / 2 · 验证与文档 / 3 · 关于作者**；
-> 状态栏显示 `v1.6.5 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.1 FULL EFI`。
+> 状态栏显示 `v1.6.8 · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.1 FULL EFI`。
 
 1. **启动风险弹窗（每次启动）**：提示操作风险（注册表 / ESP / UEFI 启动项 / 电源与 PCIe 设置；
    需备份 ESP、准备核显/远程桌面/恢复 U 盘、关闭 Secure Boot）与接口点不亮原因（氧化锈死、积灰、
