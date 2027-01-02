@@ -1,9 +1,60 @@
 本目录中的脚本与二进制来自以下开源仓库/上游发行包（MIT License 或原作者条款）。
-v1.4.0 起工具同步上游官方工具链；v1.4.8 起同步上游 v3.2.1（目录 v321/）。
-v1.5.0 起 v321/ 三个 exe 与显示工具升级到上游 7d56b33（J1 DP++，2026-12-28 提交，上游尚未为新提交打 tag / 发 Release）：
-三个 exe 为本地按上游源码自行编译，EFI 与 V19 原版不变。
-旧的自编译 EFI 与旧 PowerShell 覆盖脚本已移除。
+v1.7.0 起工具同步上游官方 v3.3.0（目录 v330/）；旧目录 v321/、v320/ 已移除（工具不再内置旧版本组件）。
+===============================================================================
+0) 上游 v3.3.0 官方组件（v1.7.0 起内置，目录 v330/）
+===============================================================================
+来源：上游 Cyridd/cmpunlocker v3.3.0 官方 Release 包 CMP40HX-Windows-v3.3.0.zip
+      （tag v3.3.0，commit 0ad8a5752df609683a3766d6a9a05327bd909245；
+       zip 7,994,396 字节，SHA256 f8b9414481b0739ec4e99f91613650c51a187dd5983535879c22240b7b7f6716）
+      三个 exe 为官方发布二进制（非本地编译），原样内置并做 SHA256 校验。
 
+  v330/40HXInstaller.exe
+    8,523,776 字节
+    SHA256 e079df60cfb490b91674021588a7e423492f90988868fee668eed193bec1cc34
+    v3.3.0 官方安装器：-y -silent -lang zh 完整安装；显示栈（V19 / J1 DP++ / RTX 2070 软件 VBIOS）、
+    -display-enable / -display-enable-swap / -display-enable-dpplus(-gsp) / -display-enable-gsp / -display-enable-nogsp、
+    -display-status / -display-disable、-devid-swap / -nodevid-swap、-rebar / -norebar、-audio / -noaudio（AUDIO.CFG）、
+    -gen3 / -gen2-only / -gen3-disable / -gen3-status / -gen3-delay-ms、-status / -uninstall。
+    已移除 -gen3-enable / -gen2-enable / -task；NOLOG.CFG 由 EFI 读取（安装器保留已有 AUDIO/REBAR/NOLOG 策略）。
+
+  v330/40HXCheck.exe
+    7,583,232 字节
+    SHA256 3d3b639f9ac18cd7a68900326476be51c2c775bbb28f4df54526df2d85bfd766
+    v3.3.0 官方检查器：新 GUI + -json / -benchmark / -json -benchmark（PCIe 带宽基准、负载前后链路、
+    SM/RT、INT8/FP16 算力、ReBAR BAR1）；本工具“实用工具 → PCIe 基准测试”使用。
+
+  v330/40HXUninstaller.exe
+    3,815,936 字节
+    SHA256 33d059497c8f75e092250403fa4f43f47d94282266df607891e46bf311caf364
+    v3.3.0 官方卸载器：-y -silent -lang zh（卸载 EFI / 启动项，并按需处理 NOLOG.CFG / AUDIO.CFG）。
+
+  v330/efi/40HXUNLK-v3.3.0-full.efi
+    547,840 字节
+    SHA256 09877371bd0e4c01bf14a0a0667611b3bc191b6d613b24cfeb3a2e1230740dc4
+    上游官方 v3.3.0 FULL EFI：算力 / RT / Gen3 + 显示配置 + DEVID + 内置 HDA 音频（AUDIO.CFG）+ EFI 日志开关（NOLOG.CFG）。
+
+  v330/efi/40HXUNLK-v3.3.0-sm.efi
+    551,424 字节
+    SHA256 313db4d98f7acc43a21565e6d64c5f84b8ac7efab5047b1b0df26a486df6ccbc
+    本地自编译 v3.3.0 FULL EFI（非上游官方发布）：基于上游 v3.3.0 源码（MIT，Copyright (c) 2026 Cyridd），
+    只新增 SM.CFG 运行时开关（CMP40HX_SM_UNLOCK_V1=1/0：开启 +2 SM 解锁 → 36 SM；关闭保持 34 SM），
+    其余与官方 v3.3.0 一致（含官方音频 / NOLOG）。源码补丁沿用 cmpunlocker-v3.2.1-sm-toggle.patch（4 处 hunk 需按 v3.3.0 手动合并），
+    Rust 1.100.1 工具链 `cargo build --locked --offline --release --target x86_64-unknown-uefi -p cmp40-efi --bin cmp40-unlock-full --features unlock`。
+
+  v330/v19/cmp40hx_v19.bin
+    327,168 字节（SHA256 dfe7ed94af32ba160c79ca43cbbfd66d9cb77dbb5741d1772b27299b0f838e84，与 v3.2.1 相同）
+  v330/display/patch_vbios.py
+    SHA256 dfb71536a8e5c5e4189f1230c20791e7b7296f189a3f97d15015db8fd615465b（V19 / DP++ 生成与补丁，官方 3.3.0）
+  v330/display/verify_display_state.py
+    SHA256 5049dbc2fac9ed8621d439cf9bcbb79746d9797cb2c7a341520128c5ce86196c（显示状态验证，官方 3.3.0）
+  v330/display/LICENSE
+    V19 / DP++ 镜像许可（MIT）
+  v330/README-upstream-v3.3.0.md / README-package-v3.3.0.md / HDA_AUDIO-upstream-v3.3.0.md /
+  v330/EFI_RECOVERY-upstream-v3.3.0.md / FORK_CHANGES-upstream-v3.3.0.md / SHA256SUMS-upstream-v3.3.0.txt
+    上游官方 3.3.0 说明、音频说明、恢复指南、变更摘要与哈希清单（原样附带）。
+
+===============================================================================
+（以下为历史记录：v3.2.1 / v3.2.0 组件已在 v1.7.0 从本目录移除）
 ===============================================================================
 1) 上游 v3.2.1 + 7d56b33 组件（v1.4.8 内置 v3.2.1；v1.5.0 内置 7d56b33，目录 v321/）
 ===============================================================================

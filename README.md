@@ -1,7 +1,7 @@
 # 小小怪40HX一键解锁工具
 
 面向 **ASUS CMP 40HX**（TU106，`10DE:1F0B`，J5 DVI-D + J1 原生 DisplayPort）的纯软件显示输出解锁与 Gen3 调优工具集：
-不刷写显卡 SPI、不改驱动文件，基于上游官方 **v3.2.1** 工具链（官方 FULL EFI + `40HXInstaller.exe` 显示栈 + V19 内置生成；安装器 / 检查器 / 卸载器升级为上游 7d56b33 源码自编译，新增 J1 DP++ 被动 DP→HDMI 转接线支持）完成解锁出图，并可选高刷显存恒频修复、电源保护、三级校验与一键续跑/自动回滚。当前版本 **v1.6.8**（单文件 exe：内嵌全部组件，启动时解压到临时目录，下载一个 exe 即可运行；启动前校验关键组件并弹窗兜底；未找到 NVIDIA 官方驱动时启动后弹窗选择运行模式（2070 / 2060S 模式 或 原生 1F0B），选 2070 / 2060S 模式会询问是否自动下载驱动（下载前先查询 NVIDIA 官网最新版链接，失败回退内置 621.40 / 621.47 镜像）并实时显示下载速度；新增仅 Gen2（Gen2-only）模式、V19 启用 GSP、J1 DP++（被动 DP→HDMI 转接线，可与 GSP 同勾）、解锁音频输出（HDA 暴露，实验性，默认不勾：按选择刷入自编译音频版 FULL EFI + AUDIO.CFG=1，合并进解锁 EFI，重启后显示器 / 电视可出声）、“只升级 EFI”（旧版部署只换 ESP 上的 EFI 文件 + AUDIO.CFG=1 升到有声版，不动启动项 / 其它设置）、按是否已安装解锁 EFI 自动切换第一页界面（未安装 = 安装界面：一键安装 + 手动步骤；已安装 = 修改界面：当前部署状态 + 功能开关 + 还原与清理；顶部可重新检测 / 手动切换）、功能重设（不重装驱动：勾选音频 / J1 DP++ / GSP / SM / ReBAR 只改有差异的 EFI / 策略 / 显示配置，不重装驱动）、原始 VBIOS 生成 V19、PCIe 暂停清除与手动 Gen2/Gen3；实用工具：OpenCL 注册表修复（魔改 / 精简驱动下让 OpenCL 识别显卡）、显卡功耗上限 220W（nvidia-smi -pl，含开机自动保持任务）与恢复默认功耗；可切换 SM 解锁（开启 = 官方 EFI 36 SM；关闭 = 内置自编译 FULL EFI + SM.CFG=0 保持 34 SM）；方案 A 装官方驱动前可清理旧 NVIDIA 驱动残留；一键卡片右侧“回滚全部改动”下方新增“卸载显卡驱动”按钮（移植第三方加强版：停服务 / 删全部 NVIDIA 驱动包 / 清显示类键与安装缓存）；Gen3 自动重试改为常驻（开机/登录/唤醒/每 3 分钟兜底，不放弃）；第一次重启不再重复弹“请不要关闭电脑”，第二次重启弹出带动画进度条与当前步骤的置顶提示（不显示百分比数字）；第二次重启回到桌面后弹窗逐项显示各部分是否修改成功；每次安装日志自动保存到桌面；顶栏仅保留标题、设备徽标与“风险说明”；默认勾选“2070 / 2060S 模式”即方案 A；界面为 3 页（第 1 页改名“一键运行”）；详见工具 README 与 [CHANGELOG.md](CHANGELOG.md)）。
+不刷写显卡 SPI、不改驱动文件，基于上游官方 **v3.3.0** 工具链（官方 FULL EFI 内置 HDA 音频 / NOLOG.CFG + `40HXInstaller.exe` 显示栈 + RTX 2070 软件 VBIOS 自动 PCIe 调速 + `40HXCheck.exe -benchmark` PCIe 基准测试 + V19 内置生成）完成解锁出图，并可选高刷显存恒频修复、电源保护、三级校验与一键续跑/自动回滚。当前版本 **v1.7.0**（单文件 exe：内嵌全部组件，启动时解压到临时目录，下载一个 exe 即可运行；启动前校验关键组件并弹窗兜底；未找到 NVIDIA 官方驱动时启动后弹窗选择运行模式（2070 / 2060S 模式 或 原生 1F0B），选 2070 / 2060S 模式会询问是否自动下载驱动（下载前先查询 NVIDIA 官网最新版链接，失败回退内置 621.40 / 621.47 镜像）并实时显示下载速度；新增仅 Gen2（Gen2-only）模式、V19 启用 GSP、J1 DP++（被动 DP→HDMI 转接线，可与 GSP 同勾）、解锁音频输出（HDA 暴露，实验性，默认不勾：v3.3.0 FULL EFI 内置音频，写 AUDIO.CFG=1，重启后显示器 / 电视可出声）、“只升级 EFI”（旧版部署只换 ESP 上的 EFI 文件 + AUDIO.CFG=1 升到 v3.3.0，不动启动项 / 其它设置）、按是否已安装解锁 EFI 自动切换第一页界面（未安装 = 安装界面：一键安装 + 手动步骤；已安装 = 修改界面：当前部署状态 + 功能开关 + 还原与清理；顶部可重新检测 / 手动切换）、功能重设（不重装驱动：勾选音频 / J1 DP++ / GSP / SM / ReBAR 只改有差异的 EFI / 策略 / 显示配置，不重装驱动）、原始 VBIOS 生成 V19、PCIe 暂停清除与手动 Gen2/Gen3；实用工具：OpenCL 注册表修复（魔改 / 精简驱动下让 OpenCL 识别显卡）、显卡功耗上限 220W（nvidia-smi -pl，含开机自动保持任务）与恢复默认功耗；可切换 SM 解锁（开启 = 官方 EFI 36 SM；关闭 = 内置自编译 FULL EFI + SM.CFG=0 保持 34 SM）；方案 A 装官方驱动前可清理旧 NVIDIA 驱动残留；一键卡片右侧“回滚全部改动”下方新增“卸载显卡驱动”按钮（移植第三方加强版：停服务 / 删全部 NVIDIA 驱动包 / 清显示类键与安装缓存）；v3.3.0 旧 Gen3 登录任务 / RMPcieLinkSpeed 改为清理（-gen3-disable；自动 PCIe 调速用 RTX 2070 软件 VBIOS 配置或手动 Gen3），新增 NOLOG.CFG EFI 日志开关与 PCIe 基准测试；第一次重启不再重复弹“请不要关闭电脑”，第二次重启弹出带动画进度条与当前步骤的置顶提示（不显示百分比数字）；第二次重启回到桌面后弹窗逐项显示各部分是否修改成功；每次安装日志自动保存到桌面；顶栏仅保留标题、设备徽标与“风险说明”；默认勾选“2070 / 2060S 模式”即方案 A；界面为 3 页（第 1 页改名“一键运行”）；详见工具 README 与 [CHANGELOG.md](CHANGELOG.md)）。
 
 > 详细原理、使用步骤、命令行参数与完整变更记录见 **[CMP40HX-Tool/README.md](CMP40HX-Tool/README.md)** 与 **[CHANGELOG.md](CHANGELOG.md)**；
 > 面向最终用户的快速版说明见 [`CMP40HX-Tool/assets/使用说明.txt`](CMP40HX-Tool/assets/使用说明.txt)（一页快速流程 + 注意事项）。
@@ -11,7 +11,7 @@
 | 路径 | 说明 |
 | --- | --- |
 | `CMP40HX-Tool/src/` | 工具源码：`core.py` 核心逻辑、`app.py` Tkinter 界面、`main.py` 入口/命令行/自检、`reset_all.py` 清除所有改动 / 一键还原共享实现 |
-| `CMP40HX-Tool/assets/` | 内置上游官方 v3.2.1 组件（`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe`、官方 FULL EFI、V19 VBIOS、显示工具与 `generate_v19.py`）、自编译 SM 可切换 FULL EFI（`40HXUNLK-v3.2.1-sm.efi`，附源码补丁与 MIT 许可）、本地脚本、取证文档、图标与快速版使用说明 |
+| `CMP40HX-Tool/assets/` | 内置上游官方 v3.3.0 组件（`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe`、官方 v3.3.0 FULL EFI、V19 VBIOS、显示工具）、自编译 SM 可切换 v3.3.0 FULL EFI（`40HXUNLK-v3.3.0-sm.efi`，附源码补丁与 MIT 许可）、本地脚本、取证文档、图标与快速版使用说明 |
 | `CMP40HX-Tool/build.py` | 打包单文件 `CMP40HX_DisplayUnlock_Tool.exe`（PyInstaller onefile，`--add-data` 内嵌 `assets/`） |
 | `CHANGELOG.md` | 各版本更新日志（只保留对使用者有用的变更） |
 | `CMP40HX-Reset-All.py` + `一键还原所有设定.cmd` | 独立的一键还原脚本（回滚注册表 / ESP / 启动项 / Gen3 调优；与主界面「清除所有改动」按钮共用 `src/reset_all.py`） |
@@ -34,8 +34,8 @@
    > 下方“手动安装”分区的分步操作仅用于排查 / 修复，**无特殊情况不需要手动安装**。
    > 方案 A 需要 NVIDIA 官方驱动安装包（Win10/11 64bit DCH WHQL，621.40 及以上）：启动时可选自动下载（先查官网最新版链接，保存到系统“下载”文件夹）并实时显示速度，
    > 或手动放到系统“下载”文件夹 / `C:\ProgramData\40HXUnlock\driver\` / 程序目录的 `drivers\`；未放入时切换 / 执行一键会弹窗提醒。
-   > EFI 与 VBIOS 无需手动准备：一键流程固定使用内置官方 v3.2.1 FULL EFI 与原版 V19
-   > （也可在“原始 VBIOS（可选）”指定自己显卡导出的 ROM，由内置 `generate_v19.py` 生成对应 V19）。
+   > EFI 与 VBIOS 无需手动准备：一键流程固定使用内置官方 v3.3.0 FULL EFI 与原版 V19
+   > （也可在“原始 VBIOS（可选）”指定自己显卡导出的 ROM，由内置安装器自动生成对应 V19）。
    > 第一次重启只弹系统“即将重启”通知（不再重复弹“请不要关闭电脑”）；重启后自动续跑安装 NVIDIA 官方驱动与第 2 次重启时，会弹出带动画进度条和当前步骤的置顶提示 **“请不要关闭电脑”**（不显示百分比数字），请勿关机或断电。
    > 第 2 次重启回到桌面后会自动校验并弹窗显示各部分是否修改成功；本次安装日志会保存到桌面 `40HX安装日志-日期-时间.log`。
 3. 在“**2 · 验证与文档**”页运行“**显示状态验证 · 三级校验**”，可“**导出 JSON**”
@@ -46,7 +46,7 @@
 > ⚠ 解锁基于 UEFI 启动期的易失性状态，首次操作前请备份 ESP，并准备核显 / 远程桌面 / Windows 恢复 U 盘；
 > 详细风险提示见程序启动时的“风险提示 · 操作前必读”弹窗。
 
-> **杀毒软件误报（Windows Defender）**：内置的 `40HXInstaller.exe`（上游 7d56b33 自编译，SHA256 `af22461e…`；旧官方 v3.2.1 为 `ce027cf0…`）可能被 Defender 的
+> **杀毒软件误报（Windows Defender）**：内置的 `40HXInstaller.exe`（上游 v3.3.0 官方，SHA256 `e079df60…`）可能被 Defender 的
 > 机器学习启发式误报为 `Trojan:Script/Wacatac.B!ml` 并隔离。单文件 exe 启动时会把内嵌组件解压到
 > `%TEMP%\_MEI*`，被隔离后会缺文件；启动前会先校验关键组件，缺失/哈希不符会弹窗提示
 > “关闭杀毒软件 / 添加排除 / 从保护历史记录还原”。
@@ -89,7 +89,7 @@ git push origin v1.4.0
 - 解锁脚本与 UEFI 补丁思路来自 [cat3399/cmp40hx-display-unlock](https://github.com/cat3399/cmp40hx-display-unlock)（MIT）
   与 [Cyridd/cmpunlocker](https://github.com/Cyridd/cmpunlocker)（MIT），
   随附脚本的许可文本见 `CMP40HX-Tool/assets/vendor/LICENSE-upstream-cat3399.txt`。
-- 上游官方 v3.2.1 组件（`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe`、官方 FULL EFI、
+- 上游官方 v3.3.0 组件（`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe`、官方 FULL EFI、
   V19 VBIOS 镜像与显示工具）仅用于本工具的一键流程，版权归其原作者所有；来源与 SHA256 见
   `CMP40HX-Tool/assets/vendor/README-来源.txt`。社区整合包参考：`40HX-oneclick-v3.2.0-v3`。
 - 本仓库中的原始 VBIOS 转储、驱动安装包与个人备份不随仓库分发，请使用自己显卡导出的文件。

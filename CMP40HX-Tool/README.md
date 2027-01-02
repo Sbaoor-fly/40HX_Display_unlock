@@ -2,8 +2,29 @@
 
 面向 ASUS CMP 40HX（TU106，`10DE:1F0B`，`CG161P REV. 2.00`，J5 DVI-D + J1 原生 DisplayPort）的
 图形化封装工具，把上游官方工具链与显示解锁方案串成一键流程，发布形态为**单文件 exe**（assets 内嵌，启动时自动解压释放到临时目录）。
-当前工具版本 **`v1.6.8`**，基于上游官方 **v3.2.1** 组件：`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe` 按上游 **7d56b33**（J1 DP++）源码自编译，官方 FULL EFI `40HXUNLK-v3.2.1-full.efi`、`cmp40hx_v19.bin`、`generate_v19.py`，
-并参考社区整合包 `40HX-oneclick-v3.2.0-v3` 的流程编排。
+当前工具版本 **`v1.7.0`**，基于上游官方 **v3.3.0** 组件：`40HXInstaller.exe` / `40HXCheck.exe` / `40HXUninstaller.exe`（官方 v3.3.0 二进制）、官方 FULL EFI `40HXUNLK-v3.3.0-full.efi`（内置 HDA 音频 + NOLOG.CFG）、`cmp40hx_v19.bin`、`display/patch_vbios.py`、`display/verify_display_state.py`；
+SM 解锁切换用本地自编译 `40HXUNLK-v3.3.0-sm.efi`（基于上游 v3.3.0 源码，只新增 `SM.CFG` 运行开关，附源码补丁与 MIT 许可）。
+
+**v1.7.0 新增（适配上游 v3.3.0）**
+- **音频输出改为官方 FULL EFI 内置**：不再有独立“自编译音频版 EFI”，音频由 `\EFI\40HX\AUDIO.CFG`（`CMP40HX_AUDIO_V1=1/0`）控制，
+  官方与自编译 SM 版 EFI 均支持；“启用 / 关闭音频输出”写 `AUDIO.CFG`，“只升级 EFI”把旧版（v3.2.1 及更早）升级为 v3.3.0 FULL（按现有 `SM.CFG` 选官方 / 自编译 SM 版）+ `AUDIO.CFG=1`，保留 `NOLOG.CFG` 等配置。
+- **SM 解锁切换保留并重建**：基于上游 v3.3.0 源码重新打 `cmpunlocker-v3.2.1-sm-toggle.patch` 编译 `40HXUNLK-v3.3.0-sm.efi`
+  （551,424 B，SHA256 `313db4d9…`，含官方音频 / NOLOG），只内置 `v330`（官方）与 `v330_sm`（自编译）两种 EFI。
+- **Gen3 跟随上游新方案**：v3.3.0 移除 `-gen3-enable` / `-gen2-enable` / `-task`，不再注册 “40HX PCIe Gen3 Bring-up” 登录任务、不再写 `RMPcieLinkSpeed=0x5`：
+  - 一键流程用 `-gen3-disable` 清理旧任务 / 0x5（保留自定义值）、不再等待 Gen3 任务；状态卡 / 环境检测把旧任务与 0x5 标为“可清理”；
+  - “常用调优”改为 **应用调优设置**（电源保护 + REBAR/DEVID 策略 + 清理旧 PCIe）、**清理旧 PCIe 设置**（`-gen3-disable` + 兜底清旧任务 / 0x5）与
+    **EFI 日志（NOLOG.CFG）** 开关（关闭 = `=1` 禁用 EFI 写 ESP 日志，适合休眠 / 快速启动；恢复 = `=0`）；移除旧自动重试 / 任务还原入口；
+    维护区保留 **手动 Gen3 / 仅 Gen2 请求 / 清除 PCIe 暂停 / 只读检测 / 按备份还原**。
+  - **新增 RTX 2070 软件 VBIOS 配置**（“注册表覆盖”）：勾选后选择自备原版 `222744.rom`（328,192 B Option ROM 或 1,047,040 B 整卡备份），
+    调用官方 `-display-enable-gsp` / `-display-enable-nogsp` 写入：VBIOS 按功耗状态设置 PCIe 速度（P8 Gen1 ↔ P5 Gen2 ↔ P3 Gen3）并提供 J1 DP++ / J5 HDMI-A 输出；
+    与 J1 DP++ 互斥、不适用显存恒频补丁；GSP 由“V19 启用 GSP”勾选决定。
+- **新增 PCIe 基准测试**（“实用工具”）：`40HXCheck.exe -json -benchmark`，显示上行 / 下行带宽（GB/s）、完整性校验、负载前后 PCIe 代数 / 宽度、
+  SM / RT 核心数、INT8（DP4A）/ FP16（WMMA）算力与 ReBAR BAR1 大小。
+- 状态卡：旧版 EFI（v3.2.1 及更早 / 未知）提示“不是 v3.3.0 版本”，不支持 NOLOG 的 EFI 提示“不支持 NOLOG.CFG”；状态摘要新增 `NOLOG.CFG` 行；
+  功能重设的 manual 条目新增 `rtx2070`。`core.py` 新增 `parse_nolog_cfg` / `nolog_cfg_state` / `set_nolog_cfg` / `run_check_benchmark` / `cleanup_legacy_pcie`，
+  `validate_efi_file` 新增 `official_v330` / `nolog_capable` / `nolog_cfg_reader` / `nolog_policy`；`apply_gen3_environment` / `restore_gen3_settings` / `gen3_report` 改为 v3.3.0 语义；
+  自检新增 `t_v330_features` 并更新 `t_assets` / `t_efi_validation` / `t_installer_kind` / `t_sm_toggle` / `t_audio_chain` / `t_upgrade_efi` / `t_deploy_mode` 与界面自检。
+- 资源：删除旧 `assets/vendor/v320/`、`assets/vendor/v321/`（不再内置旧版本组件，单文件 exe 明显变小）；文档 `08-上游v3.3.0-修复指南.md` / `09-上游v3.3.0-说明.md` 更新。
 
 **v1.6.8 新增（功能重设 · 不重装驱动）**
 - 修改界面新增 **功能重设（不重装驱动）** 卡片（在“当前部署状态”下方）：勾选目标功能（解锁音频输出 / J1 DP++ / V19 GSP /
@@ -548,7 +569,7 @@ CMP40HX-Tool/
 ├─ src/
 │   ├─ main.py                 入口：GUI / --selftest / --gui-selftest / --gen3-report /
 │   │                          --dry-run / --resume / --check-vbios / --patch-vbios
-│   ├─ core.py                 非界面逻辑：v3.2.1 官方工具链调用、官方显示栈、恒频补丁、电源保护、
+│   ├─ core.py                 非界面逻辑：v3.3.0 官方工具链调用、官方显示栈（V19 / DP++ / RTX 2070 软件 VBIOS）、恒频补丁、
 │   │                          三级校验、一键流程 + 续跑 + 自动回滚、驱动包发现、环境检测
 │   │                          （1F0B/1F07/1F06）、VBIOS 补丁（V19/V17/V16）、PCIe 暂停 / Gen2-only / 弹窗
 │   ├─ app.py                  Tkinter 界面（浅色扁平主题 + 启动风险弹窗 + 3 个标签页 + “清除所有改动”按钮）
@@ -557,20 +578,19 @@ CMP40HX-Tool/
     ├─ 使用说明.txt             快速版使用说明（一页快速流程，随 exe 一起发布）
     ├─ icon.ico / icon.png      软件图标
     ├─ vendor/
-    │   ├─ v321/                上游官方 v3.2.1 组件（来源与哈希见 README-来源.txt）
-    │   │   ├─ 40HXInstaller.exe / 40HXCheck.exe / 40HXUninstaller.exe
-    │   │   ├─ efi/40HXUNLK-v3.2.1-full.efi（官方 FULL EFI，默认部署）
-    │   │   ├─ efi/40HXUNLK-v3.2.1-sm.efi（自编译 FULL EFI，SM 解锁可切换；仅关闭 SM 解锁时部署）
+    │   ├─ v330/                上游官方 v3.3.0 组件（来源与哈希见 README-来源.txt）
+    │   │   ├─ 40HXInstaller.exe / 40HXCheck.exe / 40HXUninstaller.exe（官方 v3.3.0）
+    │   │   ├─ efi/40HXUNLK-v3.3.0-full.efi（官方 FULL EFI，内置 HDA 音频 + NOLOG；默认部署）
+    │   │   ├─ efi/40HXUNLK-v3.3.0-sm.efi（自编译 FULL EFI，SM 解锁可切换；仅关闭 SM 解锁时部署）
     │   │   ├─ v19/cmp40hx_v19.bin（V19 原版，SHA256 dfe7ed94…）
-    │   │   ├─ display/patch_vbios.py · generate_v19.py · verify_display_state.py · LICENSE
-    │   │   └─ README-upstream-v3.2.1.md · README-package-v3.2.1.md · FORK_CHANGES-* · EFI_RECOVERY-*
-    │   ├─ v320/                上游官方 v3.2.0 组件（旧版兼容保留，自检要求存在）
+    │   │   ├─ display/patch_vbios.py · verify_display_state.py · LICENSE
+    │   │   └─ README-upstream-v3.3.0.md · README-package-v3.3.0.md · HDA_AUDIO-* · FORK_CHANGES-* · EFI_RECOVERY-* · SHA256SUMS-*
     │   ├─ register_resume_task.ps1（40HX OneClick Resume 登录任务）
-    │   ├─ register_gen3_task.ps1 / gen3_retry_*.ps1 / linkspeed_guard_*.ps1
+    │   ├─ register_gen3_task.ps1 / gen3_retry_*.ps1 / linkspeed_guard_*.ps1（旧版 Gen3 任务脚本，保留用于清理兼容）
     │   ├─ uefi_boot_helper.py
-    │   ├─ cmpunlocker-*.patch   （源码构建参考补丁；cmpunlocker-v3.2.1-sm-toggle.patch 为自编译 SM 开关补丁）
+    │   ├─ cmpunlocker-*.patch   （源码构建参考补丁；cmpunlocker-v3.2.1-sm-toggle.patch 用于自编译 v3.3.0 SM 开关 EFI）
     │   ├─ README-来源.txt / LICENSE-upstream-cat3399.txt / LICENSE-upstream-cmpunlocker.txt
-    └─ docs/                   上游 01–07 + v3.2.1 说明与修复指南（08/09）
+    └─ docs/                   上游 01–07 + v3.3.0 说明与修复指南（08/09）
 ```
 
 ## 界面功能
@@ -652,7 +672,7 @@ CMP40HX-Tool/
      `compute` / `pcie` / `display` / `registry_link` / `display_registry` / `rebar` / `power` /
      `pending_reboot` / `pcie_pauses` / `pcie_pause`；标签按 `status` 显示“✔ 校验通过 / ▲ 有提醒项 / ✘ 校验未通过”与计数；
      默认保存 `last-verify.json`，点“导出 JSON”（`btn_export_verify`）另存任意路径（`verify_save_json`）；
-   - 文档卡片：`使用说明.txt`、上游 `01–07`、`08-上游v3.2.1-修复指南.md`、`09-上游v3.2.1-说明.md`。
+   - 文档卡片：`使用说明.txt`、上游 `01–07`、`08-上游v3.3.0-修复指南.md`、`09-上游v3.3.0-说明.md`。
 5. **3 · 关于作者**：作者 sbaoor 的 GitHub / 项目仓库 / Releases / Issues / Actions 链接，引用项目
    致谢（cat3399、Cyridd、官方 v3.2.1 组件与社区整合包），展望与免责声明。
 

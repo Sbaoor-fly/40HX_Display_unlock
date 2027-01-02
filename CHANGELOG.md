@@ -3,6 +3,37 @@
 小小怪40HX一键解锁工具（主工具 `CMP40HX_DisplayUnlock_Tool.exe` + 一键还原 `CMP40HX_Reset_All.exe`）的版本变更记录。
 只保留对使用者有用的信息，最新版本在前。
 
+## v1.7.0（2027-01-02）
+
+**适配上游 v3.3.0：官方 FULL EFI 内置音频 / NOLOG、RTX 2070 软件 VBIOS 自动 PCIe 调速、40HXCheck 基准测试**
+- 内置组件整体升级到上游 **v3.3.0**（`CMP40HX-Windows-v3.3.0.zip`）：`40HXInstaller.exe` / `40HXCheck.exe` /
+  `40HXUninstaller.exe`、官方 v3.3.0 FULL EFI（547,840 B）、V19、显示工具；旧版 v3.2.1 / v3.2.0 资源目录已移除。
+- **音频输出改为官方 FULL EFI 内置**：不再需要单独的“自编译音频版 EFI”，音频由 `\EFI\40HX\AUDIO.CFG` 控制
+  （官方与自编译 SM 版 EFI 均内置）；「音频输出」卡片的启用 / 关闭 / 只升级 EFI 改为写 `AUDIO.CFG`，
+  “只升级 EFI”把旧版 v3.2.1 及更早 EFI 升级为 v3.3.0 FULL（按现有 `SM.CFG` 选官方 / 自编译 SM 版）+ `AUDIO.CFG=1`，保留 `NOLOG.CFG` 等其它配置。
+- **SM 解锁切换保留并重建**：基于上游 v3.3.0 源码重新打 `SM.CFG` 切换补丁（`cmpunlocker-v3.2.1-sm-toggle.patch`）编译
+  `40HXUNLK-v3.3.0-sm.efi`（含官方音频 / NOLOG，SM.CFG 按需使用）；取消勾选“开启 SM 解锁”会部署它。
+- **Gen3 方案改为跟随上游**：v3.3.0 移除了 `-gen3-enable` / `-gen2-enable` / `-task`，不再注册 “40HX PCIe Gen3 Bring-up” 登录任务、
+  不再写 `RMPcieLinkSpeed=0x5`：
+  - 一键流程改用 `-gen3-disable` 清理旧任务 / 0x5（保留自定义值），自动续跑不再等待 Gen3 任务；状态卡 / 环境检测把旧任务与 0x5 标为“可清理”；
+  - “常用调优”移除旧自动重试 / 任务还原入口，改为 **应用调优设置**（电源保护 + REBAR/DEVID 策略 + 清理旧 PCIe）、
+    **清理旧 PCIe 设置** 与 **EFI 日志（NOLOG.CFG）** 开关；维护区保留 **手动 Gen3 / 仅 Gen2 请求 / 清除 PCIe 暂停**。
+- **新增 RTX 2070 软件 VBIOS 配置**（“注册表覆盖”卡片）：勾选“RTX 2070 软件 VBIOS”并选择自备的原版 `222744.rom`
+  （328,192 B Option ROM 或 1,047,040 B 整卡备份），由官方 `-display-enable-gsp` / `-display-enable-nogsp` 写入：
+  由 VBIOS 按功耗状态设置 PCIe 速度（P8 Gen1 ↔ P5 Gen2 ↔ P3 Gen3），并提供 J1 DP++ / J5 HDMI-A 输出；
+  与 J1 DP++ 互斥、不适用显存恒频补丁；GSP 由界面“V19 启用 GSP”决定（勾选=保留 GSP）。
+- **新增 NOLOG.CFG 开关**（“常用调优”）：**关闭 EFI 日志** 写 `CMP40HX_NOLOG_V1=1`（禁用 EFI 写 ESP 日志，适合休眠 / 快速启动），
+  **恢复 EFI 日志** 写 `=0`（默认）；界面显示当前状态。
+- **新增 PCIe 基准测试**（“实用工具”）：调用 `40HXCheck.exe -json -benchmark`，显示上行 / 下行带宽（GB/s）、完整性校验、
+  负载前后 PCIe 代数 / 宽度、SM / RT 核心数、INT8（DP4A）/ FP16（WMMA）算力与 ReBAR BAR1 大小。
+- 部署状态卡片：旧版 EFI（v3.2.1 及更早 / 未知）显示“不是 v3.3.0 版本”提示，不支持 NOLOG 的 EFI 显示对应提示；
+  状态摘要新增 `NOLOG.CFG` 状态行；`verify_all` / `dry_run` / 计划命令全部改为 v3.3.0 语义（含 `-gen3-disable`、内置音频说明、`nolog_cfg` 项）。
+- 内部：`core.py` 新增 `parse_nolog_cfg` / `nolog_cfg_state` / `set_nolog_cfg` / `run_check_benchmark` / `cleanup_legacy_pcie`、
+  `ESP_NOLOG_CFG` / `NOLOG_CFG_*` / `EFI_NOLOG_MARKER` / `RTX2070_ROM_SIZE` / `RTX2070_DUMP_SIZE` 等；
+  `validate_efi_file` 新增 `official_v330` / `nolog_capable` / `nolog_cfg_reader` / `nolog_policy`；
+  `apply_gen3_environment` / `restore_gen3_settings` / `gen3_report` 改为 v3.3.0 语义；`REAPPLY_FEATURES` 的 manual 条目新增 `rtx2070`；
+  自检新增 `t_v330_features` 并按 v3.3.0 更新既有断言与界面自检（RTX 2070 / PCIe 基准 / NOLOG 控件）。
+
 ## v1.6.8（2027-01-02）
 
 **新增“功能重设（不重装驱动）”：旧版本部署可一键升到“开 J1 DP++ / 有声版 / SM / ReBAR”，无需重装驱动**

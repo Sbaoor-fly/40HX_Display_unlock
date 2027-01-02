@@ -47,7 +47,7 @@ def run_selftest(out_path: str | None = None) -> int:
 
     def t_assets():
         v = core.vendor_dir()
-        v321 = v / "v321"
+        v330 = v / "v330"
         need = [
             "uefi_boot_helper.py",
             "register_gen3_task.ps1",
@@ -61,52 +61,57 @@ def run_selftest(out_path: str | None = None) -> int:
             "cmpunlocker-v3.1.0-0002-silent-console.patch",
             "cmpunlocker-v3.1.0-0003-display-7gate.patch",
             "cmpunlocker-v3.1.5-display-swapfix.patch",
+            "cmpunlocker-v3.2.1-sm-toggle.patch",
             "LICENSE-upstream-cat3399.txt",
         ]
-        need_v321 = [
+        need_v330 = [
             "40HXInstaller.exe",
             "40HXCheck.exe",
             "40HXUninstaller.exe",
-            "efi/40HXUNLK-v3.2.1-full.efi",
-            "efi/40HXUNLK-v3.2.1-sm.efi",
-            "efi/40HXUNLK-v3.2.1-audio.efi",
+            "efi/40HXUNLK-v3.3.0-full.efi",
+            "efi/40HXUNLK-v3.3.0-sm.efi",
             "v19/cmp40hx_v19.bin",
             "display/patch_vbios.py",
-            "display/generate_v19.py",
             "display/verify_display_state.py",
             "display/LICENSE",
+            "HDA_AUDIO-upstream-v3.3.0.md",
+            "README-upstream-v3.3.0.md",
+            "README-package-v3.3.0.md",
+            "EFI_RECOVERY-upstream-v3.3.0.md",
+            "FORK_CHANGES-upstream-v3.3.0.md",
+            "SHA256SUMS-upstream-v3.3.0.txt",
         ]
         missing = [n for n in need if not (v / n).is_file()]
-        missing += [f"v321/{n}" for n in need_v321 if not (v321 / n).is_file()]
+        missing += [f"v330/{n}" for n in need_v330 if not (v330 / n).is_file()]
         if missing:
             raise AssertionError(f"missing vendor files: {missing}")
-        # 旧自编译 EFI / 旧安装器 / 旧注册表脚本必须已移除（v1.4.0 统一使用上游 v3.2.1）
+        # 旧自编译 EFI / 旧安装器 / 旧注册表脚本 / 旧版本目录必须已移除（v1.7.0 统一使用上游 v3.3.0）
         stale = [
             n for n in (
                 "efi", "40HXInstaller-v3.1.5.exe", "patch_vbios.py", "verify_display_state.py",
-                "apply_registry_overrides.ps1", "rollback_registry_overrides.ps1",
+                "apply_registry_overrides.ps1", "rollback_registry_overrides.ps1", "v320", "v321",
             )
             if (v / n).exists()
         ]
         if stale:
-            raise AssertionError(f"stale v1.3.x vendor files still present: {stale}")
+            raise AssertionError(f"stale v1.3.x / old-version vendor files still present: {stale}")
         if not core.resource_path("assets/使用说明.txt").is_file():
             raise AssertionError("missing assets/使用说明.txt")
-        if core.bundled_efi_path("v321") is None:
-            raise AssertionError("bundled v3.2.1 FULL EFI missing or SHA256 mismatch")
-        if core.bundled_efi_path("v321_sm") is None or core.bundled_efi_path("v321_audio") is None:
-            raise AssertionError("bundled self-built FULL EFI (sm / audio) missing or SHA256 mismatch")
+        if core.bundled_efi_path("v330") is None:
+            raise AssertionError("bundled v3.3.0 FULL EFI missing or SHA256 mismatch")
+        if core.bundled_efi_path("v330_sm") is None:
+            raise AssertionError("bundled self-built v3.3.0 SM FULL EFI missing or SHA256 mismatch")
         if core.bundled_efi_path("v310") is not None or core.bundled_efi_path("v300") is not None:
             raise AssertionError("old self-compiled EFIs should not be bundled anymore")
         if core.bundled_installer_path() is None:
-            raise AssertionError("bundled 40HXInstaller v3.2.1 missing or SHA256 mismatch")
+            raise AssertionError("bundled 40HXInstaller v3.3.0 missing or SHA256 mismatch")
         if core.bundled_check_path() is None or core.bundled_uninstaller_path() is None:
             raise AssertionError("bundled 40HXCheck / 40HXUninstaller missing or SHA256 mismatch")
         if core.bundled_v19_path() is None:
             raise AssertionError("bundled V19 vbios missing or SHA256 mismatch")
         return (
-            f"{len(need) + len(need_v321)} vendor files + usage txt present; "
-            "bundled v3.2.1 installer / check / uninstaller / FULL EFI / V19 hashes OK; old EFI removed"
+            f"{len(need) + len(need_v330)} vendor files + usage txt present; "
+            "bundled v3.3.0 installer / check / uninstaller / FULL EFI / SM EFI / V19 hashes OK; old dirs removed"
         )
 
     def t_icon():
@@ -216,7 +221,18 @@ def run_selftest(out_path: str | None = None) -> int:
             opt = 0x40 + 24
             struct.pack_into("<H", buf, opt, 0x20B)
             struct.pack_into("<H", buf, opt + 68, subsys)
-            if kind == "v321":
+            if kind == "v330":
+                blob = (
+                    core.ESP_DISPLAY_CFG.encode("utf-16le") + b"\x00\x00"
+                    + b"CMPUNLOCKER-DISPLAY: POLICY file=" + b"\x00"
+                    + b"FUSE_DISPLAY_V2 READY devid=" + b"\x00"
+                    + b"version=3.3.0" + b"\x00"
+                    + core.ESP_NOLOG_CFG.encode("utf-16le") + b"\x00\x00"
+                    + core.EFI_AUDIO_MARKER + b"\x00"
+                    + core.EFI_NOLOG_MARKER + b"\x00"
+                )
+                buf[0x200 : 0x200 + len(blob)] = blob
+            elif kind == "v321":
                 blob = (
                     core.ESP_DISPLAY_CFG.encode("utf-16le") + b"\x00\x00"
                     + b"CMPUNLOCKER-DISPLAY: POLICY file=" + b"\x00"
@@ -244,12 +260,18 @@ def run_selftest(out_path: str | None = None) -> int:
 
         d = Path(tempfile.mkdtemp(prefix="cmp40hx-st-"))
         try:
-            good = d / "official-v321.efi"
-            good.write_bytes(_fake_efi("v321"))
+            good = d / "official-v330.efi"
+            good.write_bytes(_fake_efi("v330"))
             res = core.validate_efi_file(good)
             assert res["size"] == 9002
             assert res["official_full"] is True and res["devid_capable"] is True, res
-            assert "3.2.1" in res["variant"], res["variant"]
+            assert res["official_v330"] is True and res["audio_capable"] is True and res["nolog_capable"] is True, res
+            assert "3.3.0" in res["variant"], res["variant"]
+            old321 = d / "official-v321.efi"
+            old321.write_bytes(_fake_efi("v321"))
+            r321 = core.validate_efi_file(old321)
+            assert r321["official_full"] is True and r321["official_v330"] is False, r321
+            assert "3.2.1" in r321["variant"], r321["variant"]
             old320 = d / "official-v320.efi"
             old320.write_bytes(_fake_efi("v320"))
             r320 = core.validate_efi_file(old320)
@@ -273,17 +295,25 @@ def run_selftest(out_path: str | None = None) -> int:
                 except ValueError:
                     continue
                 raise AssertionError(f"{bad.name} should be rejected")
-            b320 = core.bundled_efi_path("v321")
-            if b320 is None:
-                raise AssertionError("bundled v3.2.1 FULL EFI missing or SHA256 mismatch")
-            r320 = core.validate_efi_file(b320)
-            if not (r320["official_full"] and r320["devid_capable"] and r320["display_cfg_reader"]):
-                raise AssertionError(f"bundled v3.2.1 markers unexpected: {r320}")
-            if "3.2.1" not in r320["variant"]:
-                raise AssertionError(f"unexpected v3.2.1 variant: {r320['variant']}")
+            b330 = core.bundled_efi_path("v330")
+            if b330 is None:
+                raise AssertionError("bundled v3.3.0 FULL EFI missing or SHA256 mismatch")
+            r330 = core.validate_efi_file(b330)
+            if not (r330["official_full"] and r330["official_v330"] and r330["devid_capable"]
+                    and r330["display_cfg_reader"] and r330["audio_capable"] and r330["nolog_capable"]):
+                raise AssertionError(f"bundled v3.3.0 markers unexpected: {r330}")
+            if "3.3.0" not in r330["variant"] or r330["custom_build"]:
+                raise AssertionError(f"unexpected v3.3.0 variant: {r330['variant']}")
+            bsm = core.bundled_efi_path("v330_sm")
+            if bsm is None:
+                raise AssertionError("bundled v3.3.0 SM EFI missing or SHA256 mismatch")
+            rsm = core.validate_efi_file(bsm)
+            if not (rsm["official_v330"] and rsm["custom_build"] and rsm["sm_toggle_capable"]
+                    and rsm["audio_capable"] and rsm["nolog_capable"]):
+                raise AssertionError(f"bundled v3.3.0 SM markers unexpected: {rsm}")
             return (
-                "PE32+ x86-64 EFI accepted; official v3.2.1 marker detected (fake + bundled FULL hash OK); "
-                "v3.2.0 EFI still accepted (old); legacy EFI flagged not-official; ZERO/ARM64/non-EFI rejected"
+                "PE32+ x86-64 EFI accepted; v3.3.0 official markers detected (fake + bundled FULL / SM hash OK); "
+                "v3.2.1 / v3.2.0 EFI still accepted as old; legacy EFI flagged not-official; ZERO/ARM64/non-EFI rejected"
             )
         finally:
             shutil.rmtree(d, ignore_errors=True)
@@ -378,6 +408,19 @@ def run_selftest(out_path: str | None = None) -> int:
     def t_installer_kind():
         d = Path(tempfile.mkdtemp(prefix="cmp40hx-st-"))
         try:
+            # v3.3.0 官方安装器特征：显示栈 + DP++ + -audio / -noaudio + AUDIO.CFG + NOLOG.CFG + 222744/RTX 2070
+            v330 = d / "inst330.exe"
+            v330.write_bytes(
+                b"MZ" + b"\x00" * 100
+                + b"-display-enable-swap -display-enable -display-enable-swap-gsp -display-status -devid-swap "
+                  b"-audio -noaudio -gen2-only -pcie-resume -gen3-delay-ms DEVID.CFG DISPLAY.CFG "
+                  b"-display-enable-dpplus -display-enable-dpplus-gsp AUDIO.CFG NOLOG.CFG CMP40HX_NOLOG_V1 222744"
+            )
+            r330 = core.detect_installer_kind(v330)
+            assert r330["exists"] is True and r330["kind"] == "v3.3.0", r330
+            assert r330["devid_aware"] is True and r330["display_aware"] is True, r330
+            assert r330["has_audio"] is True and r330["has_nolog"] is True and r330["has_rtx2070"] is True, r330
+            assert r330["has_gen3_enable"] is False, r330
             v321 = d / "inst321.exe"
             v321.write_bytes(
                 b"MZ" + b"\x00" * 100
@@ -388,7 +431,7 @@ def run_selftest(out_path: str | None = None) -> int:
             assert r321["exists"] is True and r321["kind"] == "v3.2.1", r321
             assert r321["devid_aware"] is True and r321["display_aware"] is True, r321
             assert r321["has_gen2"] is True and r321["has_gsp"] is True and r321["has_pcie_resume"] is True, r321
-            assert r321["has_dpplus"] is False, r321
+            assert r321["has_dpplus"] is False and r321["has_audio"] is False, r321
             # 上游 7d56b33 起：带 J1 DP++ 的新版安装器（仍识别为 v3.2.1 + has_dpplus）
             v321d = d / "inst321d.exe"
             v321d.write_bytes(
@@ -428,6 +471,7 @@ def run_selftest(out_path: str | None = None) -> int:
             assert core.installer_devid_problem(re_, "1f07") and core.installer_devid_problem(rb, "1f06")
             assert core.installer_devid_problem(re_, "1f0b") is None
             assert core.installer_devid_problem(ra, "1f07") is None
+            assert core.installer_devid_problem(r330, "1f06") is None
             assert core.installer_devid_problem(r321, "1f06") is None
             assert core.installer_devid_problem(r320, "1f06") is None
             c = d / "other.exe"
@@ -436,15 +480,15 @@ def run_selftest(out_path: str | None = None) -> int:
             assert core.detect_installer_kind(d / "missing.exe")["exists"] is False
             bi = core.bundled_installer_info()
             assert bi["exists"] is True and bi["bundled"] is True, bi
-            assert bi["kind"] == "v3.2.1" and bi["devid_aware"] is True and bi["display_aware"] is True, bi
-            assert bi["has_gen2"] is True and bi["has_gsp"] is True and bi["has_pcie_resume"] is True, bi
+            assert bi["kind"] == "v3.3.0" and bi["devid_aware"] is True and bi["display_aware"] is True, bi
+            assert bi["has_audio"] is True and bi["has_nolog"] is True and bi["has_rtx2070"] is True, bi
             assert bi["has_dpplus"] is True and "DP++" in bi["note"], bi
-            assert bi["size"] == core.BUNDLED_INSTALLERS["v321"]["size"], bi
-            assert bi["sha256"] == core.BUNDLED_INSTALLERS["v321"]["sha256"], bi
+            assert bi["size"] == core.BUNDLED_INSTALLERS["v330"]["size"], bi
+            assert bi["sha256"] == core.BUNDLED_INSTALLERS["v330"]["sha256"], bi
             assert core.installer_devid_problem(bi, "1f07") is None
             return (
-                "installer v3.2.1 (gen2/gsp/pcie-resume/dpplus) / v3.2.0 / v3.1.5 / v3.1.0 / legacy(old, no DEVID) / "
-                "unknown / missing detected; bundled v3.2.1+DP++ installer size/SHA256/devid+display+dpplus aware OK"
+                "installer v3.3.0 (audio/nolog/rtx2070/dpplus) / v3.2.1 / v3.2.0 / v3.1.5 / v3.1.0 / legacy(old, no DEVID) / "
+                "unknown / missing detected; bundled v3.3.0 installer size/SHA256/devid+display+audio+nolog aware OK"
             )
         finally:
             shutil.rmtree(d, ignore_errors=True)
@@ -992,8 +1036,9 @@ def run_selftest(out_path: str | None = None) -> int:
         assert core._norm_opts({"pcie_mode": "gen2-only"})["pcie_mode"] == "gen2"
         plan2 = core.oneclick_plan({"route": "B", "pcie_mode": "gen2"})
         cmds2 = core.oneclick_plan_commands({"route": "B", "pcie_mode": "gen2"})
-        assert any("仅 Gen2" in s for s in plan2), plan2
-        assert any("-gen2-enable" in c for c in cmds2), cmds2
+        assert any("-gen3-disable" in s for s in plan2), plan2
+        assert any("-gen3-disable" in c for c in cmds2), cmds2
+        assert any("-gen2-only" in c for c in cmds2), cmds2
         cmds_gsp = core.oneclick_plan_commands({"route": "A", "display_gsp": True})
         assert any("-display-enable-swap-gsp" in c for c in cmds_gsp), cmds_gsp
         # 5) PCIe 暂停记录（与上游 pcie_guard_windows.go 对齐）
@@ -1037,39 +1082,42 @@ def run_selftest(out_path: str | None = None) -> int:
         )
 
     def t_sm_toggle():
-        """v1.4.8 新增：SM 解锁可切换（自编译 v3.2.1 FULL EFI + SM.CFG）· 驱动残留清理 · Gen3 常驻重试。"""
+        """v1.4.8+ / v1.7.0：SM 解锁可切换（自编译 v3.3.0 FULL EFI + SM.CFG）· 驱动残留清理 · NOLOG / 基准接口。"""
         import inspect as _inspect
 
         # 1) 内置自编译 SM EFI：校验 + 标记识别（必须与官方 EFI 区分开）
-        sm_path = core.bundled_efi_path("v321_sm")
-        assert sm_path is not None, "bundled v321_sm EFI missing / sha mismatch"
+        sm_path = core.bundled_efi_path("v330_sm")
+        assert sm_path is not None, "bundled v330_sm EFI missing / sha mismatch"
         info = core.validate_efi_file(sm_path)
         assert info["official_full"] is True and info["custom_build"] is True, info
-        assert info["sm_toggle_capable"] is True and info["sm_cfg_reader"] is True, info
-        for k in ("display_cfg_reader", "display_policy", "fuse_display_v2", "devid_policy", "devid_cfg_reader"):
+        assert info["official_v330"] is True and info["sm_toggle_capable"] is True and info["sm_cfg_reader"] is True, info
+        assert info["audio_capable"] is True and info["nolog_capable"] is True, info
+        for k in ("display_cfg_reader", "display_policy", "fuse_display_v2", "devid_policy", "devid_cfg_reader",
+                  "audio_policy", "nolog_policy", "nolog_cfg_reader"):
             assert info["policy"].get(k) is True, (k, info["policy"])
-        assert info["policy"].get("image_v321") is True, info["policy"]
-        off_info = core.validate_efi_file(core.bundled_efi_path("v321"))
+        assert info["policy"].get("image_v330") is True, info["policy"]
+        off_info = core.validate_efi_file(core.bundled_efi_path("v330"))
         assert off_info["custom_build"] is False and off_info["sm_toggle_capable"] is False, off_info
+        assert off_info["audio_capable"] is True and off_info["nolog_capable"] is True, off_info
         assert info["sha256"] != off_info["sha256"]
         assert "自编译" in info["variant"], info["variant"]
 
-        # 2) SM.CFG 解析 / 模式解析纯函数
+        # 2) SM.CFG 解析 / 模式解析纯函数（音频不再改变 EFI 选择）
         assert core.ESP_SM_CFG.lower() == r"\efi\40hx\sm.cfg"
         assert core.parse_sm_cfg(core.SM_CFG_ENABLE) == "enabled"
         assert core.parse_sm_cfg(core.SM_CFG_DISABLE) == "disabled"
         assert core.parse_sm_cfg(b"garbage") == "invalid" and core.parse_sm_cfg(None) == "missing"
-        assert core.efi_meta_for_mode(True) is core.BUNDLED_EFIS["v321"]
-        assert core.efi_meta_for_mode(False) is core.BUNDLED_EFIS["v321_sm"]
-        assert core.efi_meta_for_mode(True, True) is core.BUNDLED_EFIS["v321_audio"]
-        assert core.efi_meta_for_mode(False, True) is core.BUNDLED_EFIS["v321_audio"]
-        assert core.efi_kind_for_mode(True) == "v321"
-        assert core.efi_kind_for_mode(False) == "v321_sm"
-        assert core.efi_kind_for_mode(True, True) == "v321_audio"
-        assert core.efi_kind_for_mode(False, True) == "v321_audio"
+        assert core.efi_meta_for_mode(True) is core.BUNDLED_EFIS["v330"]
+        assert core.efi_meta_for_mode(False) is core.BUNDLED_EFIS["v330_sm"]
+        assert core.efi_meta_for_mode(True, True) is core.BUNDLED_EFIS["v330"]
+        assert core.efi_meta_for_mode(False, True) is core.BUNDLED_EFIS["v330_sm"]
+        assert core.efi_kind_for_mode(True) == "v330"
+        assert core.efi_kind_for_mode(False) == "v330_sm"
+        assert core.efi_kind_for_mode(True, True) == "v330"
+        assert core.efi_kind_for_mode(False, True) == "v330_sm"
         assert core.current_efi_mode(True) is True and core.current_efi_mode(False) is False
         assert core.custom_sm_efi_sha() == info["sha256"] and core.official_efi_sha() == off_info["sha256"]
-        assert core.custom_audio_efi_sha() and core.custom_audio_efi_sha() not in (info["sha256"], off_info["sha256"])
+        assert core.custom_audio_efi_sha() == ""
         rt = core.runtime_efi_info()
         assert set(rt) >= {"path", "exists", "mode", "sha256"}, rt
 
@@ -1506,7 +1554,7 @@ def run_selftest(out_path: str | None = None) -> int:
 
         # 6) 内置安装器能力 / 结果分组
         info = core.bundled_installer_info()
-        assert info["exists"] and info["kind"] == "v3.2.1" and info["has_dpplus"] is True, info
+        assert info["exists"] and info["kind"] == "v3.3.0" and info["has_dpplus"] is True, info
         assert "DP++" in info.get("note", ""), info
         grp = {g[0]: g[2] for g in core.RESULT_GROUP_DEFS}
         assert "display_dpplus" in grp["display"], grp
@@ -1585,25 +1633,31 @@ def run_selftest(out_path: str | None = None) -> int:
         finally:
             core._audio_boot_helper = orig_helper
 
-        # 2) 音频版 EFI 资产 / 策略标记 / 模式解析 / AUDIO.CFG 解析
-        a_path = core.bundled_efi_path("v321_audio")
-        assert a_path is not None, "bundled v321_audio EFI missing / sha mismatch"
+        # 2) v3.3.0 EFI 资产 / 策略标记 / 模式解析 / AUDIO.CFG 解析（音频不再改变 EFI 选择）
+        a_path = core.bundled_efi_path("v330")
+        assert a_path is not None, "bundled v330 EFI missing / sha mismatch"
         a_info = core.validate_efi_file(a_path)
-        assert a_info["official_full"] and a_info["custom_build"] and a_info["sm_toggle_capable"], a_info
+        assert a_info["official_full"] and a_info["official_v330"] and a_info["custom_build"] is False, a_info
         assert a_info["audio_capable"] and a_info["audio_cfg_reader"] and a_info["audio_policy"], a_info
-        assert "音频" in a_info["variant"] and a_info["sha256"] == core.custom_audio_efi_sha(), a_info
-        off_info = core.validate_efi_file(core.bundled_efi_path("v321"))
-        sm_info = core.validate_efi_file(core.bundled_efi_path("v321_sm"))
-        assert not off_info["audio_capable"] and not sm_info["audio_capable"], (off_info["audio_capable"], sm_info["audio_capable"])
-        assert core.efi_meta_for_mode(True) is core.BUNDLED_EFIS["v321"]
-        assert core.efi_meta_for_mode(False) is core.BUNDLED_EFIS["v321_sm"]
-        assert core.efi_meta_for_mode(True, True) is core.BUNDLED_EFIS["v321_audio"]
-        assert core.efi_meta_for_mode(False, True) is core.BUNDLED_EFIS["v321_audio"]
-        assert core.efi_kind_for_mode(True, True) == "v321_audio" and core.efi_kind_for_mode(False, True) == "v321_audio"
+        assert a_info["nolog_capable"] and a_info["nolog_cfg_reader"] and a_info["nolog_policy"], a_info
+        assert "音频" in a_info["variant"] and a_info["sha256"] == core.official_efi_sha(), a_info
+        sm_info = core.validate_efi_file(core.bundled_efi_path("v330_sm"))
+        assert sm_info["audio_capable"] and sm_info["nolog_capable"] and sm_info["custom_build"], sm_info
+        assert core.efi_meta_for_mode(True) is core.BUNDLED_EFIS["v330"]
+        assert core.efi_meta_for_mode(False) is core.BUNDLED_EFIS["v330_sm"]
+        assert core.efi_meta_for_mode(True, True) is core.BUNDLED_EFIS["v330"]
+        assert core.efi_meta_for_mode(False, True) is core.BUNDLED_EFIS["v330_sm"]
+        assert core.efi_kind_for_mode(True, True) == "v330" and core.efi_kind_for_mode(False, True) == "v330_sm"
         assert core.ESP_AUDIO_CFG.lower() == r"\efi\40hx\audio.cfg"
         assert core.parse_audio_cfg(core.AUDIO_CFG_ENABLE) == "enabled"
         assert core.parse_audio_cfg(core.AUDIO_CFG_DISABLE) == "disabled"
         assert core.parse_audio_cfg(b"x") == "invalid" and core.parse_audio_cfg(None) == "missing"
+        # NOLOG.CFG 解析（v3.3.0）
+        assert core.ESP_NOLOG_CFG.lower() == r"\efi\40hx\nolog.cfg"
+        assert core.parse_nolog_cfg(core.NOLOG_CFG_DISABLE) == "disabled"
+        assert core.parse_nolog_cfg(core.NOLOG_CFG_ENABLE) == "enabled"
+        assert core.parse_nolog_cfg(None) == "missing"
+        assert core.parse_nolog_cfg(b"x") == "invalid"
 
         # 3) HDAEXP.TXT 解析（新版 EXPOSED_AND_ASSIGNED / 旧版 NOT_VISIBLE）
         sep = "=" * 80
@@ -1626,9 +1680,9 @@ def run_selftest(out_path: str | None = None) -> int:
         assert core._norm_opts({"audio_unlock": True})["audio_unlock"] is True
         pl = core.oneclick_plan({"route": "B", "audio_unlock": True})
         assert any("音频输出" in x and "AUDIO.CFG=1" in x for x in pl), pl
-        assert any("自编译音频版" in x and "AUDIO.CFG=1" in x for x in pl), pl
+        assert any("内置 HDA 音频" in x and "AUDIO.CFG=1" in x for x in pl), pl
         cm = core.oneclick_plan_commands({"route": "B", "audio_unlock": True})
-        assert any("-efi " in x and "AUDIO.CFG=1" in x and "SM.CFG=1" in x for x in cm), cm
+        assert any("AUDIO.CFG=1" in x and "SM.CFG=1" in x for x in cm), cm
         cm_sm_off = core.oneclick_plan_commands({"route": "B", "audio_unlock": True, "sm_unlock": False})
         assert any("-efi " in x and "AUDIO.CFG=1" in x and "SM.CFG=0" in x for x in cm_sm_off), cm_sm_off
         cm_audio_off = core.oneclick_plan_commands({"route": "B"})
@@ -1640,7 +1694,7 @@ def run_selftest(out_path: str | None = None) -> int:
         a_item = [x for x in dr["items"] if x["id"] == "audio"]
         assert a_item and a_item[0]["level"] == "ok" and "AUDIO.CFG=1" in a_item[0]["detail"], a_item
         assets_item = [x for x in dr["items"] if x["id"] == "assets"]
-        assert assets_item and "音频" in assets_item[0]["detail"], assets_item
+        assert assets_item and "FULL EFI" in assets_item[0]["detail"], assets_item
         va = core.verify_all(route=None, pre_reboot=True, do_check=False, audio_unlock=True)
         ai = [x for x in va["items"] if x["id"] == "audio_result"]
         assert ai and ai[0]["level"] == "skip", ai
@@ -1667,57 +1721,113 @@ def run_selftest(out_path: str | None = None) -> int:
         return ("audio merged EFI: legacy boot slot cleanup / AUDIO.CFG parse / v321_audio markers+mode / "
                 "HDAEXP parse / plan+commands / dry-run audio item / verify audio_result skip OK")
 
+    def t_v330_features():
+        """v1.7.0（上游 v3.3.0）：RTX 2070 软件 VBIOS / NOLOG.CFG / 旧 PCIe 清理 / PCIe 基准 / 自定义值保留。"""
+        # 1) 显示动作：RTX 2070 配置（gsp 开 → -display-enable-gsp；关 → -display-enable-nogsp）
+        assert core.display_action_for("1f0b", gsp=False, rtx2070=True) == "-display-enable-nogsp"
+        assert core.display_action_for("1f0b", gsp=True, rtx2070=True) == "-display-enable-gsp"
+        assert core.display_action_for("1f07", gsp=True, rtx2070=True) == "-display-enable-gsp"
+        assert core.display_action_for("1f06", gsp=False, rtx2070=True) == "-display-enable-nogsp"
+        assert core.display_action_for("1f0b", dpplus=True, rtx2070=True) == "-display-enable-nogsp"
+        # 2) NOLOG.CFG 解析 + 常量
+        assert core.NOLOG_CFG_DISABLE == b"CMP40HX_NOLOG_V1=1\n"
+        assert core.NOLOG_CFG_ENABLE == b"CMP40HX_NOLOG_V1=0\n"
+        assert core.parse_nolog_cfg(core.NOLOG_CFG_DISABLE) == "disabled"
+        assert core.parse_nolog_cfg(core.NOLOG_CFG_ENABLE) == "enabled"
+        assert core.parse_nolog_cfg(None) == "missing" and core.parse_nolog_cfg(b"junk") == "invalid"
+        for fn in ("nolog_cfg_state", "set_nolog_cfg", "run_check_benchmark", "cleanup_legacy_pcie"):
+            assert callable(getattr(core, fn)), fn
+        # 3) RTX 2070 VBIOS 尺寸常量
+        assert core.RTX2070_ROM_SIZE == 328192 and core.RTX2070_DUMP_SIZE == 1047040
+        # 4) 一键计划 / 命令：清理旧 PCIe（-gen3-disable），不再 -gen3-enable / 注册登录任务
+        cmds = core.oneclick_plan_commands({"route": "A"})
+        assert any("-gen3-disable" in c for c in cmds), cmds
+        assert not any("-gen3-enable" in c or "-gen2-enable" in c for c in cmds), cmds
+        pl = core.oneclick_plan({"route": "A"})
+        assert any("RTX 2070" in x and "Gen3" in x for x in pl), pl
+        # 5) 预演（dry_run）：PCIe 项说明 v3.3.0 新方案；内置资产项标题 v3.3.0
+        dr = core.dry_run(opts={"route": "A"})
+        by_id = {x["id"]: x for x in dr["items"]}
+        assert "pcie_target" in by_id and "RTX 2070" in by_id["pcie_target"]["detail"], by_id.get("pcie_target")
+        assert "assets" in by_id and "v3.3.0" in by_id["assets"]["title"], by_id.get("assets")
+        assert "text_assets" not in by_id
+        # 6) 旧版 EFI 识别为 legacy（用于状态卡黄色提示）
+        legacy_sha = next(iter(core._LEGACY_EFI_SHAS))
+        assert core._classify_esp_efi_kind(legacy_sha) == "legacy"
+        assert core._classify_esp_efi_kind(core.official_efi_sha()) == "official"
+        assert core._classify_esp_efi_kind(core.custom_sm_efi_sha()) == "custom_sm"
+        # 7) 界面源码断言（新卡片 / 新方法）
+        if not getattr(sys, "frozen", False):
+            import app as app_mod
+            asrc = Path(app_mod.__file__).read_text(encoding="utf-8")
+            for needle in ("rtx2070_mode", "rtx2070_rom", "_do_check_benchmark", "run_check_benchmark",
+                           "_do_set_nolog", "set_nolog_cfg", "_do_cleanup_pcie", "cleanup_legacy_pcie",
+                           "PCIe 基准测试", "RTX 2070 软件 VBIOS", "NOLOG.CFG", "v3.3.0"):
+                assert needle in asrc, needle
+            assert "btn_gen3_retry" not in asrc and "_do_gen3_retry_install" not in asrc
+        try:
+            csrc = Path(core.__file__).read_text(encoding="utf-8")
+        except OSError:
+            csrc = ""
+        if csrc:
+            for needle in ("RTX2070_ROM_SIZE", "ESP_NOLOG_CFG", "NOLOG_CFG_DISABLE", "run_check_benchmark",
+                           "cleanup_legacy_pcie", "EFI_NOLOG_MARKER", "has_rtx2070"):
+                assert needle in csrc, needle
+        return "v3.3.0: RTX 2070 actions / NOLOG.CFG parse / -gen3-disable cleanup / verify nolog item / UI wiring OK"
+
     def t_upgrade_efi():
         import shutil as _shutil
         import tempfile as _tempfile
 
-        a_path = core.bundled_efi_path("v321_audio")
-        off_path = core.bundled_efi_path("v321")
-        sm_path = core.bundled_efi_path("v321_sm")
-        assert a_path and off_path and sm_path, "bundled EFI missing"
-        audio_sha = core.custom_audio_efi_sha()
+        off_path = core.bundled_efi_path("v330")
+        sm_path = core.bundled_efi_path("v330_sm")
+        assert off_path and sm_path, "bundled EFI missing"
         off_sha = core.official_efi_sha()
         sm_sha = core.custom_sm_efi_sha()
+        legacy_sha = next(iter(core._LEGACY_EFI_SHAS))
         assert core._classify_esp_efi_kind("") == "missing"
         assert core._classify_esp_efi_kind(off_sha) == "official"
         assert core._classify_esp_efi_kind(sm_sha) == "custom_sm"
-        assert core._classify_esp_efi_kind(audio_sha) == "audio"
+        assert core._classify_esp_efi_kind(legacy_sha) == "legacy"
         assert core._classify_esp_efi_kind("0" * 64) == "unknown"
-        assert "有声" in core.ESP_EFI_KIND_LABELS["audio"] and "旧版" in core.ESP_EFI_KIND_LABELS["official"]
+        assert "旧版" in core.ESP_EFI_KIND_LABELS["legacy"] and "v3.3.0" in core.ESP_EFI_KIND_LABELS["official"]
+        assert "v3.3.0" in core.ESP_EFI_KIND_LABELS["custom_sm"]
 
         tmp = Path(_tempfile.mkdtemp(prefix="cmp_upgrade_efi_"))
         try:
-            # 1) 旧官方 EFI + 40HX 自己的 bootx64.efi → 升级为有声版，保留其它配置
+            # 1) 旧版 EFI（未知 / 旧 v3.2.1 内容）+ 40HX 自己的旧 bootx64.efi（这里用自编译 SM EFI 代表已知 40HX EFI）
+            #    → 升级为官方 v3.3.0，保留其它配置
             root = tmp / "esp1"
             d40 = root / "EFI" / "40HX"
             dboot = root / "EFI" / "Boot"
             d40.mkdir(parents=True)
             dboot.mkdir(parents=True)
-            (d40 / "40HXUNLK.EFI").write_bytes(Path(off_path).read_bytes())
-            (dboot / "bootx64.efi").write_bytes(Path(off_path).read_bytes())
+            old_efi = b"MZ" + b"old-v321-efi-fixture" * 16
+            (d40 / "40HXUNLK.EFI").write_bytes(old_efi)
+            (dboot / "bootx64.efi").write_bytes(Path(sm_path).read_bytes())
             (d40 / "REBAR.CFG").write_bytes(core.REBAR_CFG_DISABLE)
             (d40 / "DEVID.CFG").write_bytes(b"CMP40HX_DEVID_V1=1\n")
             st0 = core._esp_efi_state_at(root)
-            assert st0["kind"] == "official" and st0["audio_cfg"] == "missing" and st0["sm_cfg"] == "missing", st0
-            r = core._upgrade_esp_efi_at(root, Path(a_path))
-            assert r["changed"] and not r["already"] and r["previous_kind"] == "official", r
+            assert st0["kind"] == "unknown" and st0["audio_cfg"] == "missing" and st0["sm_cfg"] == "missing", st0
+            r = core._upgrade_esp_efi_at(root, Path(off_path))
+            assert r["changed"] and not r["already"] and r["previous_kind"] == "unknown", r
             assert r["boot_updated"] and not r["boot_skipped"], r
             assert core.ESP_EFI_PATH in r["wrote"] and core.ESP_AUDIO_CFG in r["wrote"], r
             assert r["audio_cfg"] == "enabled" and r["sm_cfg"] == "missing", r
-            assert (d40 / "40HXUNLK.EFI").read_bytes() == Path(a_path).read_bytes()
-            assert (dboot / "bootx64.efi").read_bytes() == Path(a_path).read_bytes()
+            assert (d40 / "40HXUNLK.EFI").read_bytes() == Path(off_path).read_bytes()
+            assert (dboot / "bootx64.efi").read_bytes() == Path(off_path).read_bytes()
             assert (d40 / "AUDIO.CFG").read_bytes() == core.AUDIO_CFG_ENABLE
             assert not (d40 / "SM.CFG").exists()
             assert (d40 / "REBAR.CFG").read_bytes() == core.REBAR_CFG_DISABLE
             assert (d40 / "DEVID.CFG").read_bytes() == b"CMP40HX_DEVID_V1=1\n"
             assert not (dboot / "bootx64.efi.40hx.bak").exists()
             st1 = core._esp_efi_state_at(root)
-            assert st1["kind"] == "audio" and st1["audio_cfg"] == "enabled" and st1["boot_sha256"] == audio_sha, st1
+            assert st1["kind"] == "official" and st1["audio_cfg"] == "enabled" and st1["boot_sha256"] == off_sha, st1
             # 重复执行 → 已是最新，不写任何东西
-            r2 = core._upgrade_esp_efi_at(root, Path(a_path))
+            r2 = core._upgrade_esp_efi_at(root, Path(off_path))
             assert r2["already"] and not r2["changed"] and r2["wrote"] == [], r2
 
-            # 2) 旧自编译 SM 版 + bootx64 是 Windows 启动器（非 40HX）→ 只换 40HXUNLK.EFI + AUDIO.CFG，保留 SM.CFG、bootx64 不动
+            # 2) 自编译 SM 版（SM.CFG=0）+ bootx64 是 Windows 启动器（非 40HX）→ 只补写 AUDIO.CFG，保留 SM.CFG、bootx64 不动
             root2 = tmp / "esp2"
             (root2 / "EFI" / "40HX").mkdir(parents=True)
             (root2 / "EFI" / "Boot").mkdir(parents=True)
@@ -1725,19 +1835,21 @@ def run_selftest(out_path: str | None = None) -> int:
             boot_foreign = b"MZ" + b"windows-bootmgr" * 16
             (root2 / "EFI" / "Boot" / "bootx64.efi").write_bytes(boot_foreign)
             (root2 / "EFI" / "40HX" / "SM.CFG").write_bytes(core.SM_CFG_DISABLE)
-            r3 = core._upgrade_esp_efi_at(root2, Path(a_path))
+            r3 = core._upgrade_esp_efi_at(root2, Path(sm_path))
             assert r3["changed"] and r3["previous_kind"] == "custom_sm", r3
             assert not r3["boot_updated"] and r3["boot_skipped"], r3
+            assert r3["wrote"] == [core.ESP_AUDIO_CFG], r3
             assert r3["sm_cfg"] == "disabled", r3
             assert (root2 / "EFI" / "Boot" / "bootx64.efi").read_bytes() == boot_foreign
             assert (root2 / "EFI" / "40HX" / "SM.CFG").read_bytes() == core.SM_CFG_DISABLE
+            assert (root2 / "EFI" / "40HX" / "AUDIO.CFG").read_bytes() == core.AUDIO_CFG_ENABLE
 
-            # 3) 已是音频版 EFI 但 AUDIO.CFG=0 → 只补写 AUDIO.CFG=1
+            # 3) 已是 v3.3.0 SM EFI 但 AUDIO.CFG=0 → 只补写 AUDIO.CFG=1
             root2b = tmp / "esp2b"
             (root2b / "EFI" / "40HX").mkdir(parents=True)
-            (root2b / "EFI" / "40HX" / "40HXUNLK.EFI").write_bytes(Path(a_path).read_bytes())
+            (root2b / "EFI" / "40HX" / "40HXUNLK.EFI").write_bytes(Path(sm_path).read_bytes())
             (root2b / "EFI" / "40HX" / "AUDIO.CFG").write_bytes(core.AUDIO_CFG_DISABLE)
-            r4 = core._upgrade_esp_efi_at(root2b, Path(a_path))
+            r4 = core._upgrade_esp_efi_at(root2b, Path(sm_path))
             assert r4["changed"] and r4["wrote"] == [core.ESP_AUDIO_CFG], r4
             assert (root2b / "EFI" / "40HX" / "AUDIO.CFG").read_bytes() == core.AUDIO_CFG_ENABLE
 
@@ -1745,7 +1857,7 @@ def run_selftest(out_path: str | None = None) -> int:
             root3 = tmp / "esp3"
             root3.mkdir()
             try:
-                core._upgrade_esp_efi_at(root3, Path(a_path))
+                core._upgrade_esp_efi_at(root3, Path(off_path))
                 raise AssertionError("missing ESP EFI should fail")
             except RuntimeError as exc:
                 assert "未找到" in str(exc) and "部署" in str(exc), exc
@@ -1767,7 +1879,7 @@ def run_selftest(out_path: str | None = None) -> int:
             assert "self.btn_upgrade_efi" in asrc and "只升级 EFI" in asrc
             assert "_do_upgrade_efi" in asrc and "upgrade_efi_only" in asrc
             assert "_after_upgrade_efi" in asrc
-        return "EFI-only upgrade: old official/custom_sm -> audio EFI + AUDIO.CFG=1; keeps SM/REBAR/DEVID/bootx64; idempotent OK"
+        return "EFI-only upgrade: old/unknown -> v3.3.0 EFI + AUDIO.CFG=1; keeps SM/REBAR/DEVID/bootx64; idempotent OK"
 
     def t_deploy_mode():
         """v1.6.7：已安装 / 未安装判定 → 第一页「修改界面 / 安装界面」（纯逻辑 + 源码/界面结构断言）。"""
@@ -1788,13 +1900,13 @@ def run_selftest(out_path: str | None = None) -> int:
 
         st = {
             "available": True, "installed": True, "partial": False,
-            "efi_exists": True, "efi_sha256": "a" * 64, "efi_size": 540160,
-            "efi_kind": "audio", "efi_label": "自编译音频版 FULL EFI（有声版）",
+            "efi_exists": True, "efi_sha256": "a" * 64, "efi_size": 551424,
+            "efi_kind": "custom_sm", "efi_label": "v3.3.0 自编译 FULL EFI（SM 解锁可切换）",
             "audio_cfg": "enabled", "sm_cfg": "disabled", "rebar_cfg": "disabled", "devid_cfg": "missing",
             "boot_entry_present": True, "boot_entry_first": True, "notes": [],
         }
         txt = core.deployment_state_summary(st)
-        assert "自编译音频版" in txt and "AUDIO.CFG=启用" in txt and "SM.CFG=关闭" in txt, txt
+        assert "v3.3.0" in txt and "自编译" in txt and "AUDIO.CFG=启用" in txt and "SM.CFG=关闭" in txt, txt
         assert "BootOrder 第 1 位" in txt and "40HX Unlock" in txt, txt
         st2 = dict(st, boot_entry_present=False, boot_entry_first=False, efi_exists=False, audio_cfg="missing")
         txt2 = core.deployment_state_summary(st2)
@@ -1818,19 +1930,19 @@ def run_selftest(out_path: str | None = None) -> int:
             "rebar_cfg": "disabled", "dpplus": False, "gsp": False, "display_dev": "1f0b",
         }
         p1 = core.plan_reapply({"audio": True, "sm_unlock": True, "dpplus": False, "gsp": False, "rebar": False}, base)
-        assert p1["need_efi"] and not p1["need_display"] and not p1["need_rebar"] and p1["want_kind"] == "audio", p1
+        assert p1["need_efi"] and not p1["need_display"] and not p1["need_rebar"] and p1["want_kind"] == "official", p1
         assert not p1["noop"], p1
         p2 = core.plan_reapply({"audio": False, "sm_unlock": True, "dpplus": True, "gsp": False, "rebar": False}, base)
         assert (not p2["need_efi"]) and p2["need_display"] and (not p2["need_rebar"]), p2
         p3 = core.plan_reapply({"audio": False, "sm_unlock": True, "dpplus": False, "gsp": False, "rebar": False}, base)
         assert p3["noop"] and not p3["need_efi"] and not p3["need_display"], p3
-        st_audio = dict(base, efi_kind="audio", audio_cfg="enabled", sm_cfg="disabled")
+        st_audio = dict(base, efi_kind="custom_sm", audio_cfg="enabled", sm_cfg="disabled")
         p4 = core.plan_reapply({"audio": False, "sm_unlock": False, "dpplus": False, "gsp": False, "rebar": False}, st_audio)
         assert p4["need_efi"] and p4["want_kind"] == "custom_sm" and not p4["need_display"], p4
         p5 = core.plan_reapply({"audio": True, "sm_unlock": False, "dpplus": False, "gsp": False, "rebar": True}, st_audio)
         assert (not p5["need_efi"]) and p5["need_rebar"] and (not p5["need_display"]), p5
         p6 = core.plan_reapply({"audio": True, "sm_unlock": True, "dpplus": False, "gsp": False, "rebar": False}, st_audio)
-        assert p6["need_efi"] and not p6["need_display"], p6  # 音频保持但 SM.CFG 0 -> 1
+        assert p6["need_efi"] and not p6["need_display"] and p6["want_kind"] == "official", p6  # SM.CFG 0 -> 1
         p7 = core.plan_reapply({"audio": False, "sm_unlock": True, "dpplus": False, "gsp": True, "rebar": False}, base)
         assert p7["gsp_effective"] is False and p7["warnings"] and p7["noop"], p7  # 1F0B 下 GSP 按关处理
         st_2070 = dict(base, display_dev="1f07")
@@ -1846,16 +1958,17 @@ def run_selftest(out_path: str | None = None) -> int:
         man = core.reapply_manual_features()
         assert len({f.key for f in reg}) == len(reg), "功能注册表 key 重复"
         assert {f.key for f in mod} == {"audio", "dpplus", "gsp", "sm_unlock", "rebar"}, [f.key for f in mod]
-        assert {f.key for f in man} == {"devid", "boot", "tune", "driver"}, [f.key for f in man]
+        assert {f.key for f in man} == {"devid", "boot", "rtx2070", "tune", "driver"}, [f.key for f in man]
         assert all(f.channel in ("efi", "policy", "display") for f in mod)
         assert all(f.channel == "manual" and f.where for f in man)
         for f in mod:
             assert f.key in p3, f.key  # plan_reapply 输出包含每个可重设功能的目标值
             assert f.label and f.hint and f.impact_label and f.impact_on and f.impact_off, f.key
             assert f.default in (True, False), f.key
-            assert f.key not in ("devid", "boot", "tune", "driver"), f.key
+            assert f.key not in ("devid", "boot", "rtx2070", "tune", "driver"), f.key
             if f.channel == "efi":
-                assert f.cfg_name and f.cfg_state_key and f.deploy_arg and (f.kind_on or f.kind_off), f.key
+                assert f.cfg_name and f.cfg_state_key and f.deploy_arg, f.key
+                assert (f.kind_on or f.kind_off) or f.key == "audio", f.key  # audio 只控 AUDIO.CFG，不切换 EFI 种类
             elif f.channel == "policy":
                 assert f.cfg_name and f.cfg_state_key and f.policy_arg, f.key
             elif f.channel == "display":
@@ -2101,6 +2214,7 @@ def run_selftest(out_path: str | None = None) -> int:
     chk("driver uninstall / progress popup / first-restart no notice / tab rename", t_driver_uninstall_progress)
     chk("J1 DP++ (passive DP->HDMI adapter) / DP++ stripe fix / display action combos", t_dpplus)
     chk("audio output (merged audio EFI: AUDIO.CFG / legacy slot cleanup / HDAEXP parse / plan / dry-run / verify)", t_audio_chain)
+    chk("upstream v3.3.0 features (RTX 2070 VBIOS / NOLOG.CFG / legacy PCIe cleanup / PCIe benchmark)", t_v330_features)
     chk("EFI-only upgrade (old EFI -> audio version, other settings untouched)", t_upgrade_efi)
     chk("deploy mode (installed -> modify UI / not installed -> install UI)", t_deploy_mode)
     chk("utilities (OpenCL registry repair + 220W power limit)", t_utils)
@@ -2135,16 +2249,25 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                 persist_ok = bool(win.persist_unlock.get()) and (
                     "永久解锁" in win.btn_one_click.cget("text")
                 )
-                gen3_ok = bool(getattr(win, "gen3_in_oneclick", None) is not None) and hasattr(
-                    win, "btn_gen3_apply"
-                ) and ("Gen3" in win.btn_gen3_apply.cget("text"))
+                gen3_ok = bool(
+                    getattr(win, "gen3_in_oneclick", None) is not None
+                    and hasattr(win, "btn_gen3_apply")
+                    and hasattr(win, "btn_cleanup_pcie")
+                    and "调优" in win.btn_gen3_apply.cget("text")
+                    and "旧 PCIe" in win.btn_cleanup_pcie.cget("text")
+                )
                 devid_ok = (
                     hasattr(win, "devid_swap")
                     and hasattr(win, "lbl_devid")
-                    and hasattr(win, "btn_gen3_retry")
                     and "DEVID" in win.lbl_devid.cget("text")
                 )
-                retry_ok = hasattr(win, "btn_gen3_retry") and "Gen3" in win.btn_gen3_retry.cget("text")
+                nolog_ok = bool(
+                    hasattr(win, "btn_nolog_disable")
+                    and hasattr(win, "btn_nolog_enable")
+                    and hasattr(win, "lbl_nolog")
+                    and "EFI 日志" in win.btn_nolog_disable.cget("text")
+                    and "NOLOG.CFG" in win.lbl_nolog.cget("text")
+                )
                 theme_ok = (
                     app_mod.BG == "#eef2f7"
                     and app_mod.NAVY == "#0f172a"
@@ -2176,7 +2299,8 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     btn.winfo_ismapped() and btn.winfo_width() > 0 and bx0 >= wx0 and bx1 <= wx1
                 )
                 bundled_buttons_ok = bool(
-                    core.bundled_efi_path("v321") is not None
+                    core.bundled_efi_path("v330") is not None
+                    and core.bundled_efi_path("v330_sm") is not None
                     and not hasattr(win, "tab_prepare")
                     and not hasattr(win, "btn_bundled_allinone")
                     and win.nb.index("end") == 3
@@ -2184,9 +2308,9 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                 inst_lbl = win.lbl_installer_kind.cget("text") if hasattr(win, "lbl_installer_kind") else ""
                 bundled_installer_ok = bool(
                     "内置" in inst_lbl
-                    and "v3.2.1" in inst_lbl
+                    and "v3.3.0" in inst_lbl
                     and (win._installer_info or {}).get("bundled") is True
-                    and (win._installer_info or {}).get("kind") == "v3.2.1"
+                    and (win._installer_info or {}).get("kind") == "v3.3.0"
                 )
                 new_opts_ok = bool(
                     hasattr(win, "stripe_fix")
@@ -2231,6 +2355,16 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and "关闭音频输出" in win.btn_disable_audio.cget("text")
                     and hasattr(win, "btn_upgrade_efi")
                     and "只升级 EFI" in win.btn_upgrade_efi.cget("text")
+                    # v1.7.0（上游 v3.3.0）：RTX 2070 软件 VBIOS / PCIe 基准测试 / NOLOG 开关 / 清理旧 PCIe
+                    and hasattr(win, "rtx2070_mode")
+                    and hasattr(win, "rtx2070_rom")
+                    and hasattr(win, "lbl_rtx2070")
+                    and hasattr(win, "btn_benchmark")
+                    and hasattr(win, "lbl_benchmark")
+                    and win.rtx2070_mode.get() in (True, False)
+                    and isinstance(win.rtx2070_rom.get(), str)
+                    and "PCIe 基准测试" in win.btn_benchmark.cget("text")
+                    and not hasattr(win, "btn_gen3_retry")
                     # v1.6.7：安装界面 / 修改界面（顶部横幅 + 重新检测 / 切换）
                     and hasattr(win, "lbl_page_mode")
                     and hasattr(win, "lbl_page_mode_hint")
@@ -2298,11 +2432,13 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                 try:
                     fake_installed = {
                         "installed": True, "partial": False, "available": True, "notes": [],
-                        "efi_exists": True, "efi_sha256": "a" * 64, "efi_size": 540160,
-                        "efi_kind": "audio", "efi_label": "自编译音频版 FULL EFI（有声版）",
+                        "efi_exists": True, "efi_sha256": "a" * 64, "efi_size": 551424,
+                        "efi_kind": "custom_sm", "efi_label": "v3.3.0 自编译 FULL EFI（SM 解锁可切换）",
                         "boot_exists": True, "boot_sha256": "",
                         "audio_cfg": "enabled", "sm_cfg": "disabled", "rebar_cfg": "disabled",
-                        "devid_cfg": "missing", "boot_entry_present": True, "boot_entry_first": True,
+                        "devid_cfg": "missing", "nolog_cfg": "missing",
+                        "audio_capable": True, "nolog_capable": True,
+                        "boot_entry_present": True, "boot_entry_first": True,
                         "boot_guid": "{x}", "boot_order": [],
                         "dpplus": True, "gsp": False, "stripe_fix": True,
                         "display_dev": "1f07", "display_key": "0001",
@@ -2325,7 +2461,8 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                         and _card_shown("restore") and _card_shown("state") and _card_shown("reapply")
                         and not _card_shown("manual_sep") and not _card_shown("manual_note")
                         and win.lbl_deploy_state.winfo_manager() == "pack"
-                        and "自编译音频版" in win.lbl_deploy_state.cget("text")
+                        and "自编译" in win.lbl_deploy_state.cget("text")
+                        and "v3.3.0" in win.lbl_deploy_state.cget("text")
                         and "修改" in win.lbl_page_mode.cget("text")
                     )
                     prefill_ok = bool(
@@ -2350,31 +2487,31 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     win.update_idletasks()
                     back = bool(win._page_mode == "install" and _card_shown("manual_sep")
                                 and not _card_shown("restore"))
-                    # 状态卡：旧版 EFI（不含音频）→ 黄色字只显示异常状态（无按钮、无解决办法）
+                    # 状态卡：旧版 EFI（非 v3.3.0）→ 黄色字只显示异常状态（无按钮、无解决办法）
                     fake_old = dict(
-                        fake_installed, efi_kind="official", audio_cfg="missing", sm_cfg="enabled",
-                        efi_label="官方 v3.2.1 FULL EFI（旧版，不含音频）",
+                        fake_installed, efi_kind="legacy", audio_cfg="missing", sm_cfg="enabled",
+                        efi_label="旧版 v3.2.1 FULL EFI", nolog_capable=False,
                     )
                     win._apply_deploy_state(fake_old)
                     win.update_idletasks()
                     old_txt = win.lbl_state_upgrade_hint.cget("text")
                     old_ok = bool(
                         win.box_state_upgrade.winfo_manager() == "pack"
-                        and "不含音频步骤" in old_txt
+                        and "不是 v3.3.0" in old_txt
                         and not any(w in old_txt for w in ("按钮", "点下面", "升级到", "即可", "重启后生效"))
                         and not hasattr(win, "btn_state_upgrade")
                         and win.ro_audio.get() is False and win.ro_sm.get() is True
                     )
-                    # 音频版 EFI 但 AUDIO.CFG 未启用 → 黄色字只显示异常状态（无按钮、无解决办法）
-                    win._apply_deploy_state(dict(fake_installed, audio_cfg="disabled"))
+                    # 新版 EFI 但 nolog_capable=False → 黄色字只显示异常状态（无按钮、无解决办法）
+                    win._apply_deploy_state(dict(fake_installed, nolog_capable=False))
                     win.update_idletasks()
                     off_txt = win.lbl_state_upgrade_hint.cget("text")
                     audio_off_ok = bool(
                         win.box_state_upgrade.winfo_manager() == "pack"
-                        and "AUDIO.CFG 未启用" in off_txt
+                        and "不支持 NOLOG.CFG" in off_txt
                         and not any(w in off_txt for w in ("按钮", "点下面", "启用音频输出", "即可", "重启后生效"))
                     )
-                    # 音频版 + AUDIO.CFG=1 → 提示框隐藏
+                    # 新版 EFI + 全部正常 → 提示框隐藏
                     win._apply_deploy_state(fake_installed)
                     win.update_idletasks()
                     audio_on_ok = bool(win.box_state_upgrade.winfo_manager() == "")
@@ -2410,7 +2547,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     and persist_ok
                     and gen3_ok
                     and devid_ok
-                    and retry_ok
+                    and nolog_ok
                     and theme_ok
                     and risk_text_ok
                     and popup_ok
@@ -2442,7 +2579,7 @@ def run_gui_selftest(hold: float, out_path: str | None, tab: int = 0) -> int:
                     f"rebar_default={win.enable_rebar.get()}",
                     f"devid_swap={win.devid_swap.get()}",
                     f"devid_hint={win.lbl_devid.cget('text')[:140]}",
-                    f"retry_button={win.btn_gen3_retry.cget('text')}",
+                    f"retry_button={win.btn_nolog_disable.cget('text')} nolog_ok={nolog_ok}",
                     f"theme=color BG={app_mod.BG} NAVY={app_mod.NAVY} ACCENT={app_mod.ACCENT}",
                     f"risk_text_ok={risk_text_ok}",
                     f"popup_ok={popup_ok}" + (f" ({popup_err})" if popup_err else ""),

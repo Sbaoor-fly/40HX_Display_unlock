@@ -201,9 +201,12 @@ class App(tk.Tk):
         self.display_gsp = tk.BooleanVar(value=False)
         # v1.5.0（上游 7d56b33）：J1 DP++（被动 DP→HDMI 转接线；默认不勾）
         self.display_dpplus = tk.BooleanVar(value=False)
-        # v1.6.1：音频输出合并进自编译音频版 FULL EFI（AUDIO.CFG；默认不勾，实验性）
+        # v1.6.1：音频输出合并进解锁 EFI（AUDIO.CFG；默认不勾，实验性）
         self.audio_unlock = tk.BooleanVar(value=False)
         self.vbios_dump = tk.StringVar()
+        # v1.7.0（上游 v3.3.0）：RTX 2070 软件 VBIOS 配置（自备 222744.rom，自动 P8 Gen1 ↔ P5 Gen2 ↔ P3 Gen3）
+        self.rtx2070_mode = tk.BooleanVar(value=False)
+        self.rtx2070_rom = tk.StringVar()
         # v1.4.8：SM 解锁切换（True=官方 EFI + SM.CFG=1 → 36 SM；False=自编译 EFI + SM.CFG=0 → 34 SM）
         self.sm_unlock = tk.BooleanVar(value=True)
         # v1.4.8：方案 A 装官方驱动前清理旧 NVIDIA 驱动残留（仅单张 N 卡时执行）
@@ -318,10 +321,15 @@ class App(tk.Tk):
             self.clean_driver.set(bool(c.get("clean_driver")))
         if c.get("vbios_dump") and Path(c["vbios_dump"]).is_file():
             self.vbios_dump.set(c["vbios_dump"])
+        if "rtx2070_mode" in c:
+            self.rtx2070_mode.set(bool(c.get("rtx2070_mode")))
+        if c.get("rtx2070_rom") and Path(c["rtx2070_rom"]).is_file():
+            self.rtx2070_rom.set(c["rtx2070_rom"])
         self._validate_installer_ui(quiet=True)
         self._refresh_devid_hint()
         self._refresh_driver_hint()
         self._refresh_vbios_dump_hint()
+        self._refresh_rtx2070_hint()
 
     def _save_cfg(self) -> None:
         if self._suppress_cfg_save:
@@ -346,6 +354,8 @@ class App(tk.Tk):
             "sm_unlock": bool(self.sm_unlock.get()),
             "clean_driver": bool(self.clean_driver.get()),
             "vbios_dump": self.vbios_dump.get().strip(),
+            "rtx2070_mode": bool(self.rtx2070_mode.get()),
+            "rtx2070_rom": self.rtx2070_rom.get().strip(),
         }
         try:
             (self.work_dir / "config.json").write_text(
@@ -905,7 +915,7 @@ class App(tk.Tk):
         ).pack(side="left", padx=14)
         tk.Label(
             bar,
-            text=f"v{core.APP_VERSION} · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.2.1 FULL EFI",
+            text=f"v{core.APP_VERSION} · 上游 cat3399/cmp40hx-display-unlock + Cyridd/cmpunlocker (MIT) · 官方 v3.3.0 FULL EFI",
             font=(self.font, 8),
             bg="#dbe3ef",
             fg="#475569",
@@ -1032,7 +1042,7 @@ class App(tk.Tk):
             ("pcie_link", "PCIe 链路设置"),
             ("power_plan", "电源计划"),
             ("aspm", "PCIe ASPM"),
-            ("gen3_task", "Gen3 登录任务"),
+            ("gen3_task", "旧 PCIe 登录任务"),
         ]
         self.env_items: dict[str, tuple[tk.Label, tk.Label, tk.Frame]] = {}
         for i, (key, label) in enumerate(specs):
@@ -1133,28 +1143,14 @@ class App(tk.Tk):
             self._update_env_summary()
             return
         if exists is False:
-            self._set_chip("gen3_task", "未注册（可选：40HXInstaller.exe）", AMBER)
+            self._set_chip("gen3_task", "未使用（v3.3.0 无需 Gen3 登录任务）", OK)
             self._update_env_summary()
             return
         mode = core.gen3_task_mode(info)
-        tgt = core.gen3_task_target(info) or 3
-        tgt_txt = "仅 Gen2" if tgt == 2 else "Gen3"
-        if mode == "retry":
-            self._set_chip("gen3_task", f"已注册 · 自动重试（{tgt_txt}，每 ~5 秒）", OK)
-            self._update_env_summary()
-            return
-        exe = info.get("execute") or ""
-        args = info.get("arguments") or ""
-        try:
-            ok_exe = bool(exe) and Path(exe).is_file()
-        except OSError:
-            ok_exe = False
-        if not ok_exe:
-            self._set_chip("gen3_task", f"指向程序不存在：{Path(exe).name if exe else '空'}", BAD)
-        elif mode == "official":
-            self._set_chip("gen3_task", f"已注册（{info.get('state') or 'Ready'} · 官方 {'-gen2-only' if tgt == 2 else '-gen3'}）", OK)
+        if mode == "official":
+            self._set_chip("gen3_task", "发现旧版 PCIe 登录任务（v3.3.0 不用，可清理）", AMBER)
         else:
-            self._set_chip("gen3_task", "动作异常（缺 -gen3 / -gen2-only）", BAD)
+            self._set_chip("gen3_task", "发现旧式 PCIe 登录任务（v3.3.0 不用，可清理）", AMBER)
         self._update_env_summary()
 
     def _refresh_env(self) -> None:
@@ -1243,11 +1239,11 @@ class App(tk.Tk):
         if not dkeys:
             self._set_chip("pcie_link", "无匹配键", GRAY)
         elif link is None:
-            self._set_chip("pcie_link", "RMPcieLinkSpeed 缺失（应为 0x5）", AMBER)
-        elif int(link) != core.GEN3_LINK_SPEED_DWORD:
-            self._set_chip("pcie_link", f"RMPcieLinkSpeed=0x{int(link):X}（应为 0x5）", AMBER)
+            self._set_chip("pcie_link", "未写入（v3.3.0 默认）", OK)
+        elif int(link) == core.GEN3_LINK_SPEED_DWORD:
+            self._set_chip("pcie_link", "发现旧版 RMPcieLinkSpeed=0x5（可清理）", AMBER)
         else:
-            self._set_chip("pcie_link", "RMPcieLinkSpeed=0x5", OK)
+            self._set_chip("pcie_link", f"RMPcieLinkSpeed=0x{int(link):X}（自定义，v3.3.0 不修改）", OK)
 
         scheme = info.get("power_plan")
         if scheme is None:
@@ -1268,8 +1264,13 @@ class App(tk.Tk):
             self._set_chip("aspm", f"交流={aspm.get('ac')} 直流={aspm.get('dc')}（应为 0）", AMBER)
 
         self._refresh_audio_hint()
+        self._refresh_nolog_hint()
         self._refresh_opencl_hint()
         self._refresh_power_hint()
+        try:
+            self._refresh_rtx2070_hint()
+        except Exception:
+            pass
         # v1.6.7：按 ESP 上是否已有 40HX 解锁部署，自动切到「安装界面」或「修改界面」
         self._refresh_deploy_state()
         # Gen3 登录任务查询需要 ~1 秒 PowerShell，放到后台线程，避免卡住界面。
@@ -1320,7 +1321,7 @@ class App(tk.Tk):
         state_txt = DEVID_STATE_LABELS.get(self._devid_state or "", "未检测（点只读检测 / 应用后更新）")
         txt = (
             f"DEVID 模式：{'开启（2070 / 2060S）' if want else '关闭（原生 1F0B）'} · "
-            f"ESP DEVID.CFG 状态：{state_txt} · EFI：内置官方 v3.2.1 FULL（支持 DEVID）"
+            f"ESP DEVID.CFG 状态：{state_txt} · EFI：v3.3.0 FULL（支持 DEVID）"
         )
         self.lbl_devid.configure(text=txt, fg=MUTED)
 
@@ -1332,7 +1333,7 @@ class App(tk.Tk):
 
     def _pick_installer(self) -> None:
         p = filedialog.askopenfilename(
-            title="选择自定义 40HXInstaller.exe（留空则使用内置 v3.2.1）",
+            title="选择自定义 40HXInstaller.exe（留空则使用内置 v3.3.0）",
             filetypes=[("可执行文件", "*.exe"), ("所有文件", "*.*")],
             parent=self,
         )
@@ -1398,6 +1399,171 @@ class App(tk.Tk):
         if log:
             self.log(f"原始 VBIOS 校验：{txt}", "ok" if fg == OK else "warn")
 
+    def _pick_rtx2070_rom(self) -> None:
+        p = filedialog.askopenfilename(
+            title="选择原版 ASUS RTX 2070 VBIOS（222744.rom，328,192 字节 Option ROM 或 1,047,040 字节整卡备份）",
+            filetypes=[("VBIOS / ROM 文件", "*.rom;*.bin"), ("所有文件", "*.*")],
+            parent=self,
+        )
+        if p:
+            self.rtx2070_rom.set(p)
+            self.rtx2070_mode.set(True)
+            self._save_cfg()
+            self._refresh_rtx2070_hint(log=True)
+
+    def _on_rtx2070_toggle(self) -> None:
+        if self.rtx2070_mode.get() and self.display_dpplus.get():
+            self.display_dpplus.set(False)
+            self.log("RTX 2070 软件 VBIOS 配置与 J1 DP++ 互斥：已自动取消勾选“J1 DP++”。", "warn")
+        self._save_cfg()
+        self._refresh_rtx2070_hint()
+
+    def _refresh_rtx2070_hint(self, log: bool = False) -> None:
+        lbl = getattr(self, "lbl_rtx2070", None)
+        if lbl is None:
+            return
+        path = self.rtx2070_rom.get().strip()
+        if not path:
+            lbl.configure(
+                text="未选择 RTX 2070 VBIOS 文件（自备 222744.rom：328,192 字节 Option ROM 或 1,047,040 字节整卡备份）",
+                fg=MUTED,
+            )
+            return
+        p = Path(path)
+        if not p.is_file():
+            lbl.configure(text=f"✘ 找不到 RTX 2070 VBIOS 文件：{path}", fg=BAD)
+            if log:
+                self.log(f"RTX 2070 VBIOS 文件不存在：{path}", "err")
+            return
+        size = p.stat().st_size
+        gsp_on = bool(self.display_gsp.get())
+        if size not in (core.RTX2070_ROM_SIZE, core.RTX2070_DUMP_SIZE):
+            lbl.configure(
+                text=f"▲ 文件大小 {size:,} 字节（应为 {core.RTX2070_ROM_SIZE:,} 字节 Option ROM 或 "
+                     f"{core.RTX2070_DUMP_SIZE:,} 字节整卡备份）：{p.name}",
+                fg=AMBER,
+            )
+            return
+        kind_txt = "Option ROM" if size == core.RTX2070_ROM_SIZE else "整卡备份"
+        lbl.configure(
+            text=f"✔ 已选择 RTX 2070 VBIOS（{kind_txt}，{size:,} 字节）：{p.name} · 写入参数 "
+                 f"{'-display-enable-gsp' if gsp_on else '-display-enable-nogsp'}（"
+                 + ("保留 GSP，已勾选“V19 启用 GSP”" if gsp_on else "关闭 GSP，未勾选“V19 启用 GSP”") + "）",
+            fg=OK,
+        )
+        if log:
+            self.log(f"RTX 2070 VBIOS 校验：{lbl.cget('text')}", "ok")
+
+    def _do_cleanup_pcie(self) -> None:
+        if not self._require_admin():
+            return
+        if self.busy:
+            messagebox.showinfo("请稍候", "当前有任务正在执行，请等待完成。", parent=self)
+            return
+        if not self._confirm_impacts(
+            "确认清理旧 PCIe 设置",
+            "调用官方 40HXInstaller.exe -gen3-disable -silent，并兜底清理本工具旧版安装的 Gen3 任务 / 守护：",
+            [
+                "移除旧 PCIe 登录任务（“40HX PCIe Gen3 Bring-up” 及本工具旧版自动重试 / 守护任务）",
+                "移除安装器写入的 RMPcieLinkSpeed=0x5（保留你自己设过的其他值）",
+                "不改电源保护、显示配置、EFI 与 ESP 策略文件",
+            ],
+            warnings=["v3.3.0 不再使用 Gen3 登录任务；自动 PCIe 调速请用 RTX 2070 软件 VBIOS 配置或手动 Gen3 请求"],
+        ):
+            return
+
+        def done(res: dict) -> None:
+            res = res if isinstance(res, dict) else {}
+            notes = res.get("notes") or []
+            errors = res.get("errors") or []
+            if res.get("ok"):
+                self.lbl_gen3.configure(
+                    text="✔ 已清理旧 PCIe 设置：" + ("；".join(notes) if notes else "未发现遗留"),
+                    fg=OK,
+                )
+            else:
+                self.lbl_gen3.configure(
+                    text="▲ 清理旧 PCIe 设置未完全成功：" + "；".join(errors or notes or ["请查看日志"]),
+                    fg=AMBER,
+                )
+            self._refresh_env()
+
+        self.run_task("清理旧 PCIe 设置", lambda: core.cleanup_legacy_pcie(log=self.log), on_done=done)
+
+    def _refresh_nolog_hint(self) -> None:
+        lbl = getattr(self, "lbl_nolog", None)
+        if lbl is None:
+            return
+        try:
+            st = core.nolog_cfg_state()
+        except Exception as exc:
+            st = f"读取失败（{type(exc).__name__}）"
+        txt_map = {
+            "disabled": ("已禁用 EFI 磁盘日志（NOLOG.CFG：CMP40HX_NOLOG_V1=1）", OK),
+            "enabled": ("已开启 EFI 磁盘日志（NOLOG.CFG：CMP40HX_NOLOG_V1=0，默认）", MUTED),
+            "missing": ("未写入 NOLOG.CFG（默认开启 EFI 磁盘日志）", MUTED),
+            "invalid": ("NOLOG.CFG 内容无效（应为 CMP40HX_NOLOG_V1=1 或 =0）", AMBER),
+            "unknown": ("无法读取 NOLOG.CFG（需要管理员权限）", MUTED),
+        }
+        txt, fg = txt_map.get(st, (f"未知状态：{st}", MUTED))
+        lbl.configure(text="EFI 日志（NOLOG.CFG）：" + txt, fg=fg)
+
+    def _do_set_nolog(self, disable_logs: bool) -> None:
+        if not self._require_admin():
+            return
+        if self.busy:
+            messagebox.showinfo("请稍候", "当前有任务正在执行，请等待完成。", parent=self)
+            return
+        action = "禁用 EFI 磁盘日志" if disable_logs else "恢复 EFI 磁盘日志"
+        if not self._confirm_impacts(
+            f"确认{action}",
+            f"写入 \\EFI\\40HX\\NOLOG.CFG（CMP40HX_NOLOG_V1={'1' if disable_logs else '0'}）：",
+            [
+                ("禁用后：解锁 EFI 不再向 ESP 写 LOGS\\ 与 HDAEXP.TXT（适合休眠 / 快速启动机器，避免 FAT32 损坏）"
+                 if disable_logs else
+                 "恢复后：解锁 EFI 每次冷启动仍在 ESP 写 LOGS\\ 与 HDAEXP.TXT（默认，供排查与“运行验证”读取）"),
+                "只写这一个策略文件；不改 EFI、SM.CFG、AUDIO.CFG、REBAR.CFG、DEVID.CFG 与显示配置",
+                "下次开机（建议完整重启）生效",
+            ],
+            warnings=["禁用日志后“运行验证”将读不到新的 EFI 日志（FUSE_GATE / 显示日志）"],
+        ):
+            return
+
+        def task():
+            res = core.set_nolog_cfg(disable_logs, log=self.log)
+            return res
+
+        def done(res: dict) -> None:
+            st = (res or {}).get("state") or "unknown"
+            self.lbl_nolog.configure(
+                text="EFI 日志（NOLOG.CFG）：" + (
+                    "已禁用 EFI 磁盘日志（CMP40HX_NOLOG_V1=1）" if st == "disabled" else "已恢复 EFI 磁盘日志（CMP40HX_NOLOG_V1=0）"
+                ) + "；下次开机生效",
+                fg=OK,
+            )
+            self._refresh_env()
+
+        self.run_task(action, task, on_done=done)
+
+    def _do_check_benchmark(self) -> None:
+        if self.busy:
+            messagebox.showinfo("请稍候", "当前有任务正在执行，请等待完成。", parent=self)
+            return
+        self.lbl_benchmark.configure(text="PCIe 基准测试运行中（约 10～30 秒）…", fg=MUTED)
+
+        def task():
+            return core.run_check_benchmark(log=self.log)
+
+        def done(res) -> None:
+            if isinstance(res, dict) and res.get("ok"):
+                self.lbl_benchmark.configure(text="✔ " + str(res.get("summary") or "完成"), fg=OK)
+            else:
+                self.lbl_benchmark.configure(
+                    text="▲ 未取得有效结果：" + str((res or {}).get("summary") or "请查看日志"), fg=AMBER
+                )
+
+        self.run_task("PCIe 基准测试", task, on_done=done)
+
     def _validate_installer_ui(self, quiet: bool = False) -> dict | None:
         raw = self.installer_exe.get().strip()
         if not raw:
@@ -1407,14 +1573,14 @@ class App(tk.Tk):
                 if b.get("exists"):
                     self.lbl_installer_kind.configure(
                         text=(
-                            f"✔ 默认使用内置官方安装器 v3.2.1（{b['size']:,} 字节 · SHA256 {b['sha256'][:16]}… · "
+                            f"✔ 默认使用内置官方安装器 v3.3.0（{b['size']:,} 字节 · SHA256 {b['sha256'][:16]}… · "
                             f"{b.get('note') or ''}）；上方留空即用内置，也可选择自定义文件覆盖"
                         ),
                         fg=OK,
                     )
                 else:
                     self.lbl_installer_kind.configure(
-                        text=f"✘ 内置官方 v3.2.1 安装器不可用：{b.get('note') or '缺失'}（请确认杀软未隔离文件，或自备 v3.2.1 40HXInstaller.exe）",
+                        text=f"✘ 内置官方 v3.3.0 安装器不可用：{b.get('note') or '缺失'}（请确认杀软未隔离文件，或自备 v3.3.0 40HXInstaller.exe）",
                         fg=BAD,
                     )
             return b if b.get("exists") else None
@@ -1444,31 +1610,32 @@ class App(tk.Tk):
             live_dev = ""
         devid_problem = core.installer_devid_problem(res, live_dev) if res.get("exists") else None
         if hasattr(self, "lbl_installer_kind"):
-            if kind == "v3.2.1":
-                self.lbl_installer_kind.configure(text=f"✔ 识别为 v3.2.1 官方安装器 · {txt}", fg=OK)
-            elif kind == "v3.2.0":
+            if kind == "v3.3.0":
+                self.lbl_installer_kind.configure(text=f"✔ 识别为 v3.3.0 官方安装器 · {txt}", fg=OK)
+            elif kind in ("v3.2.1", "v3.2.0"):
                 self.lbl_installer_kind.configure(
-                    text=f"▲ 识别为 v3.2.0（旧版：无仅 Gen2 / V19 GSP / PCIe 暂停恢复，建议清空改用内置 v3.2.1）· {txt}", fg=AMBER
+                    text=f"▲ 识别为 {kind}（旧版：无 RTX 2070 软件 VBIOS / HDA 音频 / NOLOG.CFG / -gen3-disable，"
+                         f"建议清空改用内置 v3.3.0）· {txt}", fg=AMBER
                 )
             elif devid_problem:
                 self.lbl_installer_kind.configure(
-                    text=f"✘ 与当前 dev_{live_dev} 不兼容（需 v3.2.1）· {txt}", fg=BAD
+                    text=f"✘ 与当前 dev_{live_dev} 不兼容（需 v3.3.0）· {txt}", fg=BAD
                 )
             elif kind == "v3.1.5":
                 self.lbl_installer_kind.configure(
-                    text=f"▲ 识别为 v3.1.5（无官方显示栈 -display-enable，v1.4.0 需 v3.2.1）· {txt}", fg=AMBER
+                    text=f"▲ 识别为 v3.1.5（无官方显示栈 -display-enable，v1.7.0 需 v3.3.0）· {txt}", fg=AMBER
                 )
             else:
-                self.lbl_installer_kind.configure(text=f"▲ 识别为 {kind}（旧版，建议清空改用内置 v3.2.1）· {txt}", fg=AMBER)
+                self.lbl_installer_kind.configure(text=f"▲ 识别为 {kind}（旧版，建议清空改用内置 v3.3.0）· {txt}", fg=AMBER)
         if not quiet:
             if devid_problem:
                 self.log(f"官方安装器不兼容当前设备：{devid_problem}", "err")
             else:
-                self.log(f"官方安装器识别：{kind} · {txt}", "ok" if kind == "v3.2.1" else "warn")
-            if kind not in ("v3.2.1", "v3.2.0"):
+                self.log(f"官方安装器识别：{kind} · {txt}", "ok" if kind == "v3.3.0" else "warn")
+            if kind not in ("v3.3.0",):
                 self.log(
-                    "提示：v1.4.0 的显示解锁 / 恒频补丁 / 三级校验 / 一键续跑依赖 v3.2.1 官方安装器"
-                    "（-display-enable / -display-enable-swap / -devid-swap / -gen3-enable）；请清空安装器栏改用内置 v3.2.1。",
+                    "提示：v1.7.0 的显示解锁 / RTX 2070 软件 VBIOS / 音频 / NOLOG / 三级校验 / 一键续跑依赖 v3.3.0 官方安装器"
+                    "（-display-enable / -devid-swap / -audio / -gen3 / -gen2-only / -gen3-disable）；请清空安装器栏改用内置 v3.3.0。",
                     "warn",
                 )
         return res
@@ -1480,7 +1647,7 @@ class App(tk.Tk):
             return f"自定义 {Path(raw).name}，识别为 {info.get('kind', 'unknown')}"
         b = self._installer_info or core.bundled_installer_info()
         if b.get("exists"):
-            return "内置 v3.2.1（SHA256 校验通过）"
+            return "内置 v3.3.0（SHA256 校验通过）"
         return "未找到可用安装器"
 
     # ------------------------------------------------------------------ #
@@ -2164,23 +2331,18 @@ class App(tk.Tk):
             kind = str(st.get("efi_kind") or "missing")
             old_efi = bool(
                 st.get("available") and st.get("installed") and st.get("efi_exists")
-                and kind in ("official", "custom_sm", "unknown")
-            )
-            audio_not_on = bool(
-                st.get("available") and kind == "audio" and st.get("audio_cfg") != "enabled"
+                and kind in ("legacy", "unknown")
             )
             # 黄色字只陈述异常状态：不写解决办法、点哪个按钮
             hint = ""
             if old_efi:
                 hint = (
                     "当前解锁 EFI（" + str(st.get("efi_label") or "旧版或未知 EFI")
-                    + "）不含音频步骤（旧版 EFI）。"
+                    + "）不是 v3.3.0 版本（缺少 HDA 音频 / NOLOG 支持）。"
                 )
-            elif audio_not_on:
-                hint = (
-                    "自编译音频版 FULL EFI 已部署，但 AUDIO.CFG 未启用（"
-                    + str(st.get("audio_cfg") or "missing") + "）。"
-                )
+            if st.get("available") and st.get("installed") and st.get("efi_exists") and kind in ("official", "custom_sm") \
+                    and not st.get("nolog_capable", True):
+                hint = "当前解锁 EFI 不支持 NOLOG.CFG。"
             if hint:
                 self.lbl_state_upgrade_hint.configure(text=hint)
                 if box.winfo_manager() == "":
@@ -2298,7 +2460,7 @@ class App(tk.Tk):
         left = tk.Frame(body, bg=SOFT_BLUE)
         left.pack(side="left", fill="both", expand=True)
         tk.Label(
-            left, text="▶ 一键安装 / 修复（社区整合 v3.2.1 流程 · 推荐）", font=(self.font, 11, "bold"), bg=SOFT_BLUE, fg="#1e3a8a"
+            left, text="▶ 一键安装 / 修复（社区整合 v3.3.0 流程 · 推荐）", font=(self.font, 11, "bold"), bg=SOFT_BLUE, fg="#1e3a8a"
         ).pack(anchor="w")
         sub = tk.Label(
             left,
@@ -2374,10 +2536,10 @@ class App(tk.Tk):
             "解锁音频输出（HDA 暴露 · 实验性）",
             self.audio_unlock,
             hint="让 40HX 的 DP / HDMI 声音能从显示器或电视输出：把显卡里隐藏的 NVIDIA 音频设备（10DE:10F9）露出来，"
-                 "由 Windows 自带的 High Definition Audio 驱动接管。勾上后一键执行会改刷“自编译音频版 FULL EFI”"
-                 "（AUDIO.CFG=1，音频步骤已合并进解锁 EFI，不再需要单独的音频启动项）：每次开机 写一次显示引擎寄存器 → 照常解锁 → "
-                 "给音频设备分配地址 → 进入 Windows（全部是临时改动，重启 / 断电自动复原，不改 VBIOS、不写熔丝）。"
-                 "默认不勾；也可直接点“启用音频输出”。重启后生效，取消勾选再一键执行 / 点“关闭音频输出”会刷回普通 EFI 并关闭音频",
+                 "由 Windows 自带的 High Definition Audio 驱动接管。勾上后一键执行会写 AUDIO.CFG=1（v3.3.0 FULL EFI "
+                 "已内置 HDA 音频步骤，不再需要单独的音频版 EFI 或启动项）：每次开机照常解锁 → 给音频设备分配地址 → "
+                 "进入 Windows（全部是临时改动，重启 / 断电自动复原，不改 VBIOS、不写熔丝）。"
+                 "默认不勾；也可直接点“启用音频输出”。重启后生效，取消勾选再一键执行 / 点“关闭音频输出”会写回 AUDIO.CFG=0",
             bg=SOFT_BLUE,
             fg="#1e40af",
             activefg="#1e3a8a",
@@ -2389,8 +2551,8 @@ class App(tk.Tk):
             "开启 SM 解锁（+2 SM：34 → 36 SM）",
             self.sm_unlock,
             hint="默认勾选：健康显卡解锁到 36 SM（2304 个 CUDA 核心），算力更高，对应 RTX 2070。"
-                 "取消勾选 = 保持 34 SM（2176 个 CUDA 核心，相当于 2060 SUPER 的规格），适合只想用 34 SM，"
-                 "或解锁后算力 / 温度 / 稳定性异常时排查。取消勾选会自动改用程序内置的自编译固件"
+                 "取消勾选 = 保持 34 SM（2176 个 CUDA 核心，相当于 RTX 2060 SUPER 的规格），适合只想用 34 SM，"
+                 "或解锁后算力 / 温度 / 稳定性异常时排查。取消勾选会自动改用程序内置的自编译 v3.3.0 固件"
                  "（功能与官方一致，只多了这个开关；主板开启 Secure Boot 时未签名固件可能不加载）",
             bg=SOFT_BLUE,
             fg="#1e40af",
@@ -2465,8 +2627,8 @@ class App(tk.Tk):
             "当前部署状态",
             "实时读取 ESP 上的解锁 EFI / 策略文件 / 固件启动项（点上方“重新检测”刷新）",
             details="读取内容：\n"
-            "• \\EFI\\40HX\\40HXUNLK.EFI 是否存在、属于官方 v3.2.1 / 自编译 SM 版 / 自编译音频版 / 旧版或未知（按 SHA256 判断）；\n"
-            "• 策略文件 \\EFI\\40HX\\AUDIO.CFG（音频步骤）、SM.CFG（36 / 34 SM）、REBAR.CFG、DEVID.CFG（2070 / 2060S 模式）；\n"
+            "• \\EFI\\40HX\\40HXUNLK.EFI 是否存在、属于 v3.3.0 官方 / v3.3.0 自编译 SM 版 / 旧版（v3.2.1 及更早）或未知（按 SHA256 判断）；\n"
+            "• 策略文件 \\EFI\\40HX\\AUDIO.CFG（HDA 音频）、NOLOG.CFG（EFI 磁盘日志）、SM.CFG（36 / 34 SM）、REBAR.CFG、DEVID.CFG（2070 / 2060S 模式）；\n"
             "• 固件启动项 “40HX Unlock” 是否已注册、是否排在 BootOrder 第 1 位。\n"
             "注意：在“安装界面 / 修改界面”之间切换只改变界面显示，不会修改任何设置。",
         )
@@ -2514,12 +2676,12 @@ class App(tk.Tk):
             details="适用场景：旧版本部署想开 J1 DP++（被动 DP→HDMI 转接线）、想开音频输出、想切换 SM 解锁（34 ↔ 36 SM）"
             "或开关 ReBAR，但不想重装驱动、不想重跑整套一键流程。\n"
             "执行时按上面勾选的目标与当前部署比较，只改有差异的部分：\n"
-            "• 解锁 EFI：音频开 → 自编译音频版 FULL EFI + AUDIO.CFG=1（SM 由“开启 SM 解锁”决定）；"
-            "音频关 → 官方 FULL EFI（SM 开）或自编译 SM 版（SM 关）+ AUDIO.CFG=0；\n"
+            "• 解锁 EFI：SM 开 → 官方 v3.3.0 FULL EFI；SM 关 → 自编译 v3.3.0 FULL EFI（仅多 SM.CFG 开关）；"
+            "音频由 AUDIO.CFG=1/0 控制（不再改变 EFI 选择）；\n"
             "• 显示配置（仅当 J1 DP++ / GSP 目标与当前不同时）：内置官方 40HXInstaller.exe -display-enable* 先 -display-disable 复位，"
             "再写 V19 / DP++ 镜像 + 16 显示键 + 备份 + DISPLAY.CFG（含显存恒频补丁）；\n"
             "• REBAR.CFG：按“ReBAR（实验性）”写 1 / 0。\n"
-            "不会做：安装 / 重装 / 卸载驱动、改 DEVID（2070 / 2060S 模式）、改电源计划 / 计划任务 / 启动项顺序、改其它注册表键。\n"
+            "不会做：安装 / 重装 / 卸载驱动、改 DEVID（2070 / 2060S 模式）、RTX 2070 软件 VBIOS / 电源计划 / 计划任务 / 启动项顺序、改其它注册表键。\n"
             "重启后生效；请先确认已装好对应驱动（1F0B 魔改驱动或 1F07 / 1F06 官方驱动）。",
         )
         # 复选框由功能注册表 core.REAPPLY_FEATURES 自动生成：以后加可重设功能只需在注册表加一条
@@ -2691,8 +2853,8 @@ class App(tk.Tk):
         self._card_title(
             b,
             "注册表覆盖（官方显示配置 -display-enable）",
-            "调用 v3.2.1 官方安装器写入 V19 + 16 显示键 + 备份 + DISPLAY.CFG（并应用高刷恒频补丁）",
-            details="v1.4.0 起改由官方 40HXInstaller.exe -display-enable（1F0B）/ -display-enable-swap（1F07 / 1F06）写入显示配置：\n"
+            "调用 v3.3.0 官方安装器写入 V19 / J1 DP++ / RTX 2070 软件 VBIOS + 16 显示键 + 备份 + DISPLAY.CFG（并应用高刷恒频补丁）",
+            details="改由官方 40HXInstaller.exe 写入显示配置：\n"
             "• 16 个 RM 显示键（AdapterType=1、EnableMsHybrid=0、EnableGpuFirmware=0、RmDisableGspLoad=1、"
             "RmDpuHdcpOffload=0、RmDisableHdcp22=1、RMHdcpOffload=0、RMDisableDispNotifyCfgCmd=1、RMEnableIMP=0、"
             "RmDisableDisplayMux=17、RMDisableOptimalPowerForPadlinkPll=1、RMDisableDispClkDisablement=1、"
@@ -2701,11 +2863,42 @@ class App(tk.Tk):
             "• 原始值由官方备份到类键 CMP40HXDisplayBackupV1（REG_BINARY JSON）；写前要求显示未受管"
             "（若有残留会先 -display-disable / Undo 恒频补丁 再重写）；\n"
             "• 自动清理冲突键 RmDisableGsp / RmDisableDisplay / EdidLock / DevicesConnected / DisableDynamicPstate；\n"
-            "• 高刷闪屏修复：官方写入后对 vbios 的 PS[0]/PS[3] 改 12 字节显存恒频并重算 ROM[3] 校验和（结果哈希 3f943584…）。\n"
-            "说明：v3.2.1 官方流程不再支持“强制连接 J5”（DevicesConnected 会被清理），J1 原生 DP 请用 DP 线直连。",
+            "• 高刷闪屏修复：官方写入后对 vbios 的 PS[0]/PS[3] 改 12 字节显存恒频并重算 ROM[3] 校验和（结果哈希 3f943584…）；\n"
+            "• RTX 2070 软件 VBIOS（v3.3.0 新方案）：使用你自备的原版 ASUS RTX 2070 VBIOS（222744.rom，328,192 字节 "
+            "Option ROM 或 1,047,040 字节整卡备份），由官方 -display-enable-gsp / -display-enable-nogsp 写入："
+            "提供自动 PCIe 调速（P8 Gen1 ↔ P5 Gen2 ↔ P3 Gen3）与 J1 DP++ / J5 HDMI-A 输出；"
+            "该配置不适用显存恒频补丁，且与 J1 DP++ 互斥。\n"
+            "说明：官方流程不再支持“强制连接 J5”（DevicesConnected 会被清理），J1 原生 DP 请用 DP 线直连。",
+        )
+        self._check(
+            b,
+            "RTX 2070 软件 VBIOS（自动 PCIe 调速 · 需自备 222744.rom）",
+            self.rtx2070_mode,
+            hint="勾选后，“写入覆盖”改用 RTX 2070 软件 VBIOS 配置（替代旧版 Gen3 登录任务，自动在 Gen1 / Gen2 / Gen3 之间调速）；"
+                 "请先选择你自备的原版 ASUS RTX 2070 VBIOS 文件（222744.rom，328,192 字节 Option ROM 或 1,047,040 字节整卡备份）。"
+                 "GSP 由上方“V19 启用 GSP”决定（勾选=保留 GSP，-display-enable-gsp；不勾=-display-enable-nogsp）；"
+                 "与 J1 DP++ 互斥（勾选后 DP++ 会被忽略）。",
+            command=self._on_rtx2070_toggle,
+            pady=(8, 0),
+        )
+        row_r = tk.Frame(b, bg=CARD)
+        row_r.pack(fill="x", pady=(4, 0))
+        tk.Label(row_r, text="RTX 2070 VBIOS", font=(self.font, 9), bg=CARD, fg=MUTED).pack(side="left", padx=(0, 8))
+        self.e_rtx2070 = self._entry(row_r, self.rtx2070_rom)
+        self.e_rtx2070.pack(side="left", fill="x", expand=True, ipady=4)
+        self.e_rtx2070.bind("<FocusOut>", lambda _e: self._refresh_rtx2070_hint())
+        self.e_rtx2070.bind("<Return>", lambda _e: self._refresh_rtx2070_hint(log=True))
+        self._btn(row_r, "选择…", self._pick_rtx2070_rom, "ghost", small=True, action=False).pack(
+            side="left", padx=(6, 0)
+        )
+        self.lbl_rtx2070 = self._status_label(
+            b,
+            text="留空 / 未勾选 = 使用常规 V19（或 J1 DP++）显示配置；RTX 2070 配置需要自备 222744.rom",
+            fg=MUTED,
+            pady=(4, 0),
         )
         row = tk.Frame(b, bg=CARD)
-        row.pack(fill="x")
+        row.pack(fill="x", pady=(8, 0))
         self._btn(row, "写入覆盖", self._do_apply, "primary").pack(side="left")
         self._btn(row, "回滚注册表", self._do_rollback, "secondary").pack(side="left", padx=(8, 0))
         self.lbl_apply = self._status_label(b, text="未执行", fg=MUTED)
@@ -2717,14 +2910,15 @@ class App(tk.Tk):
         self._register_page_widget("deploy", b.master, pady=(0, 8))
         self._card_title(
             b,
-            "部署与启动项（官方 v3.2.1 FULL EFI）",
+            "部署与启动项（官方 v3.3.0 FULL EFI）",
             "部署 EFI 到 ESP 并注册 “40HX Unlock” 固件启动项",
-            details=            "调用官方 40HXInstaller.exe -y -silent -lang zh 部署内置 v3.2.1 FULL EFI：\n"
+            details=            "调用官方 40HXInstaller.exe -y -silent -lang zh 部署内置 v3.3.0 FULL EFI：\n"
             "• EFI 写入 \\EFI\\40HX\\40HXUNLK.EFI 并同步到 \\EFI\\Boot\\bootx64.efi（原 bootx64 自动备份为 bootx64.efi.40hx.bak）；\n"
-            "• 按界面“开启 SM 解锁”写入 \\EFI\\40HX\\SM.CFG：勾选=官方 FULL EFI + SM.CFG=1（36 SM）；"
-            "不勾选=内置自编译 FULL EFI + SM.CFG=0（保持 34 SM）；\n"
+            "• 按界面“开启 SM 解锁”写入 \\EFI\\40HX\\SM.CFG：勾选=官方 v3.3.0 FULL EFI + SM.CFG=1（36 SM）；"
+            "不勾选=内置自编译 v3.3.0 FULL EFI + SM.CFG=0（保持 34 SM）；\n"
+            "• v3.3.0 FULL EFI 内置 HDA 音频（AUDIO.CFG）与 EFI 日志开关（NOLOG.CFG），已有设置会被保留；\n"
             "• 注册固件启动项 “40HX Unlock”（不覆盖 Windows Boot Manager 的启动文件，卸载时自动还原）；\n"
-            "• 写 REBAR.CFG=0，删除旧版遗留的 \\EFI\\40HX\\GEN3.CFG 与旧 40HX-DIAG 启动项。\n"
+            "• 写 REBAR.CFG=0，清理旧版 RMPcieLinkSpeed=0x5 / Gen3 登录任务 / 旧 40HX-DIAG 启动项。\n"
             "“一次性试跑”= 只对本次重启设置 BootNext；“设为日常解锁”= 把 “40HX Unlock” 置为 BootOrder 第一位。",
         )
         row = tk.Frame(b, bg=CARD)
@@ -2746,14 +2940,14 @@ class App(tk.Tk):
         self._card_title(
             b,
             "音频输出（HDA 暴露）",
-            "启用 → 10DE:10F9 音频设备 · 关闭 → 普通解锁 EFI · 只升级 EFI → 旧版升级到有声版",
-            details="音频步骤已合并进自编译音频版 FULL EFI（由 \\EFI\\40HX\\AUDIO.CFG 控制，默认关闭）：\n"
-            "• “启用音频输出”：ESP 上的 40HXUNLK.EFI（及 40HX 的 bootx64.efi）刷成自编译音频版 + AUDIO.CFG=1；\n"
-            "• “关闭音频输出”：按当前 SM 选择刷回普通 EFI（官方 / 自编译 SM 版）+ AUDIO.CFG=0；\n"
-            "• “只升级 EFI”：只替换 EFI 文件 + AUDIO.CFG=1，不动启动项 / BootOrder / REBAR.CFG / SM.CFG / 显示配置与注册表；\n"
-            "• 每次开机在 “40HX Unlock” 内：复核 7 项前提 → 写一次易失寄存器 0x8A15C=0x4000000F → 照常解锁 → "
-            "给 10DE:10F9 分配资源（扩根端口窗口 1 MiB）→ 进入 Windows；全部是临时改动，重启 / 断电自动复原。\n"
-            "• HDMI / DP 出声还需要显示输出已解锁（V19 / 显示配置）。",
+            "启用 → 10DE:10F9 音频设备 · 关闭 → 普通解锁 · 只升级 EFI → 旧版升级到 v3.3.0（内置音频）",
+            details="音频步骤由 v3.3.0 FULL EFI 内置（由 \\EFI\\40HX\\AUDIO.CFG 控制，默认关闭）：\n"
+            "• “启用音频输出”：写 AUDIO.CFG=1（按当前 SM 选择保留官方 / 自编译 SM 版 v3.3.0 FULL EFI）；\n"
+            "• “关闭音频输出”：写 AUDIO.CFG=0（下次开机起不再执行音频暴露）；\n"
+            "• “只升级 EFI”：把旧版（v3.2.1 及更早）EFI 替换为 v3.3.0 FULL EFI + AUDIO.CFG=1，不动启动项 / BootOrder / REBAR.CFG / SM.CFG / NOLOG.CFG / 显示配置与注册表；\n"
+            "• 每次开机在 “40HX Unlock” 内：复核前提 → 照常解锁 → 给 10DE:10F9 分配资源（扩根端口窗口 1 MiB）→ 进入 Windows；"
+            "全部是临时改动，重启 / 断电自动复原。\n"
+            "• HDMI / DP 出声还需要显示输出已解锁（V19 / DP++ / RTX 2070 显示配置）。",
         )
         row_a = tk.Frame(b, bg=CARD)
         row_a.pack(fill="x")
@@ -2761,23 +2955,23 @@ class App(tk.Tk):
         self.btn_enable_audio.pack(side="left")
         self._attach_tooltip(
             self.btn_enable_audio,
-            "让 40HX 的 DP / HDMI 音频从显示器或电视播出（实验性）：把 ESP 上的解锁 EFI 改刷为自编译音频版 FULL EFI"
-            "（SM 可切换 + 音频合并）并写 AUDIO.CFG=1，并入 “40HX Unlock” 主启动项。以后每次开机在解锁 EFI 内写一次易失寄存器、"
-            "照常解锁、给 10DE:10F9 音频设备分配资源后进入 Windows。重启后生效；不改 VBIOS / 熔丝，可随时点右边“关闭音频输出”恢复",
+            "让 40HX 的 DP / HDMI 音频从显示器或电视播出（实验性）：写 AUDIO.CFG=1 并在需要时刷入 v3.3.0 FULL EFI"
+            "（内置 HDA 音频与 NOLOG），并入 “40HX Unlock” 主启动项。以后每次开机在解锁 EFI 内照常解锁、"
+            "给 10DE:10F9 音频设备分配资源后进入 Windows。重启后生效；不改 VBIOS / 熔丝，可随时点右边“关闭音频输出”恢复",
         )
         self.btn_disable_audio = self._btn(row_a, "关闭音频输出", self._do_disable_audio, "ghost")
         self.btn_disable_audio.pack(side="left", padx=(8, 0))
         self._attach_tooltip(
             self.btn_disable_audio,
-            "按当前 SM 选择刷回普通解锁 EFI（官方 / 自编译 SM 版）并写 AUDIO.CFG=0，清理旧版 “40HX HDA” 启动项；下次开机不再有 40HX 音频",
+            "写 AUDIO.CFG=0（保持当前 v3.3.0 FULL EFI 与 SM.CFG 不变），清理旧版 “40HX HDA” 启动项；下次开机不再有 40HX 音频",
         )
         self.btn_upgrade_efi = self._btn(row_a, "只升级 EFI", self._do_upgrade_efi, "secondary")
         self.btn_upgrade_efi.pack(side="left", padx=(8, 0))
         self._attach_tooltip(
             self.btn_upgrade_efi,
-            "旧版 → 有声版：只把 ESP 上的解锁 EFI 换成最新自编译音频版 FULL EFI（SM 可切换 + 音频合并）并写 AUDIO.CFG=1；"
-            "不运行官方安装器，不动启动项 / BootOrder、REBAR.CFG、SM.CFG、显示配置与注册表。"
-            "适合旧版本（官方 v3.2.1 / 自编译 SM 版等）用户只换 EFI 升级到有声版；重启后生效",
+            "旧版 → v3.3.0：只把 ESP 上的解锁 EFI 换成 v3.3.0 FULL EFI（按现有 SM.CFG 选官方 / 自编译 SM 版）并写 AUDIO.CFG=1；"
+            "不运行官方安装器，不动启动项 / BootOrder、REBAR.CFG、SM.CFG、NOLOG.CFG、显示配置与注册表。"
+            "适合旧版本（v3.2.1 官方 / 自编译 SM 版等）用户只换 EFI 升级；重启后生效",
         )
         self.lbl_audio = self._status_label(b, text="音频输出（HDA 暴露）：检测中…", fg=MUTED, pady=(4, 0))
 
@@ -2789,18 +2983,20 @@ class App(tk.Tk):
         self._card_title(
             b,
             "常用调优",
-            "Gen3 优化 · 电源保护 · ReBAR · DEVID（可选）",
-            details="Gen3 / 电源（v3.2.1 官方栈）：\n"
-            "• 官方 40HXInstaller.exe -gen3-enable -silent；写 RMPcieLinkSpeed=0x5（同步写入全部匹配的 1F0B / 1F07 / 1F06 显示类键）；\n"
-            "• ESP 只写 \\EFI\\40HX\\REBAR.CFG 与 \\EFI\\40HX\\DEVID.CFG（v3.2.1 不再使用 GEN3.CFG，若残留会删除）；\n"
+            "旧 PCIe 设置清理 · 电源保护 · EFI 日志 · ReBAR · DEVID（可选）",
+            details="电源保护 / 清理旧 PCIe（v3.3.0 官方栈）：\n"
+            "• 上游 v3.3.0 起不再使用 RMPcieLinkSpeed=0x5 与 “40HX PCIe Gen3 Bring-up” 登录任务："
+            "“清理旧 PCIe 设置”调用官方 40HXInstaller.exe -gen3-disable -silent，移除旧登录任务、安装器写入的 0x5 并兜底清理本工具旧版守护 / 重试任务；"
+            "保留你自己设过的其他 RMPcieLinkSpeed 值；\n"
+            "• 自动 PCIe 调速（P8 Gen1 ↔ P5 Gen2 ↔ P3 Gen3）由“注册表覆盖”里的 RTX 2070 软件 VBIOS 配置提供（需自备 222744.rom）；"
+            "未使用该配置时，可在下方维护区用“手动 Gen3 / 仅 Gen2 请求”做一次性调速；\n"
+            "• ESP 策略文件：\\EFI\\40HX\\REBAR.CFG、DEVID.CFG、AUDIO.CFG、NOLOG.CFG（旧版 GEN3.CFG 若残留会删除）；\n"
+            "• EFI 日志（NOLOG.CFG）：默认开启（=0，冷启动后在 ESP 写 LOGS\\ 诊断日志）；写入 =1 后禁用 EFI 磁盘日志，"
+            "适合使用休眠 / 快速启动的机器，避免 EFI 写 ESP 导致 FAT32 损坏；\n"
             "• 电源保护：保存快照（.pow + /q）后切回安装前原方案、关闭 PCIe ASPM（交流/直流=0）、睡眠设为“从不”、"
-            "关闭快速启动 HiberbootEnabled=0 与休眠（powercfg /h off）；\n"
-            "• 注册 SYSTEM 登录任务 “40HX PCIe Gen3 Bring-up”（登录后 15 秒运行 40HXInstaller.exe -gen3 -silent，"
-            "并包装为常驻自动重试：开机 / 登录 / 唤醒启动，前 20 分钟每 ~5 秒重试，之后计划任务每 3 分钟继续兜底，"
-            "成功即停本次、之后仍每 3 分钟复查）与 “40HX RMPcieLinkSpeed Guard” 登录守护"
-            "（每次登录 5 秒后把缺失或被重置的 0x5 写回）。\n"
+            "关闭快速启动 HiberbootEnabled=0 与休眠（powercfg /h off）。\n"
             "“切换高性能电源计划”是单独可选项（默认不勾选）：不勾选则保持当前电源计划。\n"
-            "安装器留空即用内置官方 40HXInstaller.exe v3.2.1（含 -display-enable / -devid-swap / -gen3-enable）；"
+            "安装器留空即用内置官方 40HXInstaller.exe v3.3.0（含 -display-enable / -devid-swap / -audio / -gen3 / -gen2-only / -gen3-disable）；"
             "工具会复制到固定运行目录并校验。首次应用前自动保存原始状态到 backups\\gen3-env-*.json / "
             "power\\snapshot.json，可一键还原。",
         )
@@ -2816,7 +3012,7 @@ class App(tk.Tk):
         )
         self.lbl_installer_kind = self._status_label(
             b,
-            text="默认使用内置官方安装器 v3.2.1（留空即用内置，也可选择自定义文件覆盖）",
+            text="默认使用内置官方安装器 v3.3.0（留空即用内置，也可选择自定义文件覆盖）",
             fg=MUTED,
             pady=(4, 0),
         )
@@ -2858,14 +3054,42 @@ class App(tk.Tk):
         )
         row_g = tk.Frame(b, bg=CARD)
         row_g.pack(fill="x", pady=(8, 0))
-        self.btn_gen3_apply = self._btn(row_g, "应用 Gen3 优化", self._do_gen3_apply, "primary")
+        self.btn_gen3_apply = self._btn(row_g, "应用调优设置", self._do_gen3_apply, "primary")
         self.btn_gen3_apply.pack(side="left")
         self._attach_tooltip(
             self.btn_gen3_apply,
-            "把显卡数据通道提升到 Gen3（更快，带宽约为 Gen2 的两倍），并关闭几个可能影响稳定性的省电项："
-            "快速启动、睡眠、休眠、PCIe 省电。电源计划只在你勾选上方选项时才切换",
+            "写入电源保护（快速启动 / 睡眠 / 休眠 / PCIe 省电关闭；电源计划只在你勾选上方选项时才切换）、"
+            "REBAR.CFG / DEVID.CFG，并清理旧版 PCIe 设置（Gen3 登录任务 / RMPcieLinkSpeed=0x5）。"
+            "v3.3.0 起不再提升 Gen3：自动调速请用“注册表覆盖”里的 RTX 2070 软件 VBIOS 配置，或维护区的“手动 Gen3”",
+        )
+        self.btn_cleanup_pcie = self._btn(row_g, "清理旧 PCIe 设置", self._do_cleanup_pcie, "secondary")
+        self.btn_cleanup_pcie.pack(side="left", padx=(8, 0))
+        self._attach_tooltip(
+            self.btn_cleanup_pcie,
+            "只清理旧版 PCIe 遗留：调用官方 40HXInstaller.exe -gen3-disable -silent，移除旧 PCIe 登录任务与 "
+            "RMPcieLinkSpeed=0x5（保留你自己设过的其他值），不改电源、显示与 EFI 策略",
         )
         self._btn(row_g, "仅切电源", self._do_power_plan_only, "secondary").pack(side="left", padx=(8, 0))
+
+        row_n = tk.Frame(b, bg=CARD)
+        row_n.pack(fill="x", pady=(8, 0))
+        self.btn_nolog_disable = self._btn(row_n, "关闭 EFI 日志", lambda: self._do_set_nolog(True), "secondary", small=True)
+        self.btn_nolog_disable.pack(side="left")
+        self._attach_tooltip(
+            self.btn_nolog_disable,
+            "写 \\EFI\\40HX\\NOLOG.CFG（CMP40HX_NOLOG_V1=1）：禁用解锁 EFI 向 ESP 写磁盘日志。"
+            "适合使用休眠 / 快速启动的机器（避免 EFI 写 ESP 导致 FAT32 损坏）；冷启动时仍可在屏幕看到检查点",
+        )
+        self.btn_nolog_enable = self._btn(row_n, "恢复 EFI 日志", lambda: self._do_set_nolog(False), "ghost", small=True)
+        self.btn_nolog_enable.pack(side="left", padx=(6, 0))
+        self._attach_tooltip(
+            self.btn_nolog_enable,
+            "写 \\EFI\\40HX\\NOLOG.CFG（CMP40HX_NOLOG_V1=0）：恢复 EFI 磁盘日志（默认）；"
+            "冷启动后会在 ESP 生成 LOGS\\ 与 HDAEXP.TXT 供“运行验证”读取",
+        )
+        self.lbl_nolog = self._status_label(
+            b, text="EFI 日志（NOLOG.CFG）：检测中…", fg=MUTED, pady=(4, 0)
+        )
 
         tk.Frame(b, bg=BORDER, height=1).pack(fill="x", pady=(8, 6))
         self._check(
@@ -2902,51 +3126,37 @@ class App(tk.Tk):
         )
 
         maint = self._collapsible(
-            b, "任务与维护（自动重试 · 只读检测 · 按备份还原）", bg=CARD, expanded=False, pady=(4, 0)
+            b, "维护（手动 PCIe 请求 · 只读检测 · 按备份还原）", bg=CARD, expanded=False, pady=(4, 0)
         )
         mb = maint["body"]
         row_m1 = tk.Frame(mb, bg=CARD)
         row_m1.pack(fill="x", pady=(2, 0))
-        self.btn_gen3_retry = self._btn(
-            row_m1, "安装 Gen3 自动重试", self._do_gen3_retry_install, "secondary", small=True
-        )
-        self.btn_gen3_retry.pack(side="left")
-        self._attach_tooltip(
-            self.btn_gen3_retry,
-            "开机 / 登录 / 唤醒后自动反复尝试把显卡切到 Gen3：前 20 分钟约每 5 秒试一次，成功就停本次；"
-            "仍没成功就转由计划任务每 3 分钟继续重试（常驻不放弃），成功之后也会每 3 分钟复查、发现回退自动重应用。"
-            "（当前若为“仅 Gen2”模式，则按 Gen2 目标重试）",
-        )
-        self._btn(row_m1, "还原任务动作", self._do_gen3_retry_restore, "ghost", small=True).pack(
+        self._btn(row_m1, "只读检测", self._do_gen3_report, "secondary", small=True).pack(side="left")
+        self._btn(row_m1, "按备份还原", self._do_gen3_restore, "ghost", small=True).pack(
             side="left", padx=(6, 0)
         )
         row_m2 = tk.Frame(mb, bg=CARD)
         row_m2.pack(fill="x", pady=(4, 0))
-        self._btn(row_m2, "只读检测", self._do_gen3_report, "secondary", small=True).pack(side="left")
-        self._btn(row_m2, "按备份还原", self._do_gen3_restore, "ghost", small=True).pack(
-            side="left", padx=(6, 0)
-        )
-        row_m3 = tk.Frame(mb, bg=CARD)
-        row_m3.pack(fill="x", pady=(4, 0))
         self.btn_pcie_gen2 = self._btn(
-            row_m3, "仅 Gen2 请求", lambda: self._do_pcie_request(2), "secondary", small=True
+            row_m2, "仅 Gen2 请求", lambda: self._do_pcie_request(2), "secondary", small=True
         )
         self.btn_pcie_gen2.pack(side="left")
         self._attach_tooltip(
             self.btn_pcie_gen2,
             "立刻尝试一次把显卡数据通道切到 Gen2（更稳，速度约为 Gen3 的一半）；"
-            "只影响这一次，不改变开机自动任务，也不写注册表。",
+            "只影响这一次，不改电源与 ESP 策略。",
         )
         self.btn_pcie_gen3 = self._btn(
-            row_m3, "手动 Gen3", lambda: self._do_pcie_request(3), "secondary", small=True
+            row_m2, "手动 Gen3", lambda: self._do_pcie_request(3), "secondary", small=True
         )
         self.btn_pcie_gen3.pack(side="left", padx=(6, 0))
         self._attach_tooltip(
             self.btn_pcie_gen3,
-            "立刻尝试一次把显卡数据通道切到 Gen3（更快）；只影响这一次，不改变开机自动任务，主要用于排查。",
+            "立刻尝试一次把显卡数据通道切到 Gen3（更快）；只影响这一次，不改电源与 ESP 策略。"
+            "v3.3.0 的自动调速请用“注册表覆盖”里的 RTX 2070 软件 VBIOS 配置",
         )
         self.btn_pcie_resume = self._btn(
-            row_m3, "清除 PCIe 暂停", self._do_pcie_resume, "ghost", small=True
+            row_m2, "清除 PCIe 暂停", self._do_pcie_resume, "ghost", small=True
         )
         self.btn_pcie_resume.pack(side="left", padx=(6, 0))
         self._attach_tooltip(
@@ -2963,7 +3173,7 @@ class App(tk.Tk):
         self._card_title(
             b,
             "实用工具",
-            "OpenCL 注册表修复 · 显卡功耗上限 220W",
+            "OpenCL 注册表修复 · 显卡功耗上限 220W · PCIe 基准测试",
             details="OpenCL 注册表修复（移植自社区 fix_opencl.bat）：\n"
             "• 在 C:\\Windows\\System32\\DriverStore\\FileRepository 里找最新的 nvopencl64.dll（以及同目录 nvopencl32.dll）；\n"
             "• 写注册表 HKLM\\SOFTWARE\\Khronos\\OpenCL\\Vendors：\"<dll 完整路径>\"=0（32 位写到 WOW6432Node）；\n"
@@ -2972,7 +3182,11 @@ class App(tk.Tk):
             "• 用 nvidia-smi -i <GPU> -pl <瓦数> 立刻设置（默认 184W，最大 220W；可调范围由显卡 VBIOS 决定）；\n"
             "• “功耗上限设为 220W”会同时注册开机任务 “40HX Power Limit 220W”（开机 +20 秒由 SYSTEM 重新设置一次，因为功耗上限重启后会恢复默认）；\n"
             "• “恢复默认功耗”把每张卡设回驱动默认值（nvidia-smi 的 power.default_limit）并移除该开机任务；\n"
-            "• 只是驱动层设置，不改 VBIOS / 熔丝；“清除所有改动”也会删掉该开机任务。",
+            "• 只是驱动层设置，不改 VBIOS / 熔丝；“清除所有改动”也会删掉该开机任务。\n"
+            "PCIe 基准测试（v3.3.0 内置 40HXCheck.exe -json -benchmark，只读）：\n"
+            "• 运行内存 ↔ 显存带宽测试（上行 / 下行 GB/s）与完整性校验，同时报告负载前后的 PCIe 代数 / 宽度、"
+            "SM / RT 核心数、INT8（DP4A）与 FP16 WMMA 算力、ReBAR BAR1 大小；\n"
+            "• 用来确认 Gen3 x16 是否生效、RTX 2070 软件 VBIOS 的自动调速是否工作，以及解锁后的算力。",
         )
         row_u1 = tk.Frame(b, bg=CARD)
         row_u1.pack(fill="x")
@@ -3001,6 +3215,18 @@ class App(tk.Tk):
         )
         self._btn(row_u2, "刷新功耗状态", self._do_power_status, "ghost", small=True).pack(side="left", padx=(8, 0))
         self.lbl_power = self._status_label(b, text="功耗上限：检测中…", fg=MUTED, pady=(4, 0))
+        row_u3 = tk.Frame(b, bg=CARD)
+        row_u3.pack(fill="x", pady=(8, 0))
+        self.btn_benchmark = self._btn(row_u3, "PCIe 基准测试", self._do_check_benchmark, "secondary")
+        self.btn_benchmark.pack(side="left")
+        self._attach_tooltip(
+            self.btn_benchmark,
+            "运行内置 40HXCheck.exe -json -benchmark（只读）：测量显存 ↔ 内存带宽（上行 / 下行 GB/s）与完整性校验，"
+            "并读取负载前后的 PCIe 代数 / 宽度、SM / RT 核心数、INT8 / FP16 算力与 ReBAR 大小；约 10～30 秒",
+        )
+        self.lbl_benchmark = self._status_label(
+            b, text="PCIe 基准：尚未运行（需已走 40HX Unlock 启动并装好驱动）", fg=MUTED, pady=(4, 0)
+        )
 
 
     def _card_note(self, parent) -> None:
@@ -3037,9 +3263,10 @@ class App(tk.Tk):
             b,
             "显示状态验证 · 三级校验",
             "只读：verify_all（通过 / 提醒 / 未通过）+ NVAPI / QDC / 扫描行（官方 verify_display_state.py）",
-            details="三级校验（40hx-oneclick-verify/v1）：内置文件与固定运行目录、ESP 上的官方 v3.2.1 FULL EFI 与 "
-            "REBAR / DEVID / DISPLAY.CFG、40HX Unlock 启动项、Gen3 登录任务、EFI 日志（FUSE_GATE / FUSE_DISPLAY_V2）、"
-            "注册表显示键与恒频补丁、算力（40HXCheck.exe -json）、PCIe Gen3 链路、电源保护设置；"
+            details="三级校验（40hx-oneclick-verify/v1）：内置文件与固定运行目录、ESP 上的 v3.3.0 FULL EFI 与 "
+            "REBAR / DEVID / AUDIO / NOLOG / DISPLAY.CFG、40HX Unlock 启动项、旧版 PCIe 登录任务（应为已清理）、"
+            "EFI 日志（FUSE_GATE / FUSE_DISPLAY_V2）、"
+            "注册表显示键与恒频补丁、算力（40HXCheck.exe -json）、PCIe 链路（负载下 Gen / 宽度）、电源保护设置；"
             "下方 4 格与完整输出为显示状态验证（NVAPI / Windows QDC / EDID / 分辨率枚举 / D3DKMTGetScanLine 扫描行）。",
         )
         row = tk.Frame(b, bg=CARD)
@@ -3118,10 +3345,10 @@ class App(tk.Tk):
         row_doc2 = tk.Frame(b, bg=CARD)
         row_doc2.pack(fill="x", pady=(6, 0))
         self._btn(
-            row_doc2, "v3.2.1 上游说明", lambda: self._open_doc("09-上游v3.2.1-说明.md"), "ghost", small=True
+            row_doc2, "v3.3.0 上游说明", lambda: self._open_doc("09-上游v3.3.0-说明.md"), "ghost", small=True
         ).pack(side="left")
         self._btn(
-            row_doc2, "v3.2.1 修复指南", lambda: self._open_doc("08-上游v3.2.1-修复指南.md"), "ghost", small=True
+            row_doc2, "v3.3.0 修复指南", lambda: self._open_doc("08-上游v3.3.0-修复指南.md"), "ghost", small=True
         ).pack(side="left", padx=(8, 0))
         tk.Label(
             b,
@@ -3296,7 +3523,7 @@ class App(tk.Tk):
             "ghost", small=True, action=False,
         ).pack(side="left", padx=(6, 0))
         self._btn(
-            docrow, "v3.2.1 上游说明", lambda: self._open_doc("09-上游v3.2.1-说明.md"),
+            docrow, "v3.3.0 上游说明", lambda: self._open_doc("09-上游v3.3.0-说明.md"),
             "ghost", small=True, action=False,
         ).pack(side="left", padx=(6, 0))
 
@@ -3307,9 +3534,9 @@ class App(tk.Tk):
             "引用项目与开源致谢",
             "底层解锁脚本、官方安装器 / EFI 与显示补丁来自以下 MIT 开源项目，版权归原作者所有",
             details="本工具没有重写底层解锁原理：VBIOS 补丁、UEFI 启动项助手、"
-                    "显示状态验证与解锁 EFI 补丁均来自上游项目；v1.4.0 起整合上游 v3.2.1 官方 FULL EFI / "
-                    "40HXInstaller / 40HXCheck / 40HXUninstaller、官方显示配置（DISPLAY.CFG）、"
-                    "高刷显存恒频补丁、电源保护、三级校验与一键续跑；本仓库负责图形界面封装、"
+                    "显示状态验证与解锁 EFI 补丁均来自上游项目；v1.7.0 起整合上游 v3.3.0 官方 FULL EFI / "
+                    "40HXInstaller / 40HXCheck / 40HXUninstaller、官方显示配置（DISPLAY.CFG / RTX 2070 软件 VBIOS）、"
+                    "高刷显存恒频补丁、HDA 音频、NOLOG.CFG、PCIe 基准测试、电源保护、三级校验与一键续跑；本仓库负责图形界面封装、"
                     "一键流程编排、故障排查与文档整理。",
         )
         self._author_link_row(
@@ -3319,7 +3546,7 @@ class App(tk.Tk):
         )
         self._author_link_row(
             b, "Cyridd/cmpunlocker", UPSTREAM_CYRIDD_URL,
-            "MIT · 解锁 EFI 补丁基础与上游 v3.2.1 官方 FULL EFI / 安装器 / 检查器 / 卸载器。",
+            "MIT · 解锁 EFI 补丁基础与上游 v3.3.0 官方 FULL EFI / 安装器 / 检查器 / 卸载器。",
             key="cyridd",
         )
         lic = tk.Frame(b, bg=CARD)
@@ -3332,7 +3559,7 @@ class App(tk.Tk):
         ).pack(side="left", padx=(10, 0))
 
         for note in (
-            "官方 40HXInstaller.exe / 40HXCheck.exe / 40HXUninstaller.exe 与解锁 EFI 镜像（v3.2.1 官方 FULL）"
+            "官方 40HXInstaller.exe / 40HXCheck.exe / 40HXUninstaller.exe 与解锁 EFI 镜像（v3.3.0 官方 FULL）"
             "仅用于本工具的一键部署与校验流程，版权归原作者所有；仓库不分发 VBIOS 原始转储、个人配置与注册表备份。",
             "社区整合参考：40HX-oneclick-v3.2.1-v3 整合包（r1 显存恒频补丁 / 电源保护 / 三级校验 / 续跑流程，仅致谢思路与脚本约定）。",
         ):
@@ -3413,17 +3640,65 @@ class App(tk.Tk):
             return
         use_gsp = bool(self.display_gsp.get())
         use_dpplus = bool(self.display_dpplus.get())
+        use_rtx = bool(self.rtx2070_mode.get())
         dump = self.vbios_dump.get().strip()
-        act_txt = "-display-enable（1F0B）/ -display-enable-swap（1F07 / 1F06）" + (
-            " / -display-enable-swap-gsp（V19 启用 GSP，仅 1F07 / 1F06）" if use_gsp else ""
-        ) + (
-            " / -display-enable-dpplus-gsp（J1 DP++ + GSP，仅 1F07 / 1F06）" if (use_gsp and use_dpplus) else
-            (" / -display-enable-dpplus（J1 DP++，被动 DP→HDMI 转接线）" if use_dpplus else "")
+        rtx_rom = self.rtx2070_rom.get().strip()
+        if use_rtx:
+            if not rtx_rom:
+                messagebox.showwarning(
+                    "未选择 RTX 2070 VBIOS",
+                    "已勾选“RTX 2070 软件 VBIOS”：请先选择你自备的原版 ASUS RTX 2070 VBIOS 文件"
+                    "（222744.rom，328,192 字节 Option ROM 或 1,047,040 字节整卡备份）。",
+                    parent=self,
+                )
+                return
+            rp = Path(rtx_rom)
+            if not rp.is_file():
+                messagebox.showwarning("找不到 RTX 2070 VBIOS", f"指定的文件不存在：\n{rtx_rom}", parent=self)
+                return
+            if rp.stat().st_size not in (core.RTX2070_ROM_SIZE, core.RTX2070_DUMP_SIZE):
+                messagebox.showwarning(
+                    "RTX 2070 VBIOS 大小不符",
+                    f"文件大小 {rp.stat().st_size:,} 字节，应为 {core.RTX2070_ROM_SIZE:,} 字节 Option ROM 或 "
+                    f"{core.RTX2070_DUMP_SIZE:,} 字节整卡备份。\n请使用原版 222744.rom（不要用 V19 镜像）。",
+                    parent=self,
+                )
+                return
+            if use_dpplus:
+                messagebox.showwarning(
+                    "选项冲突",
+                    "“RTX 2070 软件 VBIOS”与“J1 DP++”互斥：请取消勾选“J1 DP++（被动 DP→HDMI 转接线）”。",
+                    parent=self,
+                )
+                return
+        act_txt = (
+            ("-display-enable-gsp（RTX 2070 软件 VBIOS，保留 GSP）" if use_gsp else "-display-enable-nogsp（RTX 2070 软件 VBIOS，关闭 GSP）")
+            if use_rtx else
+            ("-display-enable（1F0B）/ -display-enable-swap（1F07 / 1F06）" + (
+                " / -display-enable-swap-gsp（V19 启用 GSP，仅 1F07 / 1F06）" if use_gsp else ""
+            ) + (
+                " / -display-enable-dpplus-gsp（J1 DP++ + GSP，仅 1F07 / 1F06）" if (use_gsp and use_dpplus) else
+                (" / -display-enable-dpplus（J1 DP++，被动 DP→HDMI 转接线）" if use_dpplus else "")
+            ))
         )
-        if not self._confirm_impacts(
-            "确认写入官方显示配置覆盖",
-            f"调用 v3.2.1 官方 40HXInstaller.exe {act_txt}：",
-            [
+        if use_rtx:
+            gsp_line = ("EnableGpuFirmware=1、无 RmDisableGspLoad（保留 GSP）" if use_gsp
+                        else "EnableGpuFirmware=0、RmDisableGspLoad=1（关闭 GSP）")
+            impacts = [
+                f"写入 ASUS RTX 2070 软件 VBIOS 配置（{Path(rtx_rom).name}，{Path(rtx_rom).stat().st_size:,} 字节）+ 16 个 RM 显示键（"
+                + gsp_line + "、RMI2cValidatedPortMask=0x3FF 等）",
+                "自动 PCIe 调速（P8 Gen1 ↔ P5 Gen2 ↔ P3 Gen3）与 J1 DP++ / J5 HDMI-A 输出（不再需要 Gen3 登录任务与 RMPcieLinkSpeed）",
+                "原始值备份到类键 CMP40HXDisplayBackupV1；写入 \\EFI\\40HX\\DISPLAY.CFG",
+                "清理冲突键 RmDisableGsp / RmDisableDisplay / EdidLock / DevicesConnected / DisableDynamicPstate",
+                "RTX 2070 软件 VBIOS 不适用显存恒频补丁（高刷闪屏修复会被跳过）",
+            ]
+            warns = [
+                "需要已安装并运行驱动（RTX 2070 软件 VBIOS 配置用于 1F07 / 1F06 官方驱动；原生 1F0B 可能被拒绝）",
+                "若之前启用了旧版/官方显示配置会先自动复位（Undo 恒频补丁 → -display-disable）再重写",
+                "RTX 2070 VBIOS 必须是你自备的原版 222744.rom（不要用 V19 镜像）；写错会拒绝",
+            ]
+        else:
+            impacts = [
                 ("写入 " + ("J1 DP++ 镜像" if use_dpplus else "V19 vbios") + "（" + (f"由原始 VBIOS 自动生成 V19：{dump}" if dump else "内置原版 V19，SHA256 校验")
                   + "）+ 16 个 RM 显示键（AdapterType=1、EnableMsHybrid=0、"
                   + ("EnableGpuFirmware=1、无 RmDisableGspLoad" if use_gsp else "EnableGpuFirmware=0、RmDisableGspLoad=1")
@@ -3432,19 +3707,27 @@ class App(tk.Tk):
                 "清理冲突键 RmDisableGsp / RmDisableDisplay / EdidLock / DevicesConnected / DisableDynamicPstate",
                 "按当前勾选应用“高刷闪屏修复”（vbios PS[0]/PS[3] 改 12 字节显存恒频 + 重算 ROM[3] 校验和）"
                 if self.stripe_fix.get() else "未勾选高刷闪屏修复：保留原版 V19（高刷可能出现局部白条纹）",
-            ],
-            warnings=[
+            ]
+            warns = [
                 "需要已安装并运行对应驱动（1F0B 用魔改驱动；1F07/1F06 用官方 621.40 / 621.47）",
                 "若之前启用了旧版/官方显示配置会先自动复位（Undo 恒频补丁 → -display-disable）再重写",
-            ] + (["V19 启用 GSP 仅支持已切换的 1F07 / 1F06（原生 1F0B 会直接报错拒绝）"] if use_gsp else [])
+            ] + (["V19 启用 GSP 仅支持已切换的 1F07 / 1F06（原生 1F0B 会直接报错拒绝）"] if use_gsp else []) \
               + (["J1 DP++ 仅适用于 J1 接被动式 DP→HDMI 转接线/转接头（原生 DP 显示器、有源转换器或 J5 不要勾；"
-                  "上游对 1F06 / 0.04 ROM 的物理输出仍待验证）"] if use_dpplus else []),
+                  "上游对 1F06 / 0.04 ROM 的物理输出仍待验证）"] if use_dpplus else [])
+        if not self._confirm_impacts(
+            "确认写入官方显示配置覆盖",
+            f"调用 v3.3.0 官方 40HXInstaller.exe {act_txt}：",
+            impacts,
+            warnings=warns,
         ):
             return
 
         def task():
-            res = core.apply_registry(dump or None, log=self.log, force_j5=False, gsp=use_gsp, dpplus=use_dpplus)
-            if not self.stripe_fix.get():
+            res = core.apply_registry(
+                None if use_rtx else (dump or None), log=self.log, force_j5=False,
+                gsp=use_gsp, dpplus=use_dpplus, rtx2070_rom=(rtx_rom if use_rtx else None),
+            )
+            if not use_rtx and not self.stripe_fix.get():
                 # 官方 -display-enable 默认写入恒频补丁；未勾选则写完后立即撤销回原版 V19
                 core.undo_stripe_fix(log=self.log)
                 self.log("未勾选“高刷闪屏修复”：已把 vbios 还原为原版 V19（高刷可能出现局部白条纹）。", "warn")
@@ -3483,23 +3766,17 @@ class App(tk.Tk):
 
     def _sm_mode_text(self) -> str:
         """当前 EFI / SM 选项的一句话说明（用于确认弹窗 / 状态提示）。"""
-        if bool(self.audio_unlock.get()):
-            sm_txt = ("SM 解锁开启（SM.CFG=1，健康卡 36 SM / 2304 CUDA）" if bool(self.sm_unlock.get())
-                      else "SM 解锁关闭（SM.CFG=0，保持 34 SM / 2176 CUDA）")
-            return "SM 解锁：" + sm_txt + "；将刷入自编译音频版 v3.2.1 FULL EFI（SM 可切换 + 音频合并）"
+        audio_txt = ("音频输出：已勾选（AUDIO.CFG=1，v3.3.0 FULL EFI 内置 HDA 音频步骤）"
+                     if bool(self.audio_unlock.get()) else "音频输出：未勾选（AUDIO.CFG=0）")
         if bool(self.sm_unlock.get()):
-            return "SM 解锁：开启（部署官方 v3.2.1 FULL EFI + SM.CFG=1；健康卡 36 SM / 2304 CUDA）"
-        return ("SM 解锁：关闭（部署内置自编译 v3.2.1 FULL EFI + SM.CFG=0；跳过 +2 SM 解锁，"
-                "保持 34 SM / 2176 CUDA，DEVID 自动对应 2060 SUPER）")
+            return f"SM 解锁：开启（部署官方 v3.3.0 FULL EFI + SM.CFG=1；健康卡 36 SM / 2304 CUDA）；{audio_txt}"
+        return (f"SM 解锁：关闭（部署内置自编译 v3.3.0 FULL EFI + SM.CFG=0；跳过 +2 SM 解锁，"
+                f"保持 34 SM / 2176 CUDA，DEVID 自动对应 2060 SUPER）；{audio_txt}")
 
     def _sm_mode_warn(self) -> str | None:
-        if bool(self.audio_unlock.get()):
-            return ("已勾选“解锁音频输出”：将刷入程序内置的自编译音频版 FULL EFI（基于上游官方 v3.2.1 源码，"
-                    "多了 SM.CFG / AUDIO.CFG 开关与音频合并步骤，非上游官方发布）；主板开启 Secure Boot 时"
-                    "未签名固件可能不会被执行，需先在 BIOS 关闭 Secure Boot")
         if bool(self.sm_unlock.get()):
             return None
-        return ("已取消勾选“开启 SM 解锁”：将改用程序内置的自编译 FULL EFI（基于上游官方 v3.2.1 源码，"
+        return ("已取消勾选“开启 SM 解锁”：将改用程序内置的自编译 v3.3.0 FULL EFI（基于上游官方 v3.3.0 源码，"
                 "只多了 SM.CFG 开关，非上游官方发布）；主板开启 Secure Boot 时未签名固件可能不会被执行，"
                 "需先在 BIOS 关闭 Secure Boot 或重新勾选本项")
 
@@ -3507,16 +3784,16 @@ class App(tk.Tk):
         if not self._require_admin():
             return
         if not self._confirm_impacts(
-            "确认部署 v3.2.1 FULL EFI",
-            "调用官方 40HXInstaller.exe -y -silent -lang zh 部署内置 v3.2.1 FULL EFI：",
+            "确认部署 v3.3.0 FULL EFI",
+            "调用官方 40HXInstaller.exe -y -silent -lang zh 部署内置 v3.3.0 FULL EFI：",
             [
                 self._sm_mode_text(),
-                "按所选功能刷入对应 EFI（官方 / 自编译 SM 可切换 / 自编译音频版）到 \\EFI\\40HX\\40HXUNLK.EFI 并同步到 \\EFI\\Boot\\bootx64.efi（原文件备份 .40hx.bak）",
-                "写 \\EFI\\40HX\\SM.CFG（1=开启 +2 SM；0=保持 34 SM）、AUDIO.CFG（1=音频输出 / 0=关闭）与 REBAR.CFG=0，删除旧版 GEN3.CFG 与旧版 40HX-DIAG 启动项",
+                "按所选功能刷入对应 EFI（官方 v3.3.0 FULL 或自编译 SM 可切换 v3.3.0 FULL）到 \\EFI\\40HX\\40HXUNLK.EFI 并同步到 \\EFI\\Boot\\bootx64.efi（原文件备份 .40hx.bak）",
+                "写 \\EFI\\40HX\\SM.CFG（1=开启 +2 SM；0=保持 34 SM）与 REBAR.CFG=0，保留已有 AUDIO.CFG / NOLOG.CFG；清理旧版 GEN3.CFG、RMPcieLinkSpeed=0x5 与旧版 40HX-DIAG 启动项",
                 "注册固件启动项 “40HX Unlock”（不改 Windows Boot Manager 的启动顺序）",
             ],
             warnings=[w for w in [
-                "不写显示配置 / 恒频补丁 / Gen3 注册表；完整流程请用“一键执行”",
+                "不写显示配置 / 恒频补丁 / 电源保护；完整流程请用“一键执行”",
                 self._sm_mode_warn(),
             ] if w],
         ):
@@ -3527,11 +3804,11 @@ class App(tk.Tk):
                             audio_unlock=bool(self.audio_unlock.get()))
             return core.boot_status(log=self.log)
 
-        self.run_task("部署 v3.2.1 FULL EFI 到 ESP", task, on_done=self._after_oneshot_status_only)
+        self.run_task("部署 v3.3.0 FULL EFI 到 ESP", task, on_done=self._after_oneshot_status_only)
 
     def _after_oneshot_status_only(self, status_text: str) -> None:
         self._set_boot_text(status_text)
-        self.lbl_boot.configure(text="✔ 官方 v3.2.1 FULL EFI 已部署并注册 “40HX Unlock” 启动项。", fg=OK)
+        self.lbl_boot.configure(text="✔ 官方 v3.3.0 FULL EFI 已部署并注册 “40HX Unlock” 启动项。", fg=OK)
         self._refresh_env()
 
     def _do_oneshot(self) -> None:
@@ -3539,7 +3816,7 @@ class App(tk.Tk):
             return
         if not self._confirm_impacts(
             "确认部署并置顶解锁启动项",
-            "部署 v3.2.1 FULL EFI，并把 “40HX Unlock” 设为固件第一启动项（每次开机先解锁再进 Windows）。",
+            "部署 v3.3.0 FULL EFI，并把 “40HX Unlock” 设为固件第一启动项（每次开机先解锁再进 Windows）。",
             [
                 self._sm_mode_text(),
                 "写入 \\EFI\\40HX\\40HXUNLK.EFI + \\EFI\\Boot\\bootx64.efi（原文件备份 .40hx.bak）与 SM.CFG / AUDIO.CFG",
@@ -3566,7 +3843,7 @@ class App(tk.Tk):
         self.lbl_boot.configure(text="✔ “40HX Unlock” 已部署并设为第一启动项（每次开机自动解锁）。", fg=OK)
         if messagebox.askyesno(
             "即将重启",
-            "“40HX Unlock” 已部署并设为第一启动项（v3.2.1 为持久启动项，不再使用一次性 BootNext）。\n\n"
+            "“40HX Unlock” 已部署并设为第一启动项（v3.3.0 为持久启动项，不再使用一次性 BootNext）。\n\n"
             "重启后先运行解锁 EFI（约数秒），随后进入 Windows。\n"
             "进入系统后可在“3 · 验证”页运行三级校验与显示状态验证。\n\n"
             "若重启后不亮：接口锈死、氧化、积灰或线材接触不良都可能导致无显示，请先断电清理 / 换线排查。\n\n"
@@ -3584,7 +3861,7 @@ class App(tk.Tk):
             return
         if not self._confirm_impacts(
             "确认设为日常自动解锁",
-            "确保 v3.2.1 FULL EFI 已部署，并把 “40HX Unlock” 置于 BootOrder 第一位。",
+            "确保 v3.3.0 FULL EFI 已部署，并把 “40HX Unlock” 置于 BootOrder 第一位。",
             [
                 self._sm_mode_text(),
                 "部署（或校验）\\EFI\\40HX\\40HXUNLK.EFI 与 \\EFI\\Boot\\bootx64.efi，并写入 SM.CFG / AUDIO.CFG",
@@ -3657,17 +3934,20 @@ class App(tk.Tk):
         cur_label = cur.get("label") if cur.get("available") else "无法读取（需要管理员）"
         cur_sha = cur.get("sha256") or ""
         cur_note = f"（SHA256 {cur_sha[:12]}…）" if cur_sha else ""
-        target_sha = core.custom_audio_efi_sha()
+        sm_state = str(cur.get("sm_cfg") or "missing")
+        target_label = ("自编译 v3.3.0 FULL EFI（SM 可切换，SM.CFG=0 保持 34 SM）" if sm_state == "disabled"
+                        else "官方 v3.3.0 FULL EFI（含 HDA 音频 / NOLOG）")
+        target_sha = (core.custom_sm_efi_sha() if sm_state == "disabled" else core.official_efi_sha()) or ""
         if not self._confirm_impacts(
-            "确认只升级 EFI（旧版 → 有声版）",
-            "只替换 ESP 上的解锁 EFI 为最新自编译音频版 FULL EFI 并写 AUDIO.CFG=1；其它设置全部保留。",
+            "确认只升级 EFI（旧版 → v3.3.0）",
+            "只替换 ESP 上的解锁 EFI 为 v3.3.0 FULL EFI 并写 AUDIO.CFG=1；其它设置全部保留。",
             [
                 f"当前 ESP 上的 EFI：{cur_label}{cur_note}",
-                f"写入 \\EFI\\40HX\\40HXUNLK.EFI（目标：自编译音频版 FULL EFI，SHA256 {target_sha[:12]}…）",
+                f"写入 \\EFI\\40HX\\40HXUNLK.EFI（目标：{target_label}，SHA256 {target_sha[:12]}…）",
                 "若 \\EFI\\Boot\\bootx64.efi 当前也是 40HX EFI，则同步替换；若是 Windows 启动器或不存在则保持不动",
-                "只写 \\EFI\\40HX\\AUDIO.CFG=1；保留 SM.CFG、REBAR.CFG、DEVID.CFG 等现有配置",
+                "只写 \\EFI\\40HX\\AUDIO.CFG=1；保留 SM.CFG、NOLOG.CFG、REBAR.CFG、DEVID.CFG 等现有配置",
                 "不运行官方安装器：不改启动项 / BootOrder、不动显示配置与注册表、不重装驱动；旧版 “40HX Unlock” 启动项继续可用",
-                "重启后生效：每次开机在 “40HX Unlock” 内 音频暴露 → 解锁 → 给 10DE:10F9 分配资源 → Windows；可随时点“关闭音频输出”恢复普通 EFI",
+                "重启后生效：每次开机在 “40HX Unlock” 内 解锁 → 给 10DE:10F9 分配资源 → Windows；可随时点“关闭音频输出”写回 AUDIO.CFG=0",
             ],
             warnings=[
                 "会重新写入 ESP 上的解锁 EFI（约数秒）；请确认 ESP 已备份，并有核显 / 远程桌面 / 恢复 U 盘",
@@ -3680,30 +3960,31 @@ class App(tk.Tk):
         def task():
             return core.upgrade_efi_only(log=self.log)
 
-        self.run_task("只升级 EFI（旧版 → 有声版）", task, on_done=self._after_upgrade_efi)
+        self.run_task("只升级 EFI（旧版 → v3.3.0）", task, on_done=self._after_upgrade_efi)
 
     def _after_upgrade_efi(self, res: dict) -> None:
         self.audio_unlock.set(True)
         self._save_cfg()
         self._refresh_audio_hint()
         if res.get("already"):
-            self.lbl_boot.configure(text="✔ ESP 上的 EFI 已是音频版（AUDIO.CFG=1），无需升级", fg=OK)
+            self.lbl_boot.configure(text="✔ ESP 上的 EFI 已是 v3.3.0（AUDIO.CFG=1），无需升级", fg=OK)
             messagebox.showinfo(
                 "已是最新",
-                "ESP 上的解锁 EFI 已经是自编译音频版（有声版），且 AUDIO.CFG=1，无需重复升级。",
+                "ESP 上的解锁 EFI 已经是 v3.3.0 FULL EFI，且 AUDIO.CFG=1，无需重复升级。",
                 parent=self,
             )
             return
         prev = res.get("previous_label") or "旧版 EFI"
-        self.lbl_boot.configure(text=f"✔ 只升级 EFI 完成：{prev} → 自编译音频版（AUDIO.CFG=1）；重启后生效", fg=OK)
+        target = res.get("target_label") or "v3.3.0 FULL EFI"
+        self.lbl_boot.configure(text=f"✔ 只升级 EFI 完成：{prev} → {target}（AUDIO.CFG=1）；重启后生效", fg=OK)
         self._refresh_env()
         boot_note = ("已同步 \\EFI\\Boot\\bootx64.efi；" if res.get("boot_updated")
                      else "未改 \\EFI\\Boot\\bootx64.efi（不是 40HX EFI 或不存在）；")
         messagebox.showinfo(
             "EFI 已升级（重启后生效）",
-            f"已只升级 EFI：\n  原 EFI：{prev}\n  新 EFI：自编译音频版 FULL EFI（有声版）+ AUDIO.CFG=1\n\n"
+            f"已只升级 EFI：\n  原 EFI：{prev}\n  新 EFI：{target} + AUDIO.CFG=1\n\n"
             f"只替换了 EFI 文件（{boot_note}）并写 AUDIO.CFG=1；\n"
-            "未改动启动项 / BootOrder、REBAR.CFG、SM.CFG、显示配置与注册表。\n\n"
+            "未改动启动项 / BootOrder、REBAR.CFG、SM.CFG、NOLOG.CFG、显示配置与注册表。\n\n"
             "请用“开始菜单 → 重启”重启电脑（不要用“关机再开”，快速启动可能跳过）。\n"
             "重启后 Windows 里应出现 NVIDIA High Definition Audio / 显示器音频输出，把默认播放设备切到显示器即可。\n\n"
             "想关闭：点“关闭音频输出”。",
@@ -3734,14 +4015,14 @@ class App(tk.Tk):
             messagebox.showinfo("请稍候", "当前有任务正在执行，请等待完成。", parent=self)
             return
         if not self._confirm_impacts(
-            "确认启用音频输出（HDA 暴露 · 合并进自编译音频版 EFI）",
+            "确认启用音频输出（HDA 暴露 · v3.3.0 内置音频）",
             "让 40HX 的 DP / HDMI 音频从显示器或电视播出：把显卡里隐藏的 NVIDIA 音频设备（10DE:10F9）露出来，由 Windows 自带的 High Definition Audio 驱动接管。",
             [
                 self._sm_mode_text(),
-                "把 ESP 上的 40HXUNLK.EFI / bootx64.efi 改刷为自编译音频版 FULL EFI（SM 可切换 + 音频合并），写 AUDIO.CFG=1（保留当前 SM.CFG 选择）",
-                "不再需要独立 “40HX HDA” 启动项：音频步骤已并入 “40HX Unlock”，并会自动清理旧版独立音频启动项",
-                "以后每次开机：复核 7 项前提 → 写一次易失寄存器 0x8A15C=0x4000000F → 完成解锁 → 给 10DE:10F9 分配资源 → 启动 Windows",
-                "不改 VBIOS、不写熔丝；所有改动重启 / 断电自动恢复；点“关闭音频输出”可随时恢复普通 EFI",
+                "写 AUDIO.CFG=1；若 ESP 上的 EFI 还是旧版则同时换成 v3.3.0 FULL EFI（官方或自编译 SM 版，按现有 SM.CFG 决定）",
+                "音频步骤已内置在 v3.3.0 FULL EFI 内并并入 “40HX Unlock”，不需要独立音频启动项；会自动清理旧版独立音频启动项",
+                "以后每次开机：复核前提 → 完成解锁 → 给 10DE:10F9 分配资源 → 启动 Windows",
+                "不改 VBIOS、不写熔丝；所有改动重启 / 断电自动恢复；点“关闭音频输出”可随时写回 AUDIO.CFG=0",
             ],
             warnings=[
                 "需要重新写入 ESP 上的解锁 EFI（约数秒）；请确认 ESP 已备份，并有核显 / 远程桌面 / 恢复 U 盘",
@@ -3754,17 +4035,17 @@ class App(tk.Tk):
         def task():
             return core.enable_audio_output(log=self.log)
 
-        self.run_task("启用音频输出（刷入自编译音频版 EFI）", task, on_done=self._after_enable_audio)
+        self.run_task("启用音频输出（AUDIO.CFG=1）", task, on_done=self._after_enable_audio)
 
     def _after_enable_audio(self, res: dict) -> None:
         self.audio_unlock.set(True)
         self._save_cfg()
         self._refresh_audio_hint()
-        self.lbl_boot.configure(text="✔ 已刷入自编译音频版 FULL EFI（AUDIO.CFG=1）；重启后生效", fg=OK)
+        self.lbl_boot.configure(text="✔ 已启用音频输出（AUDIO.CFG=1，v3.3.0 FULL EFI 内置音频）；重启后生效", fg=OK)
         self._refresh_env()
         messagebox.showinfo(
             "已启用音频输出（重启后生效）",
-            "已把 ESP 上的解锁 EFI 刷成自编译音频版（SM 可切换 + 音频合并），并写入 AUDIO.CFG=1。\n\n"
+            "已写入 AUDIO.CFG=1（v3.3.0 FULL EFI 内置 HDA 音频步骤）。\n\n"
             "请用“开始菜单 → 重启”重启电脑（不要用“关机再开”，快速启动可能跳过）。\n"
             "重启后 Windows 里应出现 NVIDIA High Definition Audio / 显示器音频输出，把默认播放设备切到显示器即可。\n\n"
             "想关闭：点“关闭音频输出”（或取消勾选“解锁音频输出”后重新一键执行）。",
@@ -3779,11 +4060,10 @@ class App(tk.Tk):
             return
         if not self._confirm_impacts(
             "确认关闭音频输出",
-            "重新刷回普通解锁 EFI（按当前 SM 选择：官方版或自编译 SM 可切换版）并写 AUDIO.CFG=0，下次开机起不再执行音频暴露。",
+            "写 AUDIO.CFG=0（下次开机起不再执行音频暴露），保持当前 EFI 与 SM 设置不变。",
             [
                 self._sm_mode_text(),
-                "按当前 SM 解锁选项重新部署 40HXUNLK.EFI / bootx64.efi（官方 v3.2.1 FULL 或自编译 SM 可切换 FULL）",
-                "写 AUDIO.CFG=0（关闭音频步骤）",
+                "按当前 SM 解锁选项确保 v3.3.0 FULL EFI（官方或自编译 SM 版），并写 AUDIO.CFG=0（关闭音频步骤）",
                 "清理旧版独立 “40HX HDA” 启动项（如有），并确保 “40HX Unlock” 是第一启动项",
             ],
             warnings=["下次开机会回到没有 40HX 音频的状态；本次开机内的音频仍有效到重启"],
@@ -3793,17 +4073,17 @@ class App(tk.Tk):
         def task():
             return core.disable_audio_output(log=self.log)
 
-        self.run_task("关闭音频输出（刷回普通 EFI）", task, on_done=self._after_disable_audio)
+        self.run_task("关闭音频输出（AUDIO.CFG=0）", task, on_done=self._after_disable_audio)
 
     def _after_disable_audio(self, res: dict) -> None:
         self.audio_unlock.set(False)
         self._save_cfg()
         self._refresh_audio_hint()
-        self.lbl_boot.configure(text="✔ 已刷回普通解锁 EFI（AUDIO.CFG=0），“40HX Unlock” 保持第一启动项（下次开机生效）", fg=OK)
+        self.lbl_boot.configure(text="✔ 已关闭音频输出（AUDIO.CFG=0），“40HX Unlock” 保持第一启动项（下次开机生效）", fg=OK)
         self._refresh_env()
         messagebox.showinfo(
             "已关闭音频输出",
-            "已刷回普通解锁 EFI 并写 AUDIO.CFG=0。\n\n"
+            "已写入 AUDIO.CFG=0。\n\n"
             "重启后回到普通解锁启动链，音频设备不再出现（如需再次使用，点“启用音频输出”）。",
             parent=self,
         )
@@ -4135,30 +4415,20 @@ class App(tk.Tk):
         rebar = bool(self.enable_rebar.get())
         devid = bool(self.devid_swap.get())
         power_plan = bool(self.apply_power_plan.get())
-        pcie_mode = "gen2" if bool(self.pcie_gen2.get()) else "gen3"
         if devid and not self._confirm_devid_driver():
             return
         have_installer = bool(installer) or core.bundled_installer_path() is not None
         impacts = [
-            ("仅 Gen2（-gen2-enable）：移除 RMPcieLinkSpeed=0x5（全部匹配的 1F0B / 1F07 / 1F06 显示类键）"
-             if pcie_mode == "gen2" else
-             "RMPcieLinkSpeed = 0x5（全部匹配的 1F0B / 1F07 / 1F06 显示类键）"),
+            ("清理旧 PCIe 设置：官方 -gen3-disable -silent 移除旧 “40HX PCIe Gen3 Bring-up” 任务与 RMPcieLinkSpeed=0x5"
+             "（保留自定义值）；v3.3.0 不再注册 Gen3 登录任务，自动调速请用 RTX 2070 软件 VBIOS 配置"
+             if have_installer else "未找到 v3.3.0 安装器：无法调用 -gen3-disable 清理旧 PCIe 任务"),
             "电源保护：保存快照 → 关闭 PCIe ASPM（交流/直流=0）· 睡眠设为“从不”· 关闭快速启动 HiberbootEnabled=0 · 关闭休眠",
             "电源计划：" + (
                 "切换为“高性能”（已勾选）" if power_plan else "保持当前不变（未勾选，默认）"
             ),
             "ESP 策略：REBAR.CFG=" + ("1（实验性）" if rebar else "0")
             + " · DEVID.CFG=" + ("1（2070 / 2060S 模式）" if devid else "0（原生 1F0B）")
-            + "（v3.2.1 不再写 GEN3.CFG，残留会删除）",
-            (
-                f"部署 40HXInstaller.exe（{self._installer_desc()}）并注册 SYSTEM 登录任务 “40HX PCIe Gen3 Bring-up”"
-                f"（{'-gen2-only -silent' if pcie_mode == 'gen2' else '-gen3 -silent'} + 常驻自动重试："
-                "开机 / 登录 / 唤醒触发，前 20 分钟每 ~5 秒重试，之后每 3 分钟兜底重试）"
-                if have_installer
-                else "未找到 v3.2.1 安装器：不注册 PCIe 登录任务"
-            ),
-            ("安装/更新 LinkSpeed 登录守护任务 “40HX RMPcieLinkSpeed Guard”（可在还原时移除）"
-             if pcie_mode != "gen2" else "仅 Gen2 模式不安装 LinkSpeed 守护（已有守护会被移除）"),
+            + "（旧版 GEN3.CFG 若残留会删除；AUDIO.CFG / NOLOG.CFG 保持不动）",
         ]
         warns: list[str] = []
         if devid:
@@ -4167,12 +4437,10 @@ class App(tk.Tk):
             )
         if rebar:
             warns.append("实验性 ReBAR：主板固件不接受时可能无法启动 / 黑屏，请确保能从固件启动菜单选回 Windows")
-        if pcie_mode == "gen2":
-            warns.append("仅 Gen2 模式不会把链路提升到 Gen3（带宽约为 Gen3 的一半），适合 Gen3 训练反复失败的机器")
         warns.append("首次应用前自动保存原始状态备份（gen3-env-*.json + power\\snapshot.json），可用“按备份还原”恢复")
         if not self._confirm_impacts(
-            "确认应用 Gen3 优化",
-            "写入 Gen3 相关注册表 / ESP 策略并回读校验（约 6 项）。",
+            "确认应用调优设置（电源保护 · 策略 · 清理旧 PCIe）",
+            "写入电源保护 / ESP 策略并清理旧 PCIe 设置，回读校验（约 5 项）。",
             impacts,
             warnings=warns,
         ):
@@ -4185,11 +4453,11 @@ class App(tk.Tk):
                 installer_exe=installer,
                 devid_swap=devid,
                 apply_power_plan=power_plan,
-                pcie_mode=pcie_mode,
+                pcie_mode=("gen2" if bool(self.pcie_gen2.get()) else "gen3"),
                 log=self.log,
             )
 
-        self.run_task("应用 Gen3 优化", task, on_done=self._after_gen3_apply)
+        self.run_task("应用调优设置", task, on_done=self._after_gen3_apply)
 
     def _do_power_plan_only(self) -> None:
         if not self._require_admin():
@@ -4198,7 +4466,7 @@ class App(tk.Tk):
             "确认仅切换高性能电源计划",
             "只把当前 Windows 电源计划切换为“高性能”并回读校验。",
             ["切换当前电源计划为高性能"],
-            warnings=["不修改 Gen3（RMPcieLinkSpeed / 登录任务）、电源保护项（ASPM / 睡眠 / 休眠 / 快速启动）或显示配置"],
+            warnings=["不修改 PCIe / 电源保护项（ASPM / 睡眠 / 休眠 / 快速启动）或显示配置"],
         ):
             return
 
@@ -4207,44 +4475,29 @@ class App(tk.Tk):
 
         def done(res: dict) -> None:
             self.lbl_gen3.configure(
-                text="✔ 已单独切换电源计划为“高性能”（Gen3 / 快速启动 / ASPM 未改动）", fg=OK
+                text="✔ 已单独切换电源计划为“高性能”（快速启动 / ASPM / PCIe 未改动）", fg=OK
             )
             self._refresh_env()
 
         self.run_task("仅切换高性能电源计划", task, on_done=done)
 
     def _after_gen3_apply(self, res: dict) -> None:
-        task_info = res.get("task")
-        if res.get("task_missing"):
-            task_txt = "未注册 Gen3 登录任务（未找到可用 40HXInstaller.exe）"
-            fg = AMBER
-        else:
-            mode = core.gen3_task_mode(task_info) if task_info else "official"
-            tgt = core.gen3_task_target(task_info) or 3 if task_info else 3
-            task_txt = f"PCIe 登录任务已注册（{self._task_mode_text(mode)}，目标 {'仅 Gen2' if tgt == 2 else 'Gen3'}）"
-            fg = OK
         dstate = res.get("devid_state") or "unknown"
         self._devid_state = dstate
-        guard_info = res.get("guard")
-        guard_err = res.get("guard_error")
-        if guard_info is not None:
-            guard_txt = "LinkSpeed 登录守护已安装"
-        elif guard_err:
-            guard_txt = f"LinkSpeed 登录守护安装失败（{guard_err}）"
-            fg = AMBER
+        legacy = res.get("legacy_cleanup") or {}
+        if legacy.get("ok"):
+            legacy_txt = "旧 PCIe 设置已清理"
         else:
-            guard_txt = "LinkSpeed 登录守护未安装"
-        gen2 = res.get("pcie_mode") == "gen2"
+            legacy_txt = "旧 PCIe 设置清理有提示（" + ("；".join(legacy.get("errors") or []) or "见日志") + "）"
         msg = (
-            "✔ 已应用并回读通过：" + ("仅 Gen2（已移除 RMPcieLinkSpeed=0x5）" if gen2 else "RMPcieLinkSpeed=0x5")
-            + " · REBAR.CFG="
-            + ("1" if res.get("enable_rebar") else "0")
-            + " · DEVID.CFG=" + DEVID_STATE_LABELS.get(dstate, dstate)
+            "✔ 已应用并回读通过：电源保护（快速启动关闭 · ASPM 关闭 · 睡眠从不 · 休眠关闭）"
             + (" · 高性能电源" if res.get("apply_power_plan") else " · 电源计划未改动")
-            + " · 快速启动关闭 · ASPM 关闭 · 睡眠从不 · 休眠关闭；" + task_txt + "；" + guard_txt
+            + " · REBAR.CFG=" + ("1" if res.get("enable_rebar") else "0")
+            + " · DEVID.CFG=" + DEVID_STATE_LABELS.get(dstate, dstate)
+            + " · " + legacy_txt
+            + "；v3.3.0 自动 PCIe 调速请用 RTX 2070 软件 VBIOS 配置或“手动 Gen3”"
         )
-        if not res.get("task_missing") and not (guard_err or guard_info is None):
-            fg = OK
+        fg = OK if legacy.get("ok", True) else AMBER
         self._refresh_devid_hint()
         self.lbl_gen3.configure(text=msg, fg=fg)
         self._refresh_env()
@@ -4263,11 +4516,11 @@ class App(tk.Tk):
         goal = "仅 Gen2（-gen2-only）" if target == 2 else "Gen3（-gen3）"
         if not self._confirm_impacts(
             f"确认手动请求 PCIe {goal}",
-            f"调用 v3.2.1 官方 40HXInstaller.exe {arg} -silent：立即通过 nvlddmkm RM 请求一次 PCIe 链路切换。",
+            f"调用 v3.3.0 官方 40HXInstaller.exe {arg} -silent：立即通过 nvlddmkm RM 请求一次 PCIe 链路切换。",
             [
                 "只请求一次：不改计划任务、不改注册表、不改 ESP 策略",
                 "若显卡处于“PCIe 暂停保护”状态会拒绝请求（需先彻底断电并“清除 PCIe 暂停”）",
-                "建议在已走 40HX Unlock 启动且驱动已就绪时使用；结果看 gen3_status.txt 或“运行验证”",
+                "建议在已走 40HX Unlock 启动且驱动已就绪时使用；结果看“PCIe 基准测试”/“运行验证”或日志",
             ],
             warnings=["PCIe 链路训练失败可能触发暂停保护（需彻底断开显卡电源后再清除暂停）"],
         ):
@@ -4345,7 +4598,6 @@ class App(tk.Tk):
         self._validate_installer_ui(quiet=True)
         notes = rep.get("notes") or []
         note_txt = ("；提示：" + "；".join(notes)) if notes else ""
-        gen2 = rep.get("pcie_mode") == "gen2"
         pauses = rep.get("pcie_pauses") or []
         pause_txt = ("；⚠ PCIe 暂停保护：" + "；".join(p["text"] for p in pauses)) if pauses else ""
         if rep["ok"]:
@@ -4354,13 +4606,13 @@ class App(tk.Tk):
                 if rep.get("scheme") == core.HIGH_PERF_GUID
                 else "电源计划未切换（可选）"
             )
-            link_txt = "仅 Gen2（已移除 RMPcieLinkSpeed=0x5）" if gen2 else "RMPcieLinkSpeed=0x5"
+            legacy_cnt = int(rep.get("legacy_links") or 0)
+            link_txt = (f"发现旧版 RMPcieLinkSpeed=0x5 × {legacy_cnt}（v3.3.0 不需要，可清理）" if legacy_cnt
+                        else "未发现旧版 PCIe 遗留")
             self.lbl_gen3.configure(
-                text="✔ Gen3/模式环境正常：" + link_txt + " · " + scheme_txt + " · 快速启动关闭 · ASPM 关闭 · "
-                "PCIe 登录任务（" + self._task_mode_text(rep.get("task_mode"))
-                + f"，目标 {'仅 Gen2' if gen2 else 'Gen3'}）正常 · ESP 策略文件正常（DEVID.CFG="
+                text="✔ PCIe/电源/模式环境正常：" + link_txt + " · " + scheme_txt + " · 快速启动关闭 · ASPM 关闭 · "
+                "睡眠从不 · ESP 策略文件正常（DEVID.CFG="
                 + DEVID_STATE_LABELS.get(self._devid_state, self._devid_state) + "）"
-                + ("· LinkSpeed 登录守护已安装" if not gen2 else "")
                 + note_txt + pause_txt,
                 fg=OK if not pauses else AMBER,
             )
@@ -4375,14 +4627,14 @@ class App(tk.Tk):
             return
         if not self._confirm_impacts(
             "确认还原 Gen3/电源设置",
-            "按首次应用前的备份还原 Gen3 相关设置。",
+            "按首次应用前的备份还原 PCIe / 电源相关设置。",
             [
                 "RMPcieLinkSpeed（全部 CMP 候选键）",
                 "电源快照：原电源方案 · PCIe ASPM · 睡眠超时 · 休眠 · HiberbootEnabled（快速启动）",
-                "ESP 策略文件：REBAR.CFG / DEVID.CFG（v3.2.1 无 GEN3.CFG，残留会删除）",
-                "移除 “40HX RMPcieLinkSpeed Guard” 登录守护任务",
+                "ESP 策略文件：移除旧版 GEN3.CFG（v3.3.0 不使用；REBAR.CFG / DEVID.CFG 不在此备份内）",
+                "移除旧 “40HX RMPcieLinkSpeed Guard” / Gen3 任务",
             ],
-            warnings=["不会删除 Gen3 登录任务与固定运行组件；不会还原官方显示配置（请用“回滚注册表 / 回滚全部改动”）"],
+            warnings=["不会还原官方显示配置（请用“回滚注册表 / 回滚全部改动”）"],
         ):
             return
 
@@ -4394,12 +4646,12 @@ class App(tk.Tk):
                 self._devid_state = None
                 self._refresh_devid_hint()
                 self.lbl_gen3.configure(
-                    text="✔ 已按备份还原 Gen3/电源/模式设置（RMPcieLinkSpeed 全部候选键、快速启动、电源/ASPM、"
-                    "ESP 策略文件含 DEVID.CFG），已移除 LinkSpeed 登录守护",
+                    text="✔ 已按备份还原 PCIe/电源设置（RMPcieLinkSpeed 全部候选键、快速启动、电源/ASPM），"
+                    "并移除旧 PCIe 任务",
                     fg=OK,
                 )
             else:
-                self.lbl_gen3.configure(text="未找到 Gen3/电源环境备份，无需还原。", fg=MUTED)
+                self.lbl_gen3.configure(text="未找到 PCIe/电源环境备份，无需还原。", fg=MUTED)
             self._refresh_env()
 
         self.run_task("还原 Gen3/电源设置", task, on_done=done)
@@ -4412,17 +4664,17 @@ class App(tk.Tk):
         if enabled:
             confirmed = self._confirm_impacts(
                 "确认开启 DEVID 模式",
-                "先复位官方显示配置，再调用 v3.2.1 官方 -devid-swap 写 DEVID.CFG=1（2070 / 2060 SUPER 模式）。",
+                "先复位官方显示配置，再调用 v3.3.0 官方 -devid-swap 写 DEVID.CFG=1（2070 / 2060 SUPER 模式）。",
                 [
                     "完全关机重启并走 40HX Unlock 后，设备 ID 变为 1F07（36 SM → RTX 2070）或 1F06（34 SM → RTX 2060 SUPER）",
-                    "需要 v3.2.1 官方 FULL EFI 与官方未修改驱动（621.40 / 621.47）；显示配置需重启后再重新启用",
+                    "需要 v3.3.0 官方 FULL EFI 与官方未修改驱动（621.40 / 621.47）；显示配置需重启后再重新启用",
                 ],
                 warnings=["已有显示配置会先被复位（DISPLAY.CFG=0、恒频补丁撤销）；重装好官方驱动后再运行“一键执行”或在“注册表覆盖”中写入覆盖"],
             )
         else:
             confirmed = self._confirm_impacts(
                 "确认关闭 DEVID 模式",
-                "先复位官方显示配置，再调用 v3.2.1 官方 -nodevid-swap 写 DEVID.CFG=0（恢复原生 1F0B）。",
+                "先复位官方显示配置，再调用 v3.3.0 官方 -nodevid-swap 写 DEVID.CFG=0（恢复原生 1F0B）。",
                 ["完全关机重启并走 40HX Unlock 后，设备恢复原生 1F0B"],
                 warnings=["需使用支持 1F0B 的驱动（如魔改驱动）；已有显示配置会先被复位，需重新写入"],
             )
@@ -4553,67 +4805,6 @@ class App(tk.Tk):
                 f"卸载 NVIDIA 显卡驱动失败：{err}\n\n请查看界面日志后重试。",
                 parent=self,
             )
-
-    def _do_gen3_retry_install(self) -> None:
-        if not self._require_admin():
-            return
-        info = core.get_gen3_task_info()
-        target = core.gen3_task_target(info) or (2 if bool(self.pcie_gen2.get()) else 3)
-        arg = "-gen2-only -silent" if target == 2 else "-gen3 -silent"
-        goal = "仅 Gen2" if target == 2 else "Gen3"
-        if not self._confirm_impacts(
-            f"确认安装 PCIe 自动重试（目标 {goal}）",
-            "把 “40HX PCIe Gen3 Bring-up” 登录任务的动作改为自动重试脚本。",
-            [
-                "动作改为 powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden "
-                f"-File C:\\ProgramData\\CMP40HX-Unlock\\Agent\\gen3_retry_run.ps1 -TargetGen {target}",
-                f"触发器改为常驻：开机 +45 秒 / 登录 +15 秒 / 唤醒 / 每 3 分钟重复（不放弃，成功即停本次；之后每 3 分钟复查）",
-                f"每次运行 40HXInstaller.exe {arg}（自动带 -efi 指向固定运行目录的 EFI，兼容官方与自编译 SM 版本），"
-                "前 20 分钟每 ~5 秒重试，之后退出本次等下一次触发",
-                "保留 SYSTEM 账户；日志 C:\\ProgramData\\CMP40HX-Unlock\\logs\\gen3_retry.log",
-            ],
-            warnings=["要求任务已存在，且固定目录 Agent\\40HXInstaller.exe 已就位"],
-        ):
-            return
-
-        def task():
-            return core.install_gen3_retry(log=self.log, target=target)
-
-        self.run_task("安装 PCIe 自动重试", task, on_done=self._after_gen3_retry_install)
-
-    def _after_gen3_retry_install(self, info: dict) -> None:
-        tgt = core.gen3_task_target(info) or 3
-        goal = "Gen2" if tgt == 2 else "Gen3"
-        self.lbl_gen3.configure(
-            text=f"✔ PCIe 登录任务已切换为常驻自动重试（目标 {goal}：前 20 分钟每 ~5 秒，之后每 3 分钟兜底重试，达到 {goal} 即停本次；"
-            "成功后仍每 3 分钟复查自愈；日志 C:\\ProgramData\\CMP40HX-Unlock\\logs\\gen3_retry.log）",
-            fg=OK,
-        )
-        self._refresh_env()
-
-    def _do_gen3_retry_restore(self) -> None:
-        if not self._require_admin():
-            return
-        info = core.get_gen3_task_info()
-        target = core.gen3_task_target(info) or 3
-        arg = "-gen2-only -silent" if target == 2 else "-gen3 -silent"
-        if not self._confirm_impacts(
-            "确认还原 PCIe 任务动作",
-            "把 PCIe 登录任务动作还原为官方形式。",
-            [f"动作还原为 40HXInstaller.exe {arg}，并移除自动重试包装"],
-        ):
-            return
-
-        def task():
-            return core.restore_gen3_retry(log=self.log)
-
-        self.run_task("还原 PCIe 任务动作", task, on_done=self._after_gen3_retry_restore)
-
-    def _after_gen3_retry_restore(self, _info: dict) -> None:
-        tgt = core.gen3_task_target(_info) if isinstance(_info, dict) else 0
-        arg = "-gen2-only -silent" if tgt == 2 else "-gen3 -silent"
-        self.lbl_gen3.configure(text=f"✔ PCIe 登录任务已还原为官方动作（40HXInstaller.exe {arg}）。", fg=OK)
-        self._refresh_env()
 
     def _confirm_devid_driver(self) -> bool:
         """开启 2070 / 2060 SUPER（DEVID 切换）前检查已安装驱动是否声明 1F07 / 1F06。"""
@@ -4749,12 +4940,12 @@ class App(tk.Tk):
             self._reopen_log_file_if_possible()
         if rc == 0:
             self.lbl_one_click.configure(
-                text="✔ 已清除所有改动并复核通过：显示配置 / 策略键 / EFI / 启动项 / Gen3 / 电源 / 任务 / 旧驱动 / 数据目录均已还原（重启后完全生效）",
+                text="✔ 已清除所有改动并复核通过：显示配置 / 策略键 / EFI / 启动项 / 旧 PCIe 设置 / 电源 / 任务 / 旧驱动 / 数据目录均已还原（重启后完全生效）",
                 fg=OK,
             )
             self.lbl_apply.configure(text="显示配置已还原（DISPLAY.CFG=0）", fg=MUTED)
             self.lbl_boot.configure(text="已移除全部 40HX 启动项并还原 bootx64.efi，ESP 上的 40HX 文件已清理", fg=MUTED)
-            self.lbl_gen3.configure(text="已还原 Gen3 / 电源 / 快速启动 / ASPM，已删除计划任务、旧驱动残留与工具数据目录", fg=MUTED)
+            self.lbl_gen3.configure(text="已还原电源 / 旧 PCIe 设置 / 快速启动 / ASPM，已删除计划任务、旧驱动残留与工具数据目录", fg=MUTED)
             self._devid_state = "disabled"
             self.devid_swap.set(False)
             self.audio_unlock.set(False)
@@ -4830,11 +5021,12 @@ class App(tk.Tk):
             if opts.get("display_gsp") and route != "A":
                 warns.append("同时勾选了“V19 启用 GSP”但当前是方案 B：GSP 会被忽略，只写入 J1 DP++ 镜像（GSP 关）")
         if opts.get("audio_unlock"):
-            warns.append("已勾选“解锁音频输出（HDA 暴露）”：会改刷自编译音频版 FULL EFI 并写 AUDIO.CFG=1（并入 “40HX Unlock” 主启动项，"
-                         "每次开机写一次易失寄存器、临时扩展根端口内存窗口 1 MiB，重启 / 断电自动恢复）；需重启后生效；"
-                         "未签名自编译固件在 Secure Boot 开启时可能不加载。取消勾选后再一键执行会刷回普通 EFI 并写 AUDIO.CFG=0")
+            warns.append("已勾选“解锁音频输出（HDA 暴露）”：会写 AUDIO.CFG=1（v3.3.0 FULL EFI 内置 HDA 音频步骤，并入 “40HX Unlock” 主启动项，"
+                         "每次开机临时扩展根端口内存窗口 1 MiB，重启 / 断电自动恢复）；需重启后生效。"
+                         "取消勾选后再一键执行会写 AUDIO.CFG=0")
         if opts.get("pcie_mode") == "gen2":
-            warns.append("已勾选“仅 Gen2（Gen2-only）”：不会提升到 Gen3（带宽约 Gen3 的一半），登录任务改为 -gen2-only -silent")
+            warns.append("已勾选“仅 Gen2（Gen2-only）”：v3.3.0 不再提升 Gen3 / 不注册登录任务（仅用于一次性 -gen2-only 提示与验证），"
+                         "需要 Gen3 请用 RTX 2070 软件 VBIOS 配置或维护区“手动 Gen3”")
         sm_warn = self._sm_mode_warn()
         if sm_warn:
             warns.append(sm_warn)
@@ -4879,12 +5071,12 @@ class App(tk.Tk):
         self._save_cfg()
         self._refresh_devid_hint()
         if state.get("audio_unlock"):
-            boot_txt = ("✔ 自编译音频版 FULL EFI 已部署并设为第一启动项（AUDIO.CFG=1；每次开机：音频暴露 → 解锁 → "
+            boot_txt = ("✔ v3.3.0 FULL EFI 已部署并设为第一启动项（AUDIO.CFG=1；每次开机：解锁 → "
                         "给音频设备分配资源 → Windows；重启后生效）")
         else:
             boot_txt = ("✔ “40HX Unlock” 已部署并设为第一启动项（"
-                        + ("官方 v3.2.1 FULL · SM 解锁开启 36 SM" if bool(state.get("sm_unlock", True))
-                           else "自编译 v3.2.1 FULL · SM.CFG=0 保持 34 SM") + "）")
+                        + ("官方 v3.3.0 FULL · SM 解锁开启 36 SM" if bool(state.get("sm_unlock", True))
+                           else "自编译 v3.3.0 FULL · SM.CFG=0 保持 34 SM") + "）")
         self.lbl_boot.configure(text=boot_txt, fg=OK)
         self._refresh_audio_hint()
         self.lbl_apply.configure(
@@ -4892,10 +5084,8 @@ class App(tk.Tk):
                   else "显示解锁已延后：重启并装好官方驱动后由续跑任务调用官方 -display-enable-swap 写入"),
             fg=OK if not deferred else AMBER,
         )
-        gen2 = str(state.get("pcie_mode") or ("gen2" if bool(self.pcie_gen2.get()) else "gen3")).lower() == "gen2"
         self.lbl_gen3.configure(
-            text=("✔ 仅 Gen2：已移除 RMPcieLinkSpeed=0x5（登录任务 -gen2-only）" if gen2
-                  else "✔ Gen3：RMPcieLinkSpeed=0x5（登录任务 -gen3）")
+            text="✔ 已清理旧 PCIe 设置（v3.3.0 不注册 Gen3 登录任务；自动 PCIe 调速请用 RTX 2070 软件 VBIOS 配置）"
             + " · 电源保护（保持原方案 / ASPM 关 / 睡眠从不 / 快速启动关 / 休眠关）",
             fg=OK,
         )
@@ -4936,7 +5126,7 @@ class App(tk.Tk):
             messagebox.showinfo(
                 "完成",
                 f"一键安装 / 修复已完成（方案 {route}；{summary}）。\n"
-                "官方显示配置、高刷恒频修复、Gen3 与电源保护均已应用并回读通过。\n\n"
+                "官方显示配置、高刷恒频修复、电源保护与旧 PCIe 清理均已应用并回读通过。\n\n"
                 "可在“3 · 验证”页运行三级校验确认安装完整。"
                 + log_hint,
                 parent=self,
@@ -4951,13 +5141,13 @@ class App(tk.Tk):
             return
         if not self._confirm_impacts(
             "确认回滚全部改动",
-            "回滚全部安装与调优改动（官方显示配置 → DEVID=0 → 电源快照 → RMPcieLinkSpeed → 任务 → 续跑状态）。",
+            "回滚全部安装与调优改动（官方显示配置 → DEVID=0 → 电源快照 → 旧 PCIe 设置 → 任务 → 续跑状态）。",
             [
                 "Undo 显存恒频补丁 → 官方 -display-disable（还原 16 显示键与 vbios，DISPLAY.CFG=0）并清理旧版残留",
                 "官方 -nodevid-swap 写回 DEVID.CFG=0（兜底直接写 ESP）",
                 "按电源快照还原：原电源方案、PCIe ASPM、睡眠超时、休眠、快速启动",
-                "按备份还原 RMPcieLinkSpeed（全部 CMP 候选键），REBAR.CFG=0，删除旧版 GEN3.CFG",
-                "移除 “40HX RMPcieLinkSpeed Guard” / Gen3 重试守护 / “40HX OneClick Resume” 续跑任务与旧版自建启动项",
+                "按备份还原 RMPcieLinkSpeed / 旧版遗留，REBAR.CFG=0，清理旧版 GEN3.CFG / Gen3 任务 / LinkSpeed 守护",
+                "移除 “40HX OneClick Resume” 续跑任务与旧版自建启动项",
                 "续跑状态标记为 rolled-back",
             ],
             warnings=[
@@ -4979,11 +5169,11 @@ class App(tk.Tk):
             self.lbl_one_click.configure(text="▲ 回滚部分失败：" + "；".join(errs[:4]), fg=AMBER)
         else:
             self.lbl_one_click.configure(
-                text="✔ 已回滚全部改动（显示配置 / DEVID / 电源 / RMPcieLinkSpeed / 任务 / 续跑状态）", fg=OK
+                text="✔ 已回滚全部改动（显示配置 / DEVID / 电源 / 旧 PCIe 设置 / 任务 / 续跑状态）", fg=OK
             )
         self.lbl_apply.configure(text="已回滚显示配置（官方备份已还原，DISPLAY.CFG=0）", fg=MUTED)
         self.lbl_boot.configure(text="已清理旧版启动项（官方 40HX Unlock 由官方卸载器管理，保持不变）", fg=MUTED)
-        self.lbl_gen3.configure(text="已按快照还原电源 / RMPcieLinkSpeed，并移除 Gen3 重试 / 守护 / 续跑任务；SM.CFG 已恢复为 1（SM 解锁开启）", fg=MUTED)
+        self.lbl_gen3.configure(text="已按快照还原电源 / PCIe 设置，并移除旧 Gen3 任务 / 续跑任务；SM.CFG 保持不变", fg=MUTED)
         self._devid_state = "disabled"
         self.devid_swap.set(False)
         self._refresh_devid_hint()
